@@ -1,0 +1,55 @@
+# AGENTS.md — Blood AI Room (`v0.0.25`)
+
+Instructions for all coding agents (Devin, Antigravity, Claude, Codex, Gemini) working in this repository.
+
+## 1. Environment Bootstrap (Mandatory Before Editing)
+
+Never guess Blood syntax from memory — Blood is early pre-alpha and changes rapidly between releases.
+
+- **Pinned toolchain:** `0.0.25` (declared in `package.blood` and locked in `package.lock`).
+- **Linux / macOS install (e.g. Devin container):**
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o /tmp/blood-install.sh
+  sh /tmp/blood-install.sh --version 0.0.25
+  export PATH="$HOME/.blood/bin:$PATH"
+  blood --version
+  ```
+- **Windows install:** download and run `tools/install/install.ps1 -Version 0.0.25` from `anomalyco/blood`, with Clang 16+, `lld-link.exe`, MSVC Build Tools, and Windows SDK installed.
+- **Inspect real APIs offline before writing code:**
+  - `blood guide` / `blood guide std` / `blood guide effects` / `blood guide concurrency` / `blood guide traps`
+  - `blood map --sig 'git.*'` / `blood map --sig 'tui.*'` / `blood map --sig 'verify.*'`
+  - `blood show --docs <symbol>`
+  - Installed skill file: `~/.blood/toolchains/v0.0.25/share/skill/SKILL.md` (Linux/macOS) or `%LOCALAPPDATA%\Programs\Blood\share\blood\skill\SKILL.md` (Windows).
+
+## 2. Blood `0.0.25` Syntax Rules (High-Frequency Traps)
+
+- No `let mut` — `let x = ...` is mutable by default; write `mut` on function params and call sites (`f(mut x)`).
+- No imports — use qualified paths (`std.text.join`, `git.open`, `tui.TestApp`); `@prelude` (`Vec`, `Option`, `Result`, `Map`, `Set`, `Ordering`, `Shared`, `Mutex`, `Atomic`) resolves bare.
+- No `/* */` block comments (`//` and `///` only). No `+` on `str` (use `"$a$b"` or `std.bytes.Bytes`). No `as` casts (use `.to_u64()`).
+- Always mark exported items `pub` and package-private helpers `priv` (bare/unused public helpers trigger `lint[unwired_export]`).
+- `catch` arms do not accept `e: Type =>`; match specific error structs/enums (`std.sys.IoError { path, kind } => ...`) and leave `e => ...` only for a single remaining error type.
+- Avoid `catch { _ => () }` (`lint[EmptyCatchSwallow]`).
+- `std.os.args()[0]` is the **first CLI argument**, not the executable name.
+- Check `[i]` bounds or use `.get_view(i)` — out-of-bounds `[i]` traps and kills the entire process (code `101`, skipping `defer`).
+
+## 3. Project Invariants (Do Not Violate)
+
+1. **Read-Only Evidence Safety:** Code inspection modules must never execute code from inspected repositories or mutate them. Keep `caps` as narrow as possible (`package.blood` currently enforces `[.Env, .Fs, .Stdio, .Tty]` — do not add `.Process` or `.Net` without explicit architectural approval for a stage in `ROADMAP.md`).
+2. **Untrusted Input Sanitization:** Every string coming from an inspected Git repository (`repo_name`, `branch`, `path`, file contents) must be sanitized before reaching terminal labels, OSC titles, or raw UI surfaces (`v.text_untrusted` / `terminal.push_sanitized`).
+3. **Budget Accounting Integrity:** Call counters must be charged on dispatch (before transport/parse errors can early-return) and arithmetic must be overflow-safe.
+4. **Windows Compatibility:**
+   - Never assume multi-process shared WAL in `pkg/bsqlite` (Windows uses exclusive `LockFileEx`). Use a single process owner for the database (Stage A2/A3).
+   - Keep tests 100% portable across Windows and Linux (no hardcoded `/tmp` paths — use `std.r#test.TempDir`; no external repo paths).
+5. **No Unaudited Production TLS:** Never wire `pkg/tls` / `std.crypto` to untrusted public networks or production API keys directly; loopback `127.0.0.1` or an external audited TLS proxy is required.
+6. **100% Blood Core Logic:** Executable logic belongs in `.blood` files, not Python/JS wrappers.
+
+## 4. Mandatory Verification Gate (Run After Every Edit)
+
+```sh
+blood check --all-errors
+blood lint
+blood test --show-output
+blood build ai_room.main -o ./ai_room
+```
+
+All four commands must exit `0` with `0 lint findings` and `0` failed/skipped/refused tests before committing or opening a PR. See `ROADMAP.md` for stage scope (A0–A4).

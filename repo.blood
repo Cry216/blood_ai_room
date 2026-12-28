@@ -1,0 +1,284 @@
+namespace ai_room
+
+@derive(Eq, Show)
+pub enum RepoError {
+    NotARepo
+    EmptyHead
+    PathNotFound { path: str }
+    NotAFile { path: str }
+    BinaryOrInvalidUtf8 { path: str }
+    GitFailure { detail: str }
+    IoFailure { detail: str }
+}
+
+@derive(Eq, Show)
+pub struct NumberedLine {
+    pub line_no: u64
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct RepoFile {
+    pub path: str
+    pub commit_oid: str
+    pub blob_oid: str
+    pub lines: Vec<NumberedLine>
+}
+
+@derive(Eq, Show)
+pub struct RepoSnapshot {
+    pub name: str
+    pub root: str
+    pub branch: str
+    pub commit_oid: str
+    pub short_commit: str
+    pub commit_summary: str
+    pub tracked_files: Vec<str>
+}
+
+/// Extracts the repository directory name from `root`, supporting both `/` and `\` separators.
+pub fn repo_name_from_root(root: str) -> str {
+    let end: u64 = root.len()
+    while end > 0 && (root.byte(end - 1) == '/' || root.byte(end - 1) == '\\') {
+        end -= 1
+    }
+    if end == 0 {
+        return "repo"
+    }
+    let start: u64 = end
+    while start > 0 && root.byte(start - 1) != '/' && root.byte(start - 1) != '\\' {
+        start -= 1
+    }
+    root[start..end].clone()
+}
+
+/// Splits UTF-8 text into 1-based numbered lines, stripping trailing CR from CRLF endings.
+pub fn number_lines(content: str) -> Vec<NumberedLine> {
+    let out: Vec<NumberedLine> = []
+    if content.is_empty() {
+        return out
+    }
+    let raw_lines = content.lines()
+    let line_no: u64 = 1
+    for raw in raw_lines {
+        let cleaned = strip_trailing_cr(raw)
+        out.push(NumberedLine { line_no, text: cleaned })
+        line_no += 1
+    }
+    out
+}
+
+priv fn strip_trailing_cr(s: str) -> str {
+    let n = s.len()
+    if n > 0 && s.byte(n - 1) == '\r' {
+        s[0..(n - 1)].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn contains_nul_byte(raw: [u8]) -> bool {
+    for b in raw {
+        if b == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates raw blob bytes as non-binary UTF-8 and splits them into 1-based numbered lines.
+pub fn decode_utf8_lines(raw: [u8], path: str) -> Vec<NumberedLine> fails { RepoError } {
+    if contains_nul_byte(raw) {
+        fail RepoError.BinaryOrInvalidUtf8 { path: path.clone() }
+    }
+    let text = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => fail RepoError.BinaryOrInvalidUtf8 { path: path.clone() }
+    }
+    number_lines(text)
+}
+
+priv fn map_git_error(err: git.Error, rel_path: str) -> RepoError {
+    match err {
+        .NotARepo => RepoError.NotARepo
+        .PathNotFound => RepoError.PathNotFound { path: rel_path.clone() }
+        other => RepoError.GitFailure { detail: "$other" }
+    }
+}
+
+priv const MAX_TREE_DEPTH: u64 = 64
+
+priv fn walk_tree_files(
+    mut store: git.object.Store,
+    tree_oid: git.Oid,
+    prefix: str,
+    depth: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } fails { RepoError } {
+    if depth >= MAX_TREE_DEPTH {
+        fail RepoError.GitFailure { detail: "tree recursion depth exceeded ($MAX_TREE_DEPTH)" }
+    }
+    let tree = try {
+        store.read_tree(tree_oid)?
+    } catch {
+        std.sys.IoError { path, kind } => fail RepoError.IoFailure { detail: "$path: $kind" }
+        e => fail map_git_error(e, prefix)
+    }
+    for entry in tree.entries {
+        let rel = if prefix.is_empty() { entry.name.clone() } else { "$prefix/${entry.name}" }
+        if entry.is_dir() {
+            walk_tree_files(mut store, entry.oid, rel, depth + 1, mut out)?
+        } else if entry.is_file() {
+            out.push(move rel)
+        }
+    }
+}
+
+/// Opens a local repository, resolves HEAD commit & tree, and lists HEAD-committed files atomically.
+pub fn open_repo_bundle(
+    repo_path: str,
+) -> (RepoSnapshot, git.object.Store, git.Oid) needs { std.sys.Fs } fails { RepoError } {
+    let repo = try {
+        git.open(repo_path)?
+    } catch {
+        git.Error.NotARepo => fail RepoError.NotARepo
+        std.sys.IoError { path, kind } => fail RepoError.IoFailure { detail: "$path: $kind" }
+        e => fail RepoError.GitFailure { detail: "$e" }
+    }
+
+    let head_opt = try {
+        git.refs.resolve_head(repo)?
+    } catch {
+        std.sys.IoError { path, kind } => fail RepoError.IoFailure { detail: "$path: $kind" }
+        e => fail map_git_error(e, "")
+    }
+    let .Some(head_oid) = head_opt else {
+        fail RepoError.EmptyHead
+    }
+
+    let branch_opt = try {
+        git.refs.head_branch(repo)?
+    } catch {
+        std.sys.IoError { path, kind } => fail RepoError.IoFailure { detail: "$path: $kind" }
+        e => fail map_git_error(e, "")
+    }
+    let branch = branch_opt ?? "detached"
+
+    let store = try {
+        git.object.Store.open(repo)?
+    } catch {
+        std.sys.IoError { path, kind } => fail RepoError.IoFailure { detail: "$path: $kind" }
+        e => fail map_git_error(e, "")
+    }
+
+    let commit = try {
+        store.read_commit(head_oid)?
+    } catch {
+        std.sys.IoError { path, kind } => fail RepoError.IoFailure { detail: "$path: $kind" }
+        e => fail map_git_error(e, "")
+    }
+
+    let tracked_files: Vec<str> = []
+    walk_tree_files(mut store, commit.tree, "", 0, mut tracked_files)?
+    tracked_files.sort()
+
+    let snap = RepoSnapshot {
+        name: repo_name_from_root(repo.root),
+        root: repo.root,
+        branch,
+        commit_oid: head_oid.to_hex(),
+        short_commit: head_oid.short_hex(8),
+        commit_summary: commit.summary,
+        tracked_files,
+    }
+    (snap, store, commit.tree)
+}
+
+/// Reads one blob from an already-opened store pinned to a specific commit tree OID (zero TOCTOU).
+pub fn read_file_from_tree(
+    mut store: git.object.Store,
+    commit_oid: str,
+    tree_oid: git.Oid,
+    rel_path: str,
+) -> RepoFile needs { std.sys.Fs } fails { RepoError } {
+    if rel_path.is_empty() {
+        fail RepoError.PathNotFound { path: rel_path.clone() }
+    }
+
+    let entry = try {
+        store.read_tree_path(tree_oid, rel_path)?
+    } catch {
+        std.sys.IoError { path, kind } => fail RepoError.IoFailure { detail: "$path: $kind" }
+        e => fail map_git_error(e, rel_path)
+    }
+
+    if !entry.is_file() {
+        fail RepoError.NotAFile { path: rel_path.clone() }
+    }
+
+    let raw = try {
+        store.read_blob(entry.oid)?
+    } catch {
+        std.sys.IoError { path, kind } => fail RepoError.IoFailure { detail: "$path: $kind" }
+        e => fail map_git_error(e, rel_path)
+    }
+
+    let lines = decode_utf8_lines(raw.view_of(), rel_path)?
+    RepoFile {
+        path: rel_path.clone(),
+        commit_oid: commit_oid.clone(),
+        blob_oid: entry.oid.to_hex(),
+        lines,
+    }
+}
+
+/// Formats a 1-based line number right-aligned to at least 4 characters.
+pub fn format_line_prefix(line_no: u64) -> str {
+    let digits = "$line_no"
+    let buf = std.bytes.Bytes.new()
+    let pad = if digits.len() < 4 { 4 - digits.len() } else { 0 }
+    for _ in 0..pad {
+        buf.push_byte(' ')
+    }
+    buf.push_str(digits)
+    buf.push_str(" | ")
+    buf.to_str() ?? "$line_no | "
+}
+
+/// Formats a RepoFile with path, commit OID, and 1-based line numbers for agent evidence citations.
+pub fn format_numbered_file(file: RepoFile) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("path: ")
+    out.push_str(file.path)
+    out.push_str(" @ ")
+    out.push_str(file.commit_oid)
+    out.push_byte('\n')
+    for line in file.lines {
+        out.push_str(format_line_prefix(line.line_no))
+        out.push_str(line.text)
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+/// Formats a canonical verifiable citation anchor `<path>:<start>-<end>@<short_oid>`.
+pub fn format_citation_ref(commit_oid: str, path: str, start_line: u64, end_line: u64) -> str {
+    let short_len = if commit_oid.len() > 8 { 8 } else { commit_oid.len() }
+    let short = commit_oid[0..short_len].clone()
+    "$path:$start_line-$end_line@$short"
+}
+
+/// Extracts an inclusive 1-based line range from numbered lines.
+pub fn extract_line_range(lines: [NumberedLine], start_line: u64, end_line: u64) -> Vec<NumberedLine> {
+    let out: Vec<NumberedLine> = []
+    if start_line == 0 || end_line < start_line {
+        return out
+    }
+    for line in lines {
+        if line.line_no >= start_line && line.line_no <= end_line {
+            out.push(line.clone())
+        }
+    }
+    out
+}

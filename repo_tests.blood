@@ -1,0 +1,131 @@
+namespace ai_room
+
+priv fn test_open_snapshot(repo_path: str) -> RepoSnapshot needs { std.sys.Fs } fails { RepoError } {
+    let (snap, _, _) = open_repo_bundle(repo_path)?
+    snap
+}
+
+priv fn test_read_file_at_head(repo_path: str, rel_path: str) -> RepoFile needs { std.sys.Fs } fails { RepoError } {
+    let (snap, store, tree_oid) = open_repo_bundle(repo_path)?
+    read_file_from_tree(mut store, snap.commit_oid, tree_oid, rel_path)?
+}
+
+test "repo_name_from_root handles windows and posix separators" {
+    assert repo_name_from_root("C:\\Users\\dev\\sample_repo\\") == "sample_repo"
+    assert repo_name_from_root("/tmp/work/sample_repo/") == "sample_repo"
+    assert repo_name_from_root("sample_repo") == "sample_repo"
+    assert repo_name_from_root("///") == "repo"
+}
+
+test "number_lines produces 1-based lines and strips CRLF" {
+    let lines = number_lines("alpha\r\nbeta\ngamma\n")
+    assert lines.len() == 3
+    assert lines[0] == NumberedLine { line_no: 1, text: "alpha" }
+    assert lines[1] == NumberedLine { line_no: 2, text: "beta" }
+    assert lines[2] == NumberedLine { line_no: 3, text: "gamma" }
+    assert number_lines("").is_empty()
+}
+
+test "format_citation_ref and extract_line_range keep exact boundaries" {
+    let rf = RepoFile {
+        path: "src/budget.txt",
+        commit_oid: "440b4042b55ac34c614bcf442ec8b3a43b67516e",
+        blob_oid: "deadbeef",
+        lines: number_lines("l1\nl2\nl3\nl4\n"),
+    }
+    assert format_citation_ref(rf.commit_oid, rf.path, 2, 3) == "src/budget.txt:2-3@440b4042"
+    let slice = extract_line_range(rf.lines.view_of(), 2, 3)
+    assert slice.len() == 2
+    assert slice[0].line_no == 2 && slice[0].text == "l2"
+    assert slice[1].line_no == 3 && slice[1].text == "l3"
+    assert extract_line_range(rf.lines.view_of(), 0, 2).is_empty()
+    assert extract_line_range(rf.lines.view_of(), 3, 2).is_empty()
+}
+
+test "decode_utf8_lines rejects binary NUL bytes and invalid UTF-8 sequences" {
+    let nul_bytes: Vec<u8> = [0x61u8, 0x00u8, 0x62u8]
+    assert (try decode_utf8_lines(nul_bytes.view_of(), "bin.dat")) is .Err(.BinaryOrInvalidUtf8 { .. })
+
+    let bad_utf8: Vec<u8> = [0xFFu8, 0xFEu8, 0xFDu8]
+    assert (try decode_utf8_lines(bad_utf8.view_of(), "bad.txt")) is .Err(.BinaryOrInvalidUtf8 { .. })
+
+    let ok_bytes: Vec<u8> = [0x68u8, 0x69u8, 0x0Au8]
+    let lines = decode_utf8_lines(ok_bytes.view_of(), "ok.txt")?
+    assert lines.len() == 1 && lines[0].text == "hi"
+}
+
+test "open_repo_bundle and read_file_from_tree inspect local fixture repo read-only" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_repo_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_dir = create_sample_fixture_repo(tmp.path())?
+
+        let snap = test_open_snapshot(repo_dir)?
+        assert snap.name == "sample_repo"
+        assert snap.branch == "main"
+        assert snap.commit_oid.len() == 40
+        assert snap.short_commit.len() == 8
+        assert snap.commit_summary == "Initial read-only fixture commit"
+        assert snap.tracked_files.len() == 4
+        assert snap.tracked_files[0] == "README.md"
+        assert snap.tracked_files[1] == "docs/notes.md"
+        assert snap.tracked_files[2] == "src/budget.txt"
+        assert snap.tracked_files[3] == "src/citation.txt"
+
+        let (snap2, store2, tree_oid2) = open_repo_bundle(repo_dir)?
+        for path in snap2.tracked_files {
+            let entry_file = read_file_from_tree(mut store2, snap2.commit_oid, tree_oid2, path)?
+            assert entry_file.commit_oid == snap2.commit_oid
+            assert !entry_file.lines.is_empty()
+        }
+
+        let rf = test_read_file_at_head(repo_dir, "src/budget.txt")?
+        assert rf.path == "src/budget.txt"
+        assert rf.commit_oid == snap.commit_oid
+        assert rf.lines.len() == 12
+        assert rf.lines[0].line_no == 1
+        assert rf.lines[3].line_no == 4
+        assert rf.lines[3].text == "const MAX_CALLS_PER_ROOM = 12"
+        assert rf.lines[9].line_no == 10
+        assert rf.lines[9].text.contains("if calls_used >= max_calls:")
+
+        let formatted = format_numbered_file(rf)
+        assert formatted.contains("path: src/budget.txt @ ${snap.commit_oid}")
+        assert formatted.contains("   4 | const MAX_CALLS_PER_ROOM = 12")
+        assert formatted.contains("  10 |     if calls_used >= max_calls:")
+    }
+}
+
+test "read_file_from_tree rejects missing file, empty path, directory path, and binary blob" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_repo_err_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_dir = create_sample_fixture_repo(tmp.path())?
+
+        let missing = try test_read_file_at_head(repo_dir, "does/not/exist.txt")
+        assert missing is .Err(.PathNotFound { .. })
+
+        let empty = try test_read_file_at_head(repo_dir, "")
+        assert empty is .Err(.PathNotFound { .. })
+
+        let dir_entry = try test_read_file_at_head(repo_dir, "src")
+        assert dir_entry is .Err(.NotAFile { .. })
+
+        let bin_repo = create_binary_blob_repo(tmp.path())?
+        let bin_res = try test_read_file_at_head(bin_repo, "logo.bin")
+        assert bin_res is .Err(.BinaryOrInvalidUtf8 { .. })
+    }
+}
+
+test "open_repo_bundle rejects non-repository directory and unborn HEAD" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_non_repo_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let res = try test_open_snapshot(tmp.path())
+        assert res is .Err(.NotARepo)
+
+        let unborn = create_unborn_head_repo(tmp.path())?
+        let res_unborn = try test_open_snapshot(unborn)
+        assert res_unborn is .Err(.EmptyHead)
+    }
+}

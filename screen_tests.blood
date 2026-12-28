@@ -1,0 +1,212 @@
+namespace ai_room
+
+priv fn sample_screen_state() -> ScreenState {
+    ScreenState {
+        repo_name: "sample_repo",
+        branch: "main",
+        commit_oid: "440b4042b55ac34c614bcf442ec8b3a43b67516e",
+        short_commit: "440b4042",
+        files: [
+            LoadedFile {
+                path: "README.md",
+                blob_oid: "aaa111",
+                lines: number_lines("# Sample Service\nRead-only fixture.\n"),
+            },
+            LoadedFile {
+                path: "src/budget.txt",
+                blob_oid: "bbb222",
+                lines: number_lines("line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n"),
+            },
+            LoadedFile {
+                path: "src/unsafe.txt",
+                blob_oid: "ccc333",
+                lines: [NumberedLine { line_no: 1, text: "\x1b[31mSAFE_LABEL\x1b[0m" }],
+            },
+        ],
+        selected_index: 0,
+        scroll_offset: 0,
+    }
+}
+
+priv fn test_press(mut app: tui.TestApp<UiMsg>, mut state: ScreenState, code: u32, mods: u8) -> tui.Action {
+    if app.press(code, mods) is .Some(msg_idx) {
+        update_screen(mut state, app.rt.view.msgs[msg_idx])
+    } else {
+        let ev = terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+        handle_key(mut state, ev)
+    }
+}
+
+test "headless TUI renders repo name, commit, tracked files, and numbered file content" {
+    let state = sample_screen_state()
+    let app = tui.TestApp.new<UiMsg>(120, 24)
+    let _ = app.draw { mut v => draw_screen(state, mut v) }
+
+    assert app.contains("repo: sample_repo")
+    assert app.contains("commit: 440b4042")
+    assert app.contains("Tracked files (3)")
+    assert app.contains("> README.md")
+    assert app.contains("src/budget.txt")
+    assert app.contains("File: README.md (2 lines)")
+    assert app.contains("1 | # Sample Service")
+    assert app.contains("2 | Read-only fixture.")
+
+    let issues = tui.lint_layout(app.rt.view.decl, app.rt.laid)
+    assert issues.is_empty()
+    let focus_issues = tui.audit_focus(app.rt)
+    assert focus_issues.is_empty()
+}
+
+test "headless TUI switches selected file via Tab+Enter and via j/k keys" {
+    let state = sample_screen_state()
+    let app = tui.TestApp.new<UiMsg>(120, 24)
+    let _ = app.draw { mut v => draw_screen(state, mut v) }
+    assert state.selected_index == 0
+
+    // Tab moves focus from file_0 button to file_1 button; Enter activates SelectFile(1)
+    let _ = test_press(mut app, mut state, terminal.KEY_TAB, 0)
+    let act_enter = test_press(mut app, mut state, terminal.KEY_ENTER, 0)
+    assert act_enter == .Redraw
+    assert state.selected_index == 1
+    let _ = app.draw { mut v => draw_screen(state, mut v) }
+    assert app.contains("File: src/budget.txt (8 lines)")
+    assert app.contains("1 | line1")
+    assert app.contains("6 | line6")
+
+    // Scroll down with 'd' and verify viewer shifts top line
+    let act_scroll = test_press(mut app, mut state, 'd', 0)
+    assert act_scroll == .Redraw
+    assert state.scroll_offset == 5
+    let _ = app.draw { mut v => draw_screen(state, mut v) }
+    assert app.contains("top line: 6")
+    assert app.contains("6 | line6")
+
+    // Scroll back up with 'u'
+    let _ = test_press(mut app, mut state, 'u', 0)
+    assert state.scroll_offset == 0
+
+    // Keyboard 'k' moves back to index 0; 'q' quits
+    let act_up = test_press(mut app, mut state, 'k', 0)
+    assert act_up == .Redraw
+    assert state.selected_index == 0
+    let act_quit = test_press(mut app, mut state, 'q', 0)
+    assert act_quit == .Quit
+}
+
+test "headless TUI loads real local Git repo and selects tracked file without a terminal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_screen_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_dir = create_sample_fixture_repo(tmp.path())?
+
+        let state = load_screen_state(repo_dir)?
+        let app = tui.TestApp.new<UiMsg>(120, 28)
+        let _ = app.draw { mut v => draw_screen(state, mut v) }
+
+        assert app.contains("repo: sample_repo")
+        assert app.contains("branch: main")
+        assert app.contains("Tracked files (4)")
+        assert app.contains("src/budget.txt")
+
+        // Find src/budget.txt and select it via UiMsg.SelectFile
+        let budget_idx: u64 = 0
+        for i in 0..state.files.len() {
+            if state.files[i].path == "src/budget.txt" {
+                budget_idx = i
+                break
+            }
+        }
+        let act = update_screen(mut state, .SelectFile(budget_idx))
+        assert act == .Redraw
+        let _ = app.draw { mut v => draw_screen(state, mut v) }
+        assert app.contains("File: src/budget.txt (12 lines)")
+        assert app.contains("4 | const MAX_CALLS_PER_ROOM = 12")
+    }
+}
+
+test "headless TUI sanitizes untrusted escape sequences in content, paths, and repo_name" {
+    let state = ScreenState {
+        repo_name: "evil\x1b]2;TITLE\x07repo",
+        branch: "main",
+        commit_oid: "440b4042b55ac34c614bcf442ec8b3a43b67516e",
+        short_commit: "440b4042",
+        files: [
+            LoadedFile {
+                path: "src/\x1b[31mpath\x07\n.txt",
+                blob_oid: "ccc333",
+                lines: [NumberedLine { line_no: 1, text: "\x1b[31mSAFE_LABEL\x1b[0m" }],
+            },
+        ],
+        selected_index: 0,
+        scroll_offset: 0,
+    }
+    let app = tui.TestApp.new<UiMsg>(120, 24)
+    let _ = app.draw { mut v => draw_screen(state, mut v) }
+    let screen_txt = app.text()
+    assert screen_txt.contains("SAFE_LABEL")
+    assert !screen_txt.contains("\x1b")
+    assert !screen_txt.contains("\x07")
+
+    let safe_title = sanitize_terminal_label(state.repo_name)
+    assert !safe_title.contains("\x1b")
+    assert !safe_title.contains("\x07")
+    assert safe_title.contains("evil") && safe_title.contains("repo")
+
+    let empty_state = ScreenState {
+        repo_name: "empty_repo",
+        branch: "main",
+        commit_oid: "0000000000000000000000000000000000000000",
+        short_commit: "00000000",
+        files: [],
+    }
+    let _ = app.draw { mut v => draw_screen(empty_state, mut v) }
+    assert app.contains("(no tracked files)")
+    assert handle_key(mut empty_state, terminal.Event.Key { code: 'j', mods: 0, kind: terminal.KEY_PRESS }) == .None
+}
+
+test "headless TUI windows large file lists without layout overflow and survives tiny viewports" {
+    let files: Vec<LoadedFile> = []
+    for i in 0..30u64 {
+        files.push(LoadedFile {
+            path: "src/file_$i.txt",
+            blob_oid: "oid_$i",
+            lines: [NumberedLine { line_no: 1, text: "content of file $i" }],
+        })
+    }
+    let state = ScreenState {
+        repo_name: "big_repo",
+        branch: "main",
+        commit_oid: "440b4042b55ac34c614bcf442ec8b3a43b67516e",
+        short_commit: "440b4042",
+        files,
+        selected_index: 0,
+        scroll_offset: 0,
+    }
+    let app = tui.TestApp.new<UiMsg>(120, 24)
+    let _ = app.draw { mut v => draw_screen(state, mut v) }
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+
+    // Navigate down 24 times to file 24 (past 16-row pane height)
+    for _ in 0..24u64 {
+        let act = handle_key(mut state, terminal.Event.Key { code: 'j', mods: 0, kind: terminal.KEY_PRESS })
+        assert act == .Redraw
+    }
+    assert state.selected_index == 24
+    let _ = app.draw { mut v => draw_screen(state, mut v) }
+    assert app.contains("> src/file_24.txt")
+    assert app.contains("content of file 24")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+
+    // Tiny viewport (80x8: chrome-only height) must clamp to 0 body rows with zero layout overflow
+    let tiny8 = tui.TestApp.new<UiMsg>(80, 8)
+    let _ = tiny8.draw { mut v => draw_screen(state, mut v) }
+    assert tiny8.contains("repo: big_repo")
+    assert tui.lint_layout(tiny8.rt.view.decl, tiny8.rt.laid).is_empty()
+
+    // Minimal content viewport (80x9: 1 body row) renders selected file and line 1 with zero overflow
+    let tiny9 = tui.TestApp.new<UiMsg>(80, 9)
+    let _ = tiny9.draw { mut v => draw_screen(state, mut v) }
+    assert tiny9.contains("> src/file_24.txt")
+    assert tiny9.contains("content of file 24")
+    assert tui.lint_layout(tiny9.rt.view.decl, tiny9.rt.laid).is_empty()
+}

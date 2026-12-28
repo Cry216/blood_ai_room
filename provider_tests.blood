@@ -1,0 +1,232 @@
+namespace ai_room
+
+priv fn default_policy() -> BudgetPolicy {
+    BudgetPolicy {
+        max_calls: 3,
+        max_input_tokens: 4_000,
+        max_output_tokens: 1_000,
+        max_total_tokens: 4_500,
+        max_cost_micro_usd: 5_000,
+    }
+}
+
+priv fn default_request() -> ModelRequest {
+    ModelRequest {
+        model: "stub-analyst-v1",
+        repo_name: "sample_repo",
+        commit_oid: "440b4042b55ac34c614bcf442ec8b3a43b67516e",
+        prompt: "Check call limits.",
+        est_input_tokens: 500,
+        max_output_tokens: 200,
+        est_cost_micro_usd: 250,
+    }
+}
+
+layer ModelProvider.MustNotRun: ModelProvider {
+    fn invoke_raw(_req: ModelRequest) -> str fails { ProviderError } {
+        fail ProviderError.TransportFailed { detail: "provider should not have been called" }
+    }
+}
+
+test "ModelProvider.Stub roundtrip parses reply, updates ledger, and verifies against real Git repo" {
+    provide { std.sys.Host, ModelProvider.Stub } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_provider_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_dir = create_sample_fixture_repo(tmp.path())?
+
+        let state = load_screen_state(repo_dir)?
+        let policy = default_policy()
+        let ledger = BudgetLedger {}
+
+        let reply = execute_guarded_request(default_request(), policy, mut ledger)?
+        assert reply.model == "stub-analyst-v1"
+        assert reply.citations.len() == 1
+        assert reply.citations[0].path == "src/budget.txt"
+        assert reply.citations[0].start_line == 9
+        assert reply.citations[0].end_line == 12
+        assert ledger.calls_used == 1
+        assert ledger.input_tokens_used == 500
+        assert ledger.output_tokens_used == 96
+        assert ledger.cost_micro_usd_used == 150
+
+        verify_citations(reply, state.files)?
+    }
+}
+
+test "parse_model_reply decodes raw literal JSON string via StubRaw" {
+    let raw = r#"{"model":"mock-a","summary":"Budget guard confirmed.","citations":[{"path":"src/budget.txt","start_line":4,"end_line":7,"quote":"MAX_CALLS_PER_ROOM"}],"usage":{"input_tokens":120,"output_tokens":45,"cost_micro_usd":80}}"#
+    provide { ModelProvider.StubRaw(raw) } {
+        let policy = default_policy()
+        let ledger = BudgetLedger {}
+        let reply = execute_guarded_request(default_request(), policy, mut ledger)?
+        assert reply.model == "mock-a"
+        assert reply.summary == "Budget guard confirmed."
+        assert reply.citations.len() == 1
+        assert reply.citations[0].start_line == 4
+        assert reply.citations[0].end_line == 7
+        assert ledger.cost_micro_usd_used == 80
+    }
+}
+
+test "parse_model_reply rejects malformed JSON and invalid structural fields" {
+    let bad_json = try parse_model_reply("{not valid json")
+    assert bad_json is .Err(.InvalidJson { .. })
+
+    let empty_summary = r#"{"model":"m","summary":"   ","citations":[],"usage":{"input_tokens":1,"output_tokens":1,"cost_micro_usd":1}}"#
+    let res_summary = try parse_model_reply(empty_summary)
+    assert res_summary is .Err(.InvalidReply { .. })
+
+    let zero_line = r#"{"model":"m","summary":"ok","citations":[{"path":"a.txt","start_line":0,"end_line":2,"quote":"x"}],"usage":{"input_tokens":1,"output_tokens":1,"cost_micro_usd":1}}"#
+    let res_zero = try parse_model_reply(zero_line)
+    assert res_zero is .Err(.InvalidCitation { .. })
+
+    let inverted_range = r#"{"model":"m","summary":"ok","citations":[{"path":"a.txt","start_line":5,"end_line":3,"quote":"x"}],"usage":{"input_tokens":1,"output_tokens":1,"cost_micro_usd":1}}"#
+    let res_inv = try parse_model_reply(inverted_range)
+    assert res_inv is .Err(.InvalidCitation { .. })
+}
+
+test "verify_citations rejects missing files, out-of-range lines, and quote mismatches" {
+    let files: Vec<LoadedFile> = [
+        LoadedFile {
+            path: "src/budget.txt",
+            blob_oid: "111",
+            lines: number_lines("alpha\nbeta\ngamma\n"),
+        }
+    ]
+
+    let missing_file = ModelReply {
+        model: "m",
+        summary: "s",
+        citations: [CodeCitation { path: "nope.txt", start_line: 1, end_line: 1, quote: "alpha" }],
+        usage: TokenUsage { input_tokens: 1, output_tokens: 1, cost_micro_usd: 1 },
+    }
+    assert (try verify_citations(missing_file, files)) is .Err(.InvalidCitation { .. })
+
+    let oob_line = ModelReply {
+        model: "m",
+        summary: "s",
+        citations: [CodeCitation { path: "src/budget.txt", start_line: 1, end_line: 99, quote: "alpha" }],
+        usage: TokenUsage { input_tokens: 1, output_tokens: 1, cost_micro_usd: 1 },
+    }
+    assert (try verify_citations(oob_line, files)) is .Err(.InvalidCitation { .. })
+
+    let bad_quote = ModelReply {
+        model: "m",
+        summary: "s",
+        citations: [CodeCitation { path: "src/budget.txt", start_line: 1, end_line: 2, quote: "NOT_PRESENT" }],
+        usage: TokenUsage { input_tokens: 1, output_tokens: 1, cost_micro_usd: 1 },
+    }
+    assert (try verify_citations(bad_quote, files)) is .Err(.InvalidCitation { .. })
+
+    // Direct call with 0..0 or inverted range and empty quote must still fail
+    let zero_empty = ModelReply {
+        model: "m",
+        summary: "s",
+        citations: [CodeCitation { path: "src/budget.txt", start_line: 0, end_line: 0, quote: "" }],
+        usage: TokenUsage { input_tokens: 1, output_tokens: 1, cost_micro_usd: 1 },
+    }
+    assert (try verify_citations(zero_empty, files)) is .Err(.InvalidCitation { .. })
+
+    let inv_empty = ModelReply {
+        model: "m",
+        summary: "s",
+        citations: [CodeCitation { path: "src/budget.txt", start_line: 3, end_line: 1, quote: "" }],
+        usage: TokenUsage { input_tokens: 1, output_tokens: 1, cost_micro_usd: 1 },
+    }
+    assert (try verify_citations(inv_empty, files)) is .Err(.InvalidCitation { .. })
+
+    // Valid verbatim multi-line quote spanning lines 1..2 (with LF and CRLF) must pass
+    let multi_ok = ModelReply {
+        model: "m",
+        summary: "s",
+        citations: [CodeCitation { path: "src/budget.txt", start_line: 1, end_line: 2, quote: "alpha\r\nbeta" }],
+        usage: TokenUsage { input_tokens: 1, output_tokens: 1, cost_micro_usd: 1 },
+    }
+    verify_citations(multi_ok, files)?
+
+    // Multi-line quote spanning outside the cited 1..2 range must fail
+    let multi_oob = ModelReply {
+        model: "m",
+        summary: "s",
+        citations: [CodeCitation { path: "src/budget.txt", start_line: 1, end_line: 2, quote: "beta\ngamma" }],
+        usage: TokenUsage { input_tokens: 1, output_tokens: 1, cost_micro_usd: 1 },
+    }
+    assert (try verify_citations(multi_oob, files)) is .Err(.InvalidCitation { .. })
+}
+
+test "pre-call budget gate blocks calls, tokens, cost, and overflow before invoking provider" {
+    provide { ModelProvider.MustNotRun } {
+        let policy = default_policy()
+
+        // Call limit reached -> MustNotRun is NEVER invoked
+        let full_calls = BudgetLedger { calls_used: 3 }
+        let r_calls = try execute_guarded_request(default_request(), policy, mut full_calls)
+        assert r_calls is .Err(.Budget(.CallLimitExceeded { .. }))
+
+        // Input token limit exceeded
+        let high_in = ModelRequest { est_input_tokens: 4_001, ..default_request() }
+        let l_in = BudgetLedger {}
+        let r_in = try execute_guarded_request(high_in, policy, mut l_in)
+        assert r_in is .Err(.Budget(.InputTokenLimitExceeded { .. }))
+
+        // Output token limit exceeded
+        let high_out = ModelRequest { max_output_tokens: 1_001, ..default_request() }
+        let l_out = BudgetLedger {}
+        let r_out = try execute_guarded_request(high_out, policy, mut l_out)
+        assert r_out is .Err(.Budget(.OutputTokenLimitExceeded { .. }))
+
+        // Total token limit exceeded (input 3900 + output 700 = 4600 > 4500)
+        let high_tot = ModelRequest { est_input_tokens: 3_900, max_output_tokens: 700, ..default_request() }
+        let l_tot = BudgetLedger {}
+        let r_tot = try execute_guarded_request(high_tot, policy, mut l_tot)
+        assert r_tot is .Err(.Budget(.TotalTokenLimitExceeded { .. }))
+
+        // Cost ceiling exceeded
+        let high_cost = ModelRequest { est_cost_micro_usd: 5_001, ..default_request() }
+        let l_cost = BudgetLedger {}
+        let r_cost = try execute_guarded_request(high_cost, policy, mut l_cost)
+        assert r_cost is .Err(.Budget(.CostLimitExceeded { .. }))
+
+        // Overflow safety near u64.MAX
+        let near_max = BudgetLedger { input_tokens_used: std.u64.MAX - 10 }
+        let r_ovf = try execute_guarded_request(default_request(), policy, mut near_max)
+        assert r_ovf is .Err(.Budget(.InputTokenLimitExceeded { .. }))
+    }
+}
+
+test "post-call settlement catches actual usage overage exceeding policy" {
+    let overage_json = r#"{"model":"mock-a","summary":"Verbose output.","citations":[],"usage":{"input_tokens":500,"output_tokens":200,"cost_micro_usd":9999}}"#
+    provide { ModelProvider.StubRaw(overage_json) } {
+        let policy = default_policy()
+        let ledger = BudgetLedger {}
+        let res = try execute_guarded_request(default_request(), policy, mut ledger)
+        assert res is .Err(.Budget(.CostLimitExceeded { .. }))
+        assert ledger.calls_used == 1
+        assert ledger.cost_micro_usd_used == 9_999
+    }
+}
+
+test "failed and malformed provider calls still consume max_calls budget" {
+    let policy = default_policy()
+    let ledger = BudgetLedger {}
+
+    // Two malformed JSON replies + one transport failure consume all 3 allowed calls
+    provide { ModelProvider.StubRaw("{not json") } {
+        let r1 = try execute_guarded_request(default_request(), policy, mut ledger)
+        assert r1 is .Err(.InvalidJson { .. })
+        let r2 = try execute_guarded_request(default_request(), policy, mut ledger)
+        assert r2 is .Err(.InvalidJson { .. })
+    }
+    assert ledger.calls_used == 2
+
+    provide { ModelProvider.MustNotRun } {
+        let r3 = try execute_guarded_request(default_request(), policy, mut ledger)
+        assert r3 is .Err(.TransportFailed { .. })
+        assert ledger.calls_used == 3
+
+        // 4th call MUST be blocked by budget BEFORE MustNotRun executes
+        let r4 = try execute_guarded_request(default_request(), policy, mut ledger)
+        assert r4 is .Err(.Budget(.CallLimitExceeded { .. }))
+        assert ledger.calls_used == 3
+    }
+}

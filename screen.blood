@@ -1,0 +1,316 @@
+namespace ai_room
+
+@derive(Copy, Eq)
+pub enum UiMsg {
+    SelectFile(u64)
+    ScrollDown
+    ScrollUp
+}
+
+@derive(Eq, Show)
+pub struct LoadedFile {
+    pub path: str
+    pub blob_oid: str
+    pub lines: Vec<NumberedLine>
+    pub error: str = ""
+}
+
+pub struct ScreenState {
+    pub repo_name: str
+    pub branch: str
+    pub commit_oid: str
+    pub short_commit: str
+    pub files: Vec<LoadedFile>
+    pub selected_index: u64 = 0
+    pub scroll_offset: u64 = 0
+}
+
+const SCROLL_STEP: u64 = 5
+
+/// Sanitizes untrusted strings for single-line terminal labels and OSC window titles.
+pub fn sanitize_terminal_label(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    terminal.push_sanitized(mut out, s, false)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Computes a bounded visible `[start, end)` window keeping `selected` inside `max_visible` rows.
+priv fn list_visible_window(total: u64, selected: u64, max_visible: u64) -> (u64, u64) {
+    if total == 0 || max_visible == 0 {
+        return (0, 0)
+    }
+    if total <= max_visible {
+        return (0, total)
+    }
+    let clamped_sel = if selected < total { selected } else { total - 1 }
+    let half = max_visible / 2
+    let start = if clamped_sel > half { clamped_sel - half } else { 0 }
+    let max_start = total - max_visible
+    let final_start = if start > max_start { max_start } else { start }
+    (final_start, final_start + max_visible)
+}
+
+/// Builds a pure in-memory ScreenState from a single atomic HEAD snapshot (one store open).
+pub fn load_screen_state(repo_path: str) -> ScreenState needs { std.sys.Fs } fails { RepoError } {
+    let (snap, store, tree_oid) = open_repo_bundle(repo_path)?
+    let files: Vec<LoadedFile> = []
+
+    for rel_path in snap.tracked_files {
+        let loaded = try {
+            let rf = read_file_from_tree(mut store, snap.commit_oid, tree_oid, rel_path)?
+            LoadedFile {
+                path: rf.path,
+                blob_oid: rf.blob_oid,
+                lines: rf.lines,
+                error: "",
+            }
+        } catch {
+            e => LoadedFile {
+                path: rel_path.clone(),
+                blob_oid: "",
+                lines: [],
+                error: "unavailable: $e",
+            }
+        }
+        files.push(move loaded)
+    }
+
+    ScreenState {
+        repo_name: snap.name,
+        branch: snap.branch,
+        commit_oid: snap.commit_oid,
+        short_commit: snap.short_commit,
+        files,
+        selected_index: 0,
+        scroll_offset: 0,
+    }
+}
+
+pub fn ScreenState.active_path(s: ScreenState) -> str {
+    if s.files.get_view(s.selected_index) is .Some(f) {
+        f.path.clone()
+    } else {
+        "<no tracked files>"
+    }
+}
+
+pub fn ScreenState.active_line_count(s: ScreenState) -> u64 {
+    if s.files.get_view(s.selected_index) is .Some(f) {
+        f.lines.len()
+    } else {
+        0
+    }
+}
+
+/// Declarative Blood TUI screen: header (repo + commit), interactive file list, line-numbered viewer.
+pub fn draw_screen(s: ScreenState, mut v: tui.View<UiMsg>) {
+    let total_files = s.files.len()
+    let active_path = s.active_path()
+    let active_lines = s.active_line_count()
+    let avail_rows = v.height()
+    let pane_rows: u64 = if avail_rows > 8u16 { (avail_rows - 8u16).to_u64() } else { 0 }
+
+    v.col(tui.Box { width: .Fill, height: .Fill, gap: 0 }) { mut v =>
+        // Header bar: repo name, branch, and commit OID
+        v.box(tui.Box {
+            width: .Fill,
+            border: .Single,
+            padding: tui.Insets { left: 1, right: 1 },
+        }) { mut v =>
+            v.text_untrusted(
+                "AI Room | repo: ${s.repo_name} | branch: ${s.branch} | commit: ${s.short_commit} (${s.commit_oid})",
+                .{ bold: true },
+            )
+        }
+
+        // Main split area: tracked file picker (left) + line-numbered source viewer (right)
+        v.row(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { mut v =>
+            // Left column: bounded viewport over selectable tracked files
+            v.col(tui.Box {
+                width: .Fixed { cells: 30 },
+                height: .Fill,
+                border: .Single,
+                padding: tui.Insets { left: 1, right: 1 },
+            }) { mut v =>
+                v.text("Tracked files ($total_files)", .{ bold: true })
+                v.divider(.{})
+                if total_files == 0 {
+                    v.text("(no tracked files)", .{ dim: true })
+                } else {
+                    let (list_start, list_end) = list_visible_window(total_files, s.selected_index, pane_rows)
+                    for i in list_start..list_end {
+                        let safe_path = sanitize_terminal_label(s.files[i].path)
+                        let is_selected = i == s.selected_index
+                        let prefix = if is_selected { "> " } else { "  " }
+                        let label = "$prefix$safe_path"
+                        let emphasis = if is_selected { tui.Emphasis.Primary } else { tui.Emphasis.Secondary }
+                        v.button(
+                            "file_$i",
+                            label,
+                            .SelectFile(i),
+                            .{ width: .Fill, bold: is_selected, emphasis },
+                        )
+                    }
+                }
+            }
+
+            // Right column: file viewer with path and 1-based line numbers
+            v.col(tui.Box {
+                width: .Fill,
+                height: .Fill,
+                border: .Single,
+                padding: tui.Insets { left: 1, right: 1 },
+            }) { mut v =>
+                v.text_untrusted("File: $active_path ($active_lines lines)", .{ bold: true })
+                v.divider(.{})
+                if s.files.get_view(s.selected_index) is .Some(entry) {
+                    if !entry.error.is_empty() {
+                        v.text_untrusted(entry.error, .{ dim: true })
+                    } else if entry.lines.is_empty() {
+                        v.text("(empty file)", .{ dim: true })
+                    } else {
+                        let start = if s.scroll_offset < entry.lines.len() { s.scroll_offset } else { 0 }
+                        let end = if start + pane_rows < entry.lines.len() {
+                            start + pane_rows
+                        } else {
+                            entry.lines.len()
+                        }
+                        for idx in start..end {
+                            let line = entry.lines[idx]
+                            let rendered = "${format_line_prefix(line.line_no)}${line.text}"
+                            v.text_untrusted(rendered, .{})
+                        }
+                    }
+                } else {
+                    v.text("Select a file to inspect.", .{ dim: true })
+                }
+            }
+        }
+
+        // Bottom status bar
+        let display_idx = if total_files > 0 { s.selected_index + 1 } else { 0 }
+        let display_line = s.scroll_offset + 1
+        v.box(tui.Box {
+            width: .Fill,
+            padding: tui.Insets { left: 1, right: 1 },
+        }) { mut v =>
+            v.text_untrusted(
+                "[$display_idx/$total_files] $active_path | top line: $display_line | Tab/Enter or j/k: file | d/u: scroll | q: quit",
+                .{ dim: true },
+            )
+        }
+    }
+}
+
+/// Applies a UI message to ScreenState.
+pub fn update_screen(mut s: ScreenState, msg: UiMsg) -> tui.Action {
+    match msg {
+        .SelectFile(idx) => {
+            if idx < s.files.len() {
+                s.selected_index = idx
+                s.scroll_offset = 0
+                .Redraw
+            } else {
+                .None
+            }
+        }
+        .ScrollDown => {
+            scroll_viewer_down(mut s)
+            .Redraw
+        }
+        .ScrollUp => {
+            scroll_viewer_up(mut s)
+            .Redraw
+        }
+    }
+}
+
+priv fn scroll_viewer_down(mut s: ScreenState) {
+    let total = s.active_line_count()
+    if total <= 1 {
+        return
+    }
+    let max_offset = total - 1
+    let next = s.scroll_offset + SCROLL_STEP
+    s.scroll_offset = if next > max_offset { max_offset } else { next }
+}
+
+priv fn scroll_viewer_up(mut s: ScreenState) {
+    if s.scroll_offset >= SCROLL_STEP {
+        s.scroll_offset -= SCROLL_STEP
+    } else {
+        s.scroll_offset = 0
+    }
+}
+
+/// Handles keyboard navigation and quit events not consumed by a focused widget.
+pub fn handle_key(mut s: ScreenState, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('q', 0), ev) || tui.matches_chord(tui.chord('Q', 0), ev) {
+        return .Quit
+    }
+    if tui.matches_chord(tui.chord('j', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) {
+        if s.files.len() > 0 && s.selected_index + 1 < s.files.len() {
+            s.selected_index += 1
+            s.scroll_offset = 0
+            return .Redraw
+        }
+        return .None
+    }
+    if tui.matches_chord(tui.chord('k', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) {
+        if s.selected_index > 0 {
+            s.selected_index -= 1
+            s.scroll_offset = 0
+            return .Redraw
+        }
+        return .None
+    }
+    if tui.matches_chord(tui.chord('d', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, 0), ev) {
+        scroll_viewer_down(mut s)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('u', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev) {
+        scroll_viewer_up(mut s)
+        return .Redraw
+    }
+    .None
+}
+
+/// Starts the live interactive TUI session on the host terminal.
+pub fn run_tui(repo_path: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+} {
+    let state = try {
+        load_screen_state(repo_path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("ai_room: failed to open repo '$repo_path': $e")
+            return 1
+        }
+    }
+
+    let safe_title_repo = sanitize_terminal_label(state.repo_name)
+    let config = tui.RunConfig { title: "AI Room - $safe_title_repo" }
+    let rt = tui.Runtime.new<UiMsg>(100, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<UiMsg>(16)
+    defer std.sync.Channel.release(inbox)
+
+    let status = tui.run(
+        mut rt,
+        mut state,
+        config,
+        wake,
+        inbox,
+        { mut s, mut v => draw_screen(s, mut v) },
+        { mut s, move msg => update_screen(mut s, msg) },
+        { mut s, ev, _ => handle_key(mut s, ev) },
+    )
+    if status == 0 { 0 } else { 1 }
+}

@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.25"
+
+jobs:
+  check-test-build:
+    name: Blood 0.0.25 (Ubuntu x86-64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify Clang 16+
+        run: clang --version
+
+      - name: Install pinned Blood 0.0.25 (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${ver}/tools/install/install.sh" -o "${tmp}/install.sh"
+          sh "${tmp}/install.sh" --version "${ver}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
+      - name: Check (frozen, all errors)
+        run: blood --frozen check --all-errors
+
+      - name: Lint
+        run: blood lint
+
+      - name: Test
+        run: blood test --show-output
+
+      - name: Build & smoke-test binary
+        run: |
+          blood build ai_room.main -o ./ai_room
+          ./ai_room --help
+          ./ai_room --inspect . package.blood

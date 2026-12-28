@@ -1,0 +1,127 @@
+namespace ai_room
+
+priv fn write_loose_object(
+    git_dir: str,
+    kind: git.ObjectKind,
+    payload: [u8],
+) -> git.Oid needs { std.sys.Fs } fails { std.sys.IoError } {
+    let oid = git.Oid.hash_object(.Sha1, kind, payload)
+    let hex = oid.to_hex()
+    let fanout = hex[0..2].clone()
+    let rest = hex[2..40].clone()
+    let obj_dir = std.path.join(std.path.join(git_dir, "objects"), fanout)
+    std.sys.Fs.make_dir_all(obj_dir)?
+
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(kind.name())
+    raw.push_byte(' ')
+    raw.push_u64(payload.len())
+    raw.push_byte(0u8)
+    raw.push_bytes(payload)
+
+    let compressed = std.compress.deflate.deflate_zlib(raw.view_of())
+    let obj_path = std.path.join(obj_dir, rest)
+    std.sys.Fs.write(obj_path, compressed)?
+    oid
+}
+
+priv fn push_tree_entry(mut buf: std.bytes.Bytes, mode: str, name: str, oid: git.Oid) {
+    buf.push_str(mode)
+    buf.push_byte(' ')
+    buf.push_str(name)
+    buf.push_byte(0u8)
+    for i in 0..20u64 {
+        buf.push_byte(oid.byte(i))
+    }
+}
+
+priv fn create_sample_fixture_repo(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let repo_dir = std.path.join(root, "sample_repo")
+    let git_dir = std.path.join(repo_dir, ".git")
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects"))?
+
+    let readme_txt = "# Sample Service\n\nMinimal local fixture repository for AI Room read-only evidence inspection.\nThis repository contains static source samples and is never executed.\n"
+    let notes_txt = "# Architecture Notes\n\n1. Inspect repository read-only via git object store and index.\n2. Never execute untrusted repository code during analysis.\n3. Attach commit OID, file path, and 1-based line numbers to every claim.\n"
+    let budget_txt = "// Budget policy sample (read-only fixture, not executed)\nmodule budget\n\nconst MAX_CALLS_PER_ROOM = 12\nconst MAX_INPUT_TOKENS = 32000\nconst MAX_OUTPUT_TOKENS = 8000\nconst MAX_COST_MICRO_USD = 250000\n\nfn check_call_budget(calls_used, max_calls):\n    if calls_used >= max_calls:\n        return ERR_CALL_LIMIT_EXCEEDED\n    return OK\n"
+    let citation_txt = "// Citation anchor specification (read-only fixture)\nmodule citation\n\nstruct EvidenceAnchor:\n    commit_oid: string\n    rel_path: string\n    line_start: uint\n    line_end: uint\n    quote_hash: string\n\n// Every debate claim must reference an immutable commit OID and 1-based lines.\n"
+
+    let readme_oid = write_loose_object(git_dir, .Blob, std.bytes.of_str(readme_txt).view_of())?
+    let notes_oid = write_loose_object(git_dir, .Blob, std.bytes.of_str(notes_txt).view_of())?
+    let budget_oid = write_loose_object(git_dir, .Blob, std.bytes.of_str(budget_txt).view_of())?
+    let citation_oid = write_loose_object(git_dir, .Blob, std.bytes.of_str(citation_txt).view_of())?
+
+    // Subtree: docs/ (entries sorted by Git tree order)
+    let docs_tree = std.bytes.Bytes.new()
+    push_tree_entry(mut docs_tree, "100644", "notes.md", notes_oid)
+    let docs_tree_oid = write_loose_object(git_dir, .Tree, docs_tree.view_of())?
+
+    // Subtree: src/
+    let src_tree = std.bytes.Bytes.new()
+    push_tree_entry(mut src_tree, "100644", "budget.txt", budget_oid)
+    push_tree_entry(mut src_tree, "100644", "citation.txt", citation_oid)
+    let src_tree_oid = write_loose_object(git_dir, .Tree, src_tree.view_of())?
+
+    // Root tree: README.md, docs (dir), src (dir) — sorted by Git tree byte order
+    let root_tree = std.bytes.Bytes.new()
+    push_tree_entry(mut root_tree, "100644", "README.md", readme_oid)
+    push_tree_entry(mut root_tree, "40000", "docs", docs_tree_oid)
+    push_tree_entry(mut root_tree, "40000", "src", src_tree_oid)
+    let root_tree_oid = write_loose_object(git_dir, .Tree, root_tree.view_of())?
+
+    // Commit object
+    let commit_body = "tree ${root_tree_oid.to_hex()}\nauthor AI Room Fixture <fixture@local.invalid> 1735390000 +0000\ncommitter AI Room Fixture <fixture@local.invalid> 1735390000 +0000\n\nInitial read-only fixture commit\n"
+    let commit_oid = write_loose_object(git_dir, .Commit, std.bytes.of_str(commit_body).view_of())?
+
+    std.sys.write_text(std.path.join(git_dir, "HEAD"), "ref: refs/heads/main\n")?
+    std.sys.write_text(std.path.join(git_dir, "refs/heads/main"), "${commit_oid.to_hex()}\n")?
+    std.sys.write_text(std.path.join(git_dir, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n")?
+
+    repo_dir
+}
+
+priv fn create_unborn_head_repo(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let repo_dir = std.path.join(root, "empty_head_repo")
+    let git_dir = std.path.join(repo_dir, ".git")
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects"))?
+    std.sys.write_text(std.path.join(git_dir, "HEAD"), "ref: refs/heads/main\n")?
+    std.sys.write_text(std.path.join(git_dir, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n")?
+    repo_dir
+}
+
+priv fn create_binary_blob_repo(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let repo_dir = std.path.join(root, "binary_repo")
+    let git_dir = std.path.join(repo_dir, ".git")
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects"))?
+
+    let bin_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x00u8, 0x0Du8, 0x0Au8]
+    let bin_oid = write_loose_object(git_dir, .Blob, bin_bytes.view_of())?
+
+    let root_tree = std.bytes.Bytes.new()
+    push_tree_entry(mut root_tree, "100644", "logo.bin", bin_oid)
+    let root_tree_oid = write_loose_object(git_dir, .Tree, root_tree.view_of())?
+
+    let commit_body = "tree ${root_tree_oid.to_hex()}\nauthor AI Room Fixture <fixture@local.invalid> 1735390000 +0000\ncommitter AI Room Fixture <fixture@local.invalid> 1735390000 +0000\n\nBinary fixture\n"
+    let commit_oid = write_loose_object(git_dir, .Commit, std.bytes.of_str(commit_body).view_of())?
+
+    std.sys.write_text(std.path.join(git_dir, "HEAD"), "ref: refs/heads/main\n")?
+    std.sys.write_text(std.path.join(git_dir, "refs/heads/main"), "${commit_oid.to_hex()}\n")?
+    std.sys.write_text(std.path.join(git_dir, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n")?
+
+    repo_dir
+}
+
+test "portable pure-Blood Git fixture builder produces valid HEAD and tracked files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_fixture_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_dir = create_sample_fixture_repo(tmp.path())?
+        let (snap, _, _) = open_repo_bundle(repo_dir)?
+        assert snap.name == "sample_repo"
+        assert snap.branch == "main"
+        assert snap.commit_oid.len() == 40
+        assert snap.tracked_files.len() == 4
+    }
+}

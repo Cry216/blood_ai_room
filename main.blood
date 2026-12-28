@@ -1,0 +1,200 @@
+namespace ai_room
+
+priv fn usage_text() -> str {
+    "Usage:\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --tui <repo_path>\n  ai_room --help\n"
+}
+
+priv fn print_usage() -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(usage_text())?
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("stdout write failed: $e")
+            1
+        }
+    }
+}
+
+priv fn run_inspect(repo_path: str, file_arg: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let (snap, store, tree_oid) = try {
+        open_repo_bundle(repo_path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("inspect failed: $e")
+            return 1
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("=== Stage 2: Read-Only Git Inspection ===\n")
+    out.push_str("repo: ")
+    out.push_str(snap.name)
+    out.push_str("\nbranch: ")
+    out.push_str(snap.branch)
+    out.push_str("\ncommit: ")
+    out.push_str(snap.commit_oid)
+    out.push_str("\nsummary: ")
+    out.push_str(snap.commit_summary)
+    out.push_str("\ntracked_files (")
+    out.push_u64(snap.tracked_files.len())
+    out.push_str("):\n")
+    for p in snap.tracked_files {
+        out.push_str("  - ")
+        out.push_str(p)
+        out.push_byte('\n')
+    }
+
+    // Load tracked files from the exact same HEAD commit tree for inspection and citation verification
+    let loaded_files: Vec<LoadedFile> = []
+    for rel_path in snap.tracked_files {
+        let lf = try {
+            let rf = read_file_from_tree(mut store, snap.commit_oid, tree_oid, rel_path)?
+            LoadedFile { path: rf.path, blob_oid: rf.blob_oid, lines: rf.lines, error: "" }
+        } catch {
+            e => LoadedFile { path: rel_path.clone(), blob_oid: "", lines: [], error: "unavailable: $e" }
+        }
+        loaded_files.push(move lf)
+    }
+
+    match file_arg {
+        .Some(p) => {
+            let rf = try {
+                read_file_from_tree(mut store, snap.commit_oid, tree_oid, p)?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("read file failed: $e")
+                    return 1
+                }
+            }
+            out.push_str("\n--- File Content (1-based line numbers) ---\n")
+            out.push_str(format_numbered_file(rf))
+        }
+        .None => {
+            let first_text: Option<str> = for lf in loaded_files {
+                if lf.error.is_empty() {
+                    break .Some(lf.path.clone())
+                }
+            } else {
+                .None
+            }
+            if first_text is .Some(p) {
+                if (try read_file_from_tree(mut store, snap.commit_oid, tree_oid, p)) is .Ok(rf) {
+                    out.push_str("\n--- File Content (1-based line numbers) ---\n")
+                    out.push_str(format_numbered_file(rf))
+                }
+            } else {
+                out.push_str("\n--- File Content ---\n(no UTF-8 text files at HEAD)\n")
+            }
+        }
+    }
+
+    let policy = BudgetPolicy {
+        max_calls: 4,
+        max_input_tokens: 16_000,
+        max_output_tokens: 4_000,
+        max_total_tokens: 20_000,
+        max_cost_micro_usd: 100_000,
+    }
+    let ledger = BudgetLedger {}
+    let req = ModelRequest {
+        model: "stub-analyst-v1",
+        repo_name: snap.name.clone(),
+        commit_oid: snap.commit_oid.clone(),
+        prompt: "Inspect budget guardrails in this repository.",
+        est_input_tokens: 512,
+        max_output_tokens: 256,
+        est_cost_micro_usd: 500,
+    }
+
+    provide { ModelProvider.Stub } {
+        let reply = try {
+            execute_guarded_request(req, policy, mut ledger)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("stub provider failed: $e")
+                return 1
+            }
+        }
+        let citation_status = try {
+            verify_citations(reply, loaded_files)?
+            "verified"
+        } catch {
+            e => "unverified ($e)"
+        }
+        out.push_str("\n=== Stage 4: Model Provider Stub ===\n")
+        out.push_str("model: ")
+        out.push_str(reply.model)
+        out.push_str("\nsummary: ")
+        out.push_str(reply.summary)
+        out.push_str("\ncitations (")
+        out.push_str(citation_status)
+        out.push_str("):\n")
+        for c in reply.citations {
+            out.push_str("  - ")
+            out.push_str(format_citation_ref(snap.commit_oid, c.path, c.start_line, c.end_line))
+            out.push_str(" :: \"")
+            out.push_str(c.quote)
+            out.push_str("\"\n")
+        }
+        out.push_str("ledger: calls=")
+        out.push_u64(ledger.calls_used)
+        out.push_str("/")
+        out.push_u64(policy.max_calls)
+        out.push_str(" in_tok=")
+        out.push_u64(ledger.input_tokens_used)
+        out.push_str(" out_tok=")
+        out.push_u64(ledger.output_tokens_used)
+        out.push_str(" cost_micro_usd=")
+        out.push_u64(ledger.cost_micro_usd_used)
+        out.push_str("/")
+        out.push_u64(policy.max_cost_micro_usd)
+        out.push_byte('\n')
+    }
+
+    let rendered = out.to_str() ?? ""
+    try {
+        std.sys.Stdio.write_out(rendered)?
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("stdout write failed: $e")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+    } {
+        let args = std.os.args()
+        if args.is_empty() {
+            return print_usage()
+        }
+        let cmd = args[0]
+        if cmd == "--help" || cmd == "-h" {
+            return print_usage()
+        }
+        if cmd == "--inspect" {
+            let .Some(repo_path) = args.get_view(1) else {
+                std.sys.Stdio.eprintln("missing <repo_path> for --inspect")
+                return 2
+            }
+            let file_arg = args.get_cloned(2)
+            return run_inspect(repo_path, file_arg)
+        }
+        if cmd == "--tui" {
+            let .Some(repo_path) = args.get_view(1) else {
+                std.sys.Stdio.eprintln("missing <repo_path> for --tui")
+                return 2
+            }
+            return run_tui(repo_path)
+        }
+        run_tui(cmd)
+    }
+}

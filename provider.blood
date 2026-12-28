@@ -1,0 +1,328 @@
+namespace ai_room
+
+/// Hard resource ceilings enforced before and after every model provider invocation.
+/// Future live integrations pair this policy with `pkg/ratelimit` (per-provider RPM/TPM),
+/// `pkg/schedule` (`RetryBudget`), and `pkg/decimal` (exact multi-currency billing).
+@derive(Copy, Eq, Show)
+pub struct BudgetPolicy {
+    pub max_calls: u64
+    pub max_input_tokens: u64
+    pub max_output_tokens: u64
+    pub max_total_tokens: u64
+    pub max_cost_micro_usd: u64
+}
+
+/// Cumulative usage ledger for a room/session.
+@derive(Copy, Eq, Show)
+pub struct BudgetLedger {
+    pub calls_used: u64 = 0
+    pub input_tokens_used: u64 = 0
+    pub output_tokens_used: u64 = 0
+    pub cost_micro_usd_used: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum BudgetError {
+    CallLimitExceeded { used: u64, limit: u64 }
+    InputTokenLimitExceeded { projected: u64, limit: u64 }
+    OutputTokenLimitExceeded { projected: u64, limit: u64 }
+    TotalTokenLimitExceeded { projected: u64, limit: u64 }
+    CostLimitExceeded { projected_micro_usd: u64, limit_micro_usd: u64 }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CodeCitation {
+    pub path: str
+    pub start_line: u64
+    pub end_line: u64
+    pub quote: str
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct TokenUsage {
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cost_micro_usd: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ModelReply {
+    pub model: str
+    pub summary: str
+    pub citations: Vec<CodeCitation>
+    pub usage: TokenUsage
+}
+
+@derive(Eq, Show)
+pub struct ModelRequest {
+    pub model: str
+    pub repo_name: str
+    pub commit_oid: str
+    pub prompt: str
+    pub est_input_tokens: u64
+    pub max_output_tokens: u64
+    pub est_cost_micro_usd: u64
+}
+
+@derive(Eq, Show)
+pub enum ProviderError {
+    Budget(BudgetError)
+    TransportFailed { detail: str }
+    InvalidJson { detail: str }
+    InvalidReply { detail: str }
+    InvalidCitation { path: str, start_line: u64, end_line: u64, reason: str }
+}
+
+/// Provider abstraction expressed as a Blood compile-time service.
+/// Production layers swap in an HTTP/SSE client adapter (`pkg/http`) without changing callers.
+pub service ModelProvider {
+    fn invoke_raw(req: ModelRequest) -> str fails { ProviderError }
+}
+
+/// Deterministic zero-network stub returning a valid structured response referencing `src/budget.txt`.
+pub layer ModelProvider.Stub: ModelProvider {
+    fn invoke_raw(req: ModelRequest) -> str fails { ProviderError } {
+        let model = if req.model.is_empty() { "stub-model-v1" } else { req.model }
+        let reply = ModelReply {
+            model: model.clone(),
+            summary: "Call budget enforcement checks calls_used against max_calls before permitting execution.",
+            citations: [
+                CodeCitation {
+                    path: "src/budget.txt",
+                    start_line: 9,
+                    end_line: 12,
+                    quote: "if calls_used >= max_calls:",
+                }
+            ],
+            usage: TokenUsage {
+                input_tokens: req.est_input_tokens,
+                output_tokens: 96,
+                cost_micro_usd: 150,
+            },
+        }
+        std.json.encode(reply)
+    }
+}
+
+/// Configurable stub layer returning caller-provided raw text (for malformed/adversarial parse tests).
+pub layer ModelProvider.StubRaw(raw_response: str): ModelProvider {
+    fn invoke_raw(_req: ModelRequest) -> str fails { ProviderError } {
+        raw_response.clone()
+    }
+}
+
+priv fn checked_add_or_max(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// Pre-call gate: blocks dispatch BEFORE network I/O if calls, tokens, or estimated cost exceed policy.
+pub fn BudgetLedger.check_pre_call(
+    ledger: BudgetLedger,
+    policy: BudgetPolicy,
+    est_input_tokens: u64,
+    req_max_output_tokens: u64,
+    est_cost_micro_usd: u64,
+) fails { BudgetError } {
+    let next_calls = checked_add_or_max(ledger.calls_used, 1)
+    if next_calls > policy.max_calls {
+        fail BudgetError.CallLimitExceeded { used: ledger.calls_used, limit: policy.max_calls }
+    }
+
+    let proj_in = checked_add_or_max(ledger.input_tokens_used, est_input_tokens)
+    if proj_in > policy.max_input_tokens {
+        fail BudgetError.InputTokenLimitExceeded { projected: proj_in, limit: policy.max_input_tokens }
+    }
+
+    let proj_out = checked_add_or_max(ledger.output_tokens_used, req_max_output_tokens)
+    if proj_out > policy.max_output_tokens {
+        fail BudgetError.OutputTokenLimitExceeded { projected: proj_out, limit: policy.max_output_tokens }
+    }
+
+    let proj_total = checked_add_or_max(proj_in, proj_out)
+    if proj_total > policy.max_total_tokens {
+        fail BudgetError.TotalTokenLimitExceeded { projected: proj_total, limit: policy.max_total_tokens }
+    }
+
+    let proj_cost = checked_add_or_max(ledger.cost_micro_usd_used, est_cost_micro_usd)
+    if proj_cost > policy.max_cost_micro_usd {
+        fail BudgetError.CostLimitExceeded {
+            projected_micro_usd: proj_cost,
+            limit_micro_usd: policy.max_cost_micro_usd,
+        }
+    }
+}
+
+/// Post-call settlement: records actual provider token/cost usage (call count is already charged
+/// on dispatch) and fails if actuals breach policy ceilings.
+pub fn BudgetLedger.record_post_call(
+    mut ledger: BudgetLedger,
+    policy: BudgetPolicy,
+    usage: TokenUsage,
+) fails { BudgetError } {
+    let next_in = checked_add_or_max(ledger.input_tokens_used, usage.input_tokens)
+    let next_out = checked_add_or_max(ledger.output_tokens_used, usage.output_tokens)
+    let next_total = checked_add_or_max(next_in, next_out)
+    let next_cost = checked_add_or_max(ledger.cost_micro_usd_used, usage.cost_micro_usd)
+
+    ledger.input_tokens_used = next_in
+    ledger.output_tokens_used = next_out
+    ledger.cost_micro_usd_used = next_cost
+
+    if ledger.calls_used > policy.max_calls {
+        fail BudgetError.CallLimitExceeded { used: ledger.calls_used, limit: policy.max_calls }
+    }
+    if next_in > policy.max_input_tokens {
+        fail BudgetError.InputTokenLimitExceeded { projected: next_in, limit: policy.max_input_tokens }
+    }
+    if next_out > policy.max_output_tokens {
+        fail BudgetError.OutputTokenLimitExceeded { projected: next_out, limit: policy.max_output_tokens }
+    }
+    if next_total > policy.max_total_tokens {
+        fail BudgetError.TotalTokenLimitExceeded { projected: next_total, limit: policy.max_total_tokens }
+    }
+    if next_cost > policy.max_cost_micro_usd {
+        fail BudgetError.CostLimitExceeded {
+            projected_micro_usd: next_cost,
+            limit_micro_usd: policy.max_cost_micro_usd,
+        }
+    }
+}
+
+/// Parses and structurally validates a raw JSON model response.
+pub fn parse_model_reply(raw_json: str) -> ModelReply fails { ProviderError } {
+    let reply = try {
+        std.json.decode<ModelReply>(raw_json)?
+    } catch {
+        e => fail ProviderError.InvalidJson { detail: "$e" }
+    }
+
+    if reply.model.trim().is_empty() {
+        fail ProviderError.InvalidReply { detail: "missing model name" }
+    }
+    if reply.summary.trim().is_empty() {
+        fail ProviderError.InvalidReply { detail: "missing summary text" }
+    }
+
+    for c in reply.citations {
+        if c.path.trim().is_empty() {
+            fail ProviderError.InvalidCitation {
+                path: c.path.clone(),
+                start_line: c.start_line,
+                end_line: c.end_line,
+                reason: "empty citation path",
+            }
+        }
+        if c.start_line == 0 || c.end_line < c.start_line {
+            fail ProviderError.InvalidCitation {
+                path: c.path.clone(),
+                start_line: c.start_line,
+                end_line: c.end_line,
+                reason: "line range must be 1-based with start_line <= end_line",
+            }
+        }
+    }
+
+    reply
+}
+
+/// Verifies every citation in `reply` against read-only Git file snapshots (path, line bounds, quote).
+pub fn verify_citations(reply: ModelReply, files: Vec<LoadedFile>) fails { ProviderError } {
+    for c in reply.citations {
+        if c.path.trim().is_empty() {
+            fail ProviderError.InvalidCitation {
+                path: c.path.clone(),
+                start_line: c.start_line,
+                end_line: c.end_line,
+                reason: "empty citation path",
+            }
+        }
+        if c.start_line == 0 || c.end_line < c.start_line {
+            fail ProviderError.InvalidCitation {
+                path: c.path.clone(),
+                start_line: c.start_line,
+                end_line: c.end_line,
+                reason: "line range must be 1-based with start_line <= end_line",
+            }
+        }
+        let found: Option<u64> = for i in 0..files.len() {
+            if files[i].path == c.path {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        let .Some(file_idx) = found else {
+            fail ProviderError.InvalidCitation {
+                path: c.path.clone(),
+                start_line: c.start_line,
+                end_line: c.end_line,
+                reason: "cited file is not tracked at HEAD",
+            }
+        }
+        let entry = files[file_idx]
+        if !entry.error.is_empty() {
+            fail ProviderError.InvalidCitation {
+                path: c.path.clone(),
+                start_line: c.start_line,
+                end_line: c.end_line,
+                reason: "cited file could not be read as UTF-8 text",
+            }
+        }
+        if c.end_line > entry.lines.len() {
+            fail ProviderError.InvalidCitation {
+                path: c.path.clone(),
+                start_line: c.start_line,
+                end_line: c.end_line,
+                reason: "end_line exceeds file line count (${entry.lines.len()})",
+            }
+        }
+        if !c.quote.trim().is_empty() {
+            let cited_lines = extract_line_range(entry.lines.view_of(), c.start_line, c.end_line)
+            let block_texts: Vec<str> = []
+            for line in cited_lines {
+                block_texts.push(line.text.clone())
+            }
+            let joined_block = std.text.join(block_texts, "\n")
+            let normalized_quote = c.quote.replace("\r\n", "\n")
+            if !joined_block.contains(normalized_quote) {
+                fail ProviderError.InvalidCitation {
+                    path: c.path.clone(),
+                    start_line: c.start_line,
+                    end_line: c.end_line,
+                    reason: "quote not found within cited line range",
+                }
+            }
+        }
+    }
+}
+
+/// End-to-end guarded invocation: pre-call budget check -> charge dispatch call -> ModelProvider -> JSON parse -> post-call accounting.
+pub fn execute_guarded_request(
+    req: ModelRequest,
+    policy: BudgetPolicy,
+    mut ledger: BudgetLedger,
+) -> ModelReply needs { ModelProvider } fails { ProviderError } {
+    try {
+        ledger.check_pre_call(policy, req.est_input_tokens, req.max_output_tokens, req.est_cost_micro_usd)?
+    } catch {
+        e => fail ProviderError.Budget(e)
+    }
+
+    // Charge call budget immediately at dispatch so failed/malformed replies cannot bypass max_calls.
+    ledger.calls_used = checked_add_or_max(ledger.calls_used, 1)
+
+    let raw = ModelProvider.invoke_raw(req)?
+    let reply = parse_model_reply(raw)?
+
+    try {
+        ledger.record_post_call(policy, reply.usage)?
+    } catch {
+        e => fail ProviderError.Budget(e)
+    }
+
+    reply
+}
