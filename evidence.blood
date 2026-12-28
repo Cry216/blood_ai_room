@@ -1,0 +1,611 @@
+namespace ai_room
+
+// Stage A2 read-only Git diff engine and citation staleness detector (`pkg/git` + `pkg/diff`).
+//
+// Staleness contract (`check_citation_staleness`):
+//   1. Invalid revision spec or non-commit target fails with typed `EvidenceError` (never traps).
+//   2. Missing file, non-file entry, or binary / invalid UTF-8 at current commit -> `Stale`.
+//   3. Same `blob_oid` between base and current commits (edits occurred only in other files)
+//      with intact bounds & quote -> `Fresh`.
+//   4. Modified file where any deleted/modified line overlaps `[start_line, end_line]` or any
+//      inserted line lands strictly inside `(start_line, end_line)` -> `Stale`.
+//   5. Modified file strictly outside `[start_line, end_line]` with verbatim quote still intact:
+//        - identical 1-based lines (`new_start == start_line && new_end == end_line`) -> `Fresh`
+//        - shifted 1-based lines (`new_start != start_line || new_end != end_line`) -> `Shifted`
+//   6. `refresh_card_staleness` marks the revision (`is_stale = 1`) and card (`status = "stale"`)
+//      atomically in `RoomStore` whenever any citation resolves to `Stale`. `Fresh` and `Shifted`
+//      citations keep `is_stale = 0` because the cited lines remain verbatim intact.
+
+@derive(Eq, Show)
+pub enum EvidenceError {
+    Repo(RepoError)
+    InvalidRevision { spec: str, detail: str }
+    NotACommit { spec: str }
+    Store(StoreError)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChangeKind {
+    Added
+    Modified
+    Deleted
+    TypeChanged
+}
+
+/// 1-based inclusive line span (`start_line..=end_line`).
+@derive(Copy, Eq, Show)
+pub struct LineSpan {
+    pub start_line: u64
+    pub end_line: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct DiffHunkSummary {
+    pub old_start: u64
+    pub old_count: u64
+    pub new_start: u64
+    pub new_count: u64
+}
+
+@derive(Eq, Show)
+pub struct FileDiffSummary {
+    pub path: str
+    pub kind: ChangeKind
+    pub old_blob_oid: Option<str>
+    pub new_blob_oid: Option<str>
+    pub is_binary: bool
+    pub lines_added: u64
+    pub lines_deleted: u64
+    pub old_changed_ranges: Vec<LineSpan>
+    pub new_changed_ranges: Vec<LineSpan>
+    pub hunks: Vec<DiffHunkSummary>
+    pub unified_patch: str
+}
+
+@derive(Eq, Show)
+pub struct CommitDiff {
+    pub repo_name: str
+    pub base_commit_oid: str
+    pub head_commit_oid: str
+    pub files: Vec<FileDiffSummary>
+}
+
+@derive(Eq, Show)
+pub enum CitationFreshness {
+    Fresh
+    Shifted { new_start: u64, new_end: u64 }
+    Stale { reason: str }
+}
+
+@derive(Eq, Show)
+pub struct CitationCheckResult {
+    pub citation_id: i64
+    pub path: str
+    pub start_line: u64
+    pub end_line: u64
+    pub status: CitationFreshness
+}
+
+@derive(Eq, Show)
+pub struct StalenessReport {
+    pub card_id: str
+    pub revision_id: i64
+    pub base_commit_oid: str
+    pub head_commit_oid: str
+    pub is_stale: bool
+    pub stale_reason: str
+    pub checks: Vec<CitationCheckResult>
+}
+
+priv const GIT_MODE_TYPE_MASK: u32 = 0xF000u32
+priv const GIT_MODE_REGULAR_FILE: u32 = 0x8000u32
+priv const DEFAULT_DIFF_CONTEXT: u64 = 3
+
+priv fn is_regular_file_mode(mode: u32) -> bool {
+    (mode & GIT_MODE_TYPE_MASK) == GIT_MODE_REGULAR_FILE
+}
+
+priv fn open_git_store(repo_path: str) -> (git.Repo, git.object.Store) needs { std.sys.Fs } fails { EvidenceError } {
+    let repo = try {
+        git.open(repo_path)?
+    } catch {
+        git.Error.NotARepo => fail EvidenceError.Repo(RepoError.NotARepo)
+        std.sys.IoError { path, kind } => fail EvidenceError.Repo(RepoError.IoFailure { detail: "$path: $kind" })
+        e => fail EvidenceError.Repo(RepoError.GitFailure { detail: "$e" })
+    }
+    let store = try {
+        git.object.Store.open(repo)?
+    } catch {
+        std.sys.IoError { path, kind } => fail EvidenceError.Repo(RepoError.IoFailure { detail: "$path: $kind" })
+        e => fail EvidenceError.Repo(RepoError.GitFailure { detail: "$e" })
+    }
+    (repo, store)
+}
+
+priv fn resolve_commit(
+    repo: git.Repo,
+    mut store: git.object.Store,
+    spec: str,
+) -> (git.Oid, git.object.Commit) needs { std.sys.Fs } fails { EvidenceError } {
+    if spec.trim().is_empty() {
+        fail EvidenceError.InvalidRevision { spec: spec.clone(), detail: "empty revision specifier" }
+    }
+    let oid = try {
+        git.rev.rev_parse(repo, mut store, spec)?
+    } catch {
+        std.sys.IoError { path, kind } => fail EvidenceError.Repo(RepoError.IoFailure { detail: "$path: $kind" })
+        e => fail EvidenceError.InvalidRevision { spec: spec.clone(), detail: "$e" }
+    }
+    try {
+        store.peel_to_commit(oid)?
+    } catch {
+        std.sys.IoError { path, kind } => fail EvidenceError.Repo(RepoError.IoFailure { detail: "$path: $kind" })
+        git.Error.BadObject | git.Error.BadRevSpec => fail EvidenceError.NotACommit { spec: spec.clone() }
+        e => fail EvidenceError.InvalidRevision { spec: spec.clone(), detail: "$e" }
+    }
+}
+
+priv fn read_optional_blob(
+    mut store: git.object.Store,
+    oid_opt: Option<git.Oid>,
+    mode: u32,
+) -> Vec<u8> needs { std.sys.Fs } fails { EvidenceError } {
+    if !is_regular_file_mode(mode) {
+        return []
+    }
+    let .Some(oid) = oid_opt else {
+        return []
+    }
+    try {
+        store.read_blob(oid)?
+    } catch {
+        std.sys.IoError { path, kind } => fail EvidenceError.Repo(RepoError.IoFailure { detail: "$path: $kind" })
+        e => fail EvidenceError.Repo(RepoError.GitFailure { detail: "$e" })
+    }
+}
+
+priv fn map_delta_kind(k: git.diff.DeltaKind) -> ChangeKind {
+    match k {
+        .Added => .Added
+        .Modified => .Modified
+        .Deleted => .Deleted
+        .TypeChanged => .TypeChanged
+    }
+}
+
+priv fn change_kind_tag(k: ChangeKind) -> str {
+    match k {
+        .Added => "A"
+        .Modified => "M"
+        .Deleted => "D"
+        .TypeChanged => "T"
+    }
+}
+
+priv fn is_blob_binary_or_bad_utf8(raw: [u8]) -> bool {
+    if raw.is_empty() {
+        return false
+    }
+    if diff.is_binary(raw) {
+        return true
+    }
+    let res = try std.text.from_utf8_slice(raw)
+    res is .Err
+}
+
+/// Computes a read-only tree-to-tree diff between `base_rev` and `head_rev` (supporting full/short
+/// commit OIDs, branch names, tags, and revspecs like `HEAD~1` / `HEAD`).
+pub fn diff_commits(
+    repo_path: str,
+    base_rev: str,
+    head_rev: str,
+) -> CommitDiff needs { std.sys.Fs } fails { EvidenceError } {
+    let (repo, store) = open_git_store(repo_path)?
+    let (base_oid, base_commit) = resolve_commit(repo, mut store, base_rev)?
+    let (head_oid, head_commit) = resolve_commit(repo, mut store, head_rev)?
+
+    let raw_diffs = try {
+        git.diff.diff_trees(
+            mut store,
+            .Some(base_commit.tree),
+            .Some(head_commit.tree),
+            git.diff.TreeDiffOptions.default(),
+        )?
+    } catch {
+        std.sys.IoError { path, kind } => fail EvidenceError.Repo(RepoError.IoFailure { detail: "$path: $kind" })
+        e => fail EvidenceError.Repo(RepoError.GitFailure { detail: "$e" })
+    }
+
+    let files: Vec<FileDiffSummary> = Vec.with_capacity(raw_diffs.len())
+    for fd in raw_diffs {
+        let old_bytes = read_optional_blob(mut store, fd.old_oid, fd.old_mode)?
+        let new_bytes = read_optional_blob(mut store, fd.new_oid, fd.new_mode)?
+
+        let old_hex: Option<str> = match fd.old_oid {
+            .Some(o) => .Some(o.to_hex())
+            .None => .None
+        }
+        let new_hex: Option<str> = match fd.new_oid {
+            .Some(o) => .Some(o.to_hex())
+            .None => .None
+        }
+
+        let blob_diff = git.diff.diff_blobs(old_bytes.view_of(), new_bytes.view_of(), DEFAULT_DIFF_CONTEXT)
+        let is_bin = blob_diff.is_binary
+            || is_blob_binary_or_bad_utf8(old_bytes.view_of())
+            || is_blob_binary_or_bad_utf8(new_bytes.view_of())
+
+        let old_ranges: Vec<LineSpan> = []
+        let new_ranges: Vec<LineSpan> = []
+        let hunks: Vec<DiffHunkSummary> = []
+        if !is_bin {
+            for e in blob_diff.edits {
+                match e.op {
+                    .Delete => {
+                        if e.a_len > 0 {
+                            old_ranges.push(LineSpan {
+                                start_line: e.a_start + 1,
+                                end_line: e.a_start + e.a_len,
+                            })
+                        }
+                    }
+                    .Insert => {
+                        if e.b_len > 0 {
+                            new_ranges.push(LineSpan {
+                                start_line: e.b_start + 1,
+                                end_line: e.b_start + e.b_len,
+                            })
+                        }
+                    }
+                    .Equal => ()
+                }
+            }
+            for h in blob_diff.hunks {
+                hunks.push(DiffHunkSummary {
+                    old_start: h.a_start,
+                    old_count: h.a_count,
+                    new_start: h.b_start,
+                    new_count: h.b_count,
+                })
+            }
+        }
+
+        let unified_patch = if is_bin {
+            match map_delta_kind(fd.kind) {
+                .Added => "diff --git a/${fd.path} b/${fd.path}\nBinary files /dev/null and b/${fd.path} differ\n"
+                .Deleted => "diff --git a/${fd.path} b/${fd.path}\nBinary files a/${fd.path} and /dev/null differ\n"
+                .Modified | .TypeChanged => "diff --git a/${fd.path} b/${fd.path}\nBinary files a/${fd.path} and b/${fd.path} differ\n"
+            }
+        } else {
+            let patch_bytes = git.diff.format_file_patch(
+                fd.path,
+                fd.old_mode,
+                fd.new_mode,
+                fd.old_oid,
+                fd.new_oid,
+                old_bytes.view_of(),
+                new_bytes.view_of(),
+                DEFAULT_DIFF_CONTEXT,
+            )
+            std.bytes.Bytes.into_str_lossy(move patch_bytes)
+        }
+
+        files.push(FileDiffSummary {
+            path: fd.path.clone(),
+            kind: map_delta_kind(fd.kind),
+            old_blob_oid: move old_hex,
+            new_blob_oid: move new_hex,
+            is_binary: is_bin,
+            lines_added: if is_bin { 0 } else { blob_diff.stats.added },
+            lines_deleted: if is_bin { 0 } else { blob_diff.stats.deleted },
+            old_changed_ranges: move old_ranges,
+            new_changed_ranges: move new_ranges,
+            hunks: move hunks,
+            unified_patch: move unified_patch,
+        })
+    }
+
+    CommitDiff {
+        repo_name: repo_name_from_root(repo.root),
+        base_commit_oid: base_oid.to_hex(),
+        head_commit_oid: head_oid.to_hex(),
+        files: move files,
+    }
+}
+
+/// Formats a `CommitDiff` into a human-readable summary and unified diff text for CLI output.
+pub fn format_commit_diff(cd: CommitDiff) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("=== Commit Diff (Read-Only Git) ===\n")
+    out.push_str("repo: ")
+    out.push_str(cd.repo_name)
+    out.push_str("\nbase: ")
+    out.push_str(cd.base_commit_oid)
+    out.push_str("\nhead: ")
+    out.push_str(cd.head_commit_oid)
+    out.push_str("\nchanged_files (")
+    out.push_u64(cd.files.len())
+    out.push_str("):\n")
+    for f in cd.files {
+        out.push_str("  ")
+        out.push_str(change_kind_tag(f.kind))
+        out.push_byte(' ')
+        out.push_str(f.path)
+        if f.is_binary {
+            out.push_str(" (binary)\n")
+        } else {
+            out.push_str(" (+")
+            out.push_u64(f.lines_added)
+            out.push_str(" -")
+            out.push_u64(f.lines_deleted)
+            out.push_str(")\n")
+        }
+    }
+    if !cd.files.is_empty() {
+        out.push_str("\n--- Unified Diff ---\n")
+        for f in cd.files {
+            out.push_str(f.unified_patch)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn quote_matches_range(
+    lines: [NumberedLine],
+    start_line: u64,
+    end_line: u64,
+    quote: str,
+) -> bool {
+    if start_line == 0 || end_line < start_line || end_line > lines.len() {
+        return false
+    }
+    if quote.trim().is_empty() {
+        return true
+    }
+    let slice = extract_line_range(lines, start_line, end_line)
+    let block_texts: Vec<str> = Vec.with_capacity(slice.len())
+    for line in slice {
+        block_texts.push(line.text.clone())
+    }
+    let joined = std.text.join(block_texts, "\n")
+    let normalized = quote.replace("\r\n", "\n")
+    joined.contains(normalized)
+}
+
+priv fn read_tree_file_entry(
+    mut store: git.object.Store,
+    tree_oid: git.Oid,
+    rel_path: str,
+) -> Option<git.object.TreeEntry> needs { std.sys.Fs } fails { EvidenceError } {
+    if rel_path.is_empty() {
+        return .None
+    }
+    try {
+        let entry = store.read_tree_path(tree_oid, rel_path)?
+        if entry.is_file() {
+            .Some(entry)
+        } else {
+            .None
+        }
+    } catch {
+        git.Error.PathNotFound => .None
+        std.sys.IoError { path, kind } => fail EvidenceError.Repo(RepoError.IoFailure { detail: "$path: $kind" })
+        e => fail EvidenceError.Repo(RepoError.GitFailure { detail: "$e" })
+    }
+}
+
+priv fn read_blob_raw(
+    mut store: git.object.Store,
+    oid: git.Oid,
+) -> Vec<u8> needs { std.sys.Fs } fails { EvidenceError } {
+    try {
+        store.read_blob(oid)?
+    } catch {
+        std.sys.IoError { path, kind } => fail EvidenceError.Repo(RepoError.IoFailure { detail: "$path: $kind" })
+        e => fail EvidenceError.Repo(RepoError.GitFailure { detail: "$e" })
+    }
+}
+
+priv fn evaluate_single_citation(
+    mut store: git.object.Store,
+    base_tree: git.Oid,
+    current_tree: git.Oid,
+    c: CitationRecord,
+) -> CitationFreshness needs { std.sys.Fs } fails { EvidenceError } {
+    if c.path.trim().is_empty() || c.start_line == 0 || c.end_line < c.start_line {
+        return .Stale { reason: "invalid citation path or line range" }
+    }
+
+    let .Some(cur_entry) = read_tree_file_entry(mut store, current_tree, c.path)? else {
+        return .Stale { reason: "cited file deleted or no longer a regular file at current commit" }
+    }
+    let cur_blob_hex = cur_entry.oid.to_hex()
+    let cur_raw = read_blob_raw(mut store, cur_entry.oid)?
+    let cur_lines = match try decode_utf8_lines(cur_raw.view_of(), c.path) {
+        .Ok(ls) => ls
+        .Err(_) => return .Stale { reason: "cited file is binary or invalid UTF-8 at current commit" }
+    }
+
+    let .Some(base_entry) = read_tree_file_entry(mut store, base_tree, c.path)? else {
+        return .Stale { reason: "cited file was not present at base commit" }
+    }
+    let base_blob_hex = base_entry.oid.to_hex()
+    if !c.blob_oid.is_empty() && c.blob_oid != base_blob_hex {
+        return .Stale { reason: "stored citation blob_oid does not match base commit tree" }
+    }
+
+    // Fast path: identical blob OID means edits happened strictly in other files (or same commit).
+    if cur_entry.oid == base_entry.oid {
+        if c.end_line > cur_lines.len() {
+            return .Stale {
+                reason: "cited end_line ${c.end_line} exceeds file line count (${cur_lines.len()})",
+            }
+        }
+        if !quote_matches_range(cur_lines.view_of(), c.start_line, c.end_line, c.quote) {
+            return .Stale { reason: "cited quote not found within lines ${c.start_line}-${c.end_line}" }
+        }
+        return .Fresh
+    }
+
+    // Blob changed: compute exact line-level edits between base blob and current blob.
+    let base_raw = read_blob_raw(mut store, base_entry.oid)?
+    let base_lines = match try decode_utf8_lines(base_raw.view_of(), c.path) {
+        .Ok(ls) => ls
+        .Err(_) => return .Stale { reason: "cited file was binary or invalid UTF-8 at base commit" }
+    }
+    if c.end_line > base_lines.len() {
+        return .Stale {
+            reason: "cited end_line ${c.end_line} exceeded base file line count (${base_lines.len()})",
+        }
+    }
+
+    let edits = diff.diff_lines(base_raw.view_of(), cur_raw.view_of())
+    let cite_lo = c.start_line - 1
+    let cite_hi = c.end_line
+    let mapped_lo: Option<u64> = .None
+
+    for e in edits {
+        match e.op {
+            .Delete => {
+                let del_lo = e.a_start
+                let del_hi = e.a_start + e.a_len
+                if del_lo < cite_hi && del_hi > cite_lo {
+                    return .Stale {
+                        reason: "cited lines ${c.start_line}-${c.end_line} were modified or deleted (blob $base_blob_hex -> $cur_blob_hex)",
+                    }
+                }
+            }
+            .Insert => {
+                if e.a_start > cite_lo && e.a_start < cite_hi {
+                    return .Stale {
+                        reason: "new lines were inserted inside cited range ${c.start_line}-${c.end_line}",
+                    }
+                }
+            }
+            .Equal => {
+                let eq_lo = e.a_start
+                let eq_hi = e.a_start + e.a_len
+                if eq_lo <= cite_lo && cite_hi <= eq_hi {
+                    mapped_lo = .Some(e.b_start + (cite_lo - eq_lo))
+                }
+            }
+        }
+    }
+
+    let .Some(new_lo) = mapped_lo else {
+        return .Stale { reason: "cited range ${c.start_line}-${c.end_line} could not be mapped cleanly across edits" }
+    }
+    let new_start = new_lo + 1
+    let new_end = new_lo + (cite_hi - cite_lo)
+
+    if new_end > cur_lines.len() {
+        return .Stale { reason: "shifted citation range $new_start-$new_end exceeds new file length" }
+    }
+    if !quote_matches_range(cur_lines.view_of(), new_start, new_end, c.quote) {
+        return .Stale { reason: "cited quote no longer matches mapped lines $new_start-$new_end" }
+    }
+
+    if new_start == c.start_line && new_end == c.end_line {
+        .Fresh
+    } else {
+        .Shifted { new_start, new_end }
+    }
+}
+
+/// Checks each citation anchored at `base_commit_oid` against `current_commit_oid` read-only.
+pub fn check_citation_staleness(
+    repo_path: str,
+    base_commit_oid: str,
+    current_commit_oid: str,
+    citations: [CitationRecord],
+) -> Vec<CitationCheckResult> needs { std.sys.Fs } fails { EvidenceError } {
+    let (repo, store) = open_git_store(repo_path)?
+    let (_, base_commit) = resolve_commit(repo, mut store, base_commit_oid)?
+    let (_, current_commit) = resolve_commit(repo, mut store, current_commit_oid)?
+
+    let out: Vec<CitationCheckResult> = Vec.with_capacity(citations.len())
+    for c in citations {
+        let status = evaluate_single_citation(mut store, base_commit.tree, current_commit.tree, c)?
+        out.push(CitationCheckResult {
+            citation_id: c.id,
+            path: c.path.clone(),
+            start_line: c.start_line,
+            end_line: c.end_line,
+            status,
+        })
+    }
+    out
+}
+
+/// Evaluates the latest revision of `card_id` against the repository's current `HEAD`,
+/// atomically setting `revisions.is_stale = 1`, `stale_reason`, and `solve_cards.status = "stale"`
+/// in `store` whenever any citation has gone stale.
+pub fn refresh_card_staleness(
+    mut store: RoomStore,
+    repo_path: str,
+    card_id: str,
+) -> StalenessReport needs { std.sys.Fs, std.sys.Clock } fails { EvidenceError } {
+    let card_opt = try {
+        store.get_card(card_id)?
+    } catch {
+        e => fail EvidenceError.Store(e)
+    }
+    let .Some(_) = card_opt else {
+        fail EvidenceError.Store(StoreError.NotFound { entity: "solve_card", id: card_id.clone() })
+    }
+
+    let rev_opt = try {
+        store.get_latest_revision(card_id)?
+    } catch {
+        e => fail EvidenceError.Store(e)
+    }
+    let .Some(rev) = rev_opt else {
+        fail EvidenceError.Store(StoreError.NotFound { entity: "revision", id: card_id.clone() })
+    }
+
+    let citations = try {
+        store.list_citations(rev.id)?
+    } catch {
+        e => fail EvidenceError.Store(e)
+    }
+
+    let (repo, _) = open_git_store(repo_path)?
+    let head_opt = try {
+        git.refs.resolve_head(repo)?
+    } catch {
+        std.sys.IoError { path, kind } => fail EvidenceError.Repo(RepoError.IoFailure { detail: "$path: $kind" })
+        e => fail EvidenceError.Repo(RepoError.GitFailure { detail: "$e" })
+    }
+    let .Some(head_oid) = head_opt else {
+        fail EvidenceError.Repo(RepoError.EmptyHead)
+    }
+    let head_hex = head_oid.to_hex()
+    let checks = check_citation_staleness(repo_path, rev.commit_oid, head_hex, citations.view_of())?
+
+    let stale_parts: Vec<str> = []
+    for chk in checks {
+        if chk.status is .Stale { reason } {
+            stale_parts.push("${chk.path}:${chk.start_line}-${chk.end_line}: $reason")
+        }
+    }
+
+    let is_stale = !stale_parts.is_empty()
+    let stale_reason = if is_stale { std.text.join(stale_parts, "; ") } else { "" }
+    if is_stale {
+        try {
+            store.mark_revision_stale(rev.id, card_id, stale_reason)?
+        } catch {
+            e => fail EvidenceError.Store(e)
+        }
+    }
+
+    StalenessReport {
+        card_id: card_id.clone(),
+        revision_id: rev.id,
+        base_commit_oid: rev.commit_oid,
+        head_commit_oid: move head_hex,
+        is_stale,
+        stale_reason,
+        checks: move checks,
+    }
+}

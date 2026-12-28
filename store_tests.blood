@@ -1,0 +1,626 @@
+namespace ai_room
+
+test "RoomStore disk persistence and migration idempotency survive close and reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_store_persist_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(tmp.path(), "room_state.db")
+
+        {
+            let store = RoomStore.open(db_path)?
+            defer RoomStore.close(move store)
+
+            assert store.path() == db_path
+            let versions = store.schema_versions()?
+            assert versions.len() == 2
+            assert versions[0] == 1 && versions[1] == 2
+
+            let room = store.create_room("room-1", "sample_repo", "/repo/sample")?
+            assert room.id == "room-1"
+            assert room.created_at_ns > 0
+
+            let card = store.create_card(NewSolveCard {
+                id: "card-1",
+                room_id: "room-1",
+                goal: "Audit call budget ceiling",
+                mode: "debate",
+                status: "open",
+                base_commit_oid: "1111111111111111111111111111111111111111",
+                scope_json: r#"["src/budget.txt"]"#,
+                plan_hash: "abc123",
+            })?
+            assert card.mode == "debate"
+            assert card.plan_hash == "abc123"
+
+            let citations: Vec<NewCitation> = [
+                NewCitation {
+                    path: "src/budget.txt",
+                    start_line: 9,
+                    end_line: 12,
+                    quote: "if calls_used >= max_calls:",
+                    verified: true,
+                    blob_oid: "aaaa2222",
+                }
+            ]
+            let rev = store.record_revision_with_evidence(
+                NewRevision {
+                    card_id: "card-1",
+                    commit_oid: "1111111111111111111111111111111111111111",
+                    author_agent: "agent-reviewer",
+                    summary: "Verified call budget guard at lines 9-12.",
+                },
+                citations.view_of(),
+                .Some(NewBudgetEvent {
+                    room_id: "room-1",
+                    card_id: .Some("card-1"),
+                    model: "stub-v1",
+                    calls_delta: 1,
+                    input_tokens: 400,
+                    output_tokens: 120,
+                    cost_micro_usd: 250,
+                    outcome: "ok",
+                }),
+            )?
+            assert rev.id > 0
+            assert !rev.is_stale
+
+            let lease = store.acquire_file_lease(LeaseRequest {
+                room_id: "room-1",
+                path: "src/budget.txt",
+                holder_agent: "agent-worker",
+                card_id: "card-1",
+                ttl_ns: 60_000_000_000,
+            })?
+            assert lease.holder_agent == "agent-worker"
+
+            let ck = store.checkpoint(.Full)?
+            assert ck.busy == 0
+            assert ck.checkpointed_frames >= 0
+        }
+
+        // Reopen the exact same on-disk database file: migrations must be idempotent and all rows preserved.
+        {
+            let store2 = RoomStore.open(db_path)?
+            defer RoomStore.close(move store2)
+
+            let versions2 = store2.schema_versions()?
+            assert versions2.len() == 2
+            assert versions2[0] == 1 && versions2[1] == 2
+
+            let rooms = store2.list_rooms()?
+            assert rooms.len() == 1
+            let .Some(room2) = store2.get_room("room-1")? else {
+                assert false
+                return
+            }
+            assert room2.name == "sample_repo"
+
+            let cards = store2.list_cards_for_room("room-1")?
+            assert cards.len() == 1
+            assert cards[0].goal == "Audit call budget ceiling"
+
+            let .Some(rev2) = store2.get_latest_revision("card-1")? else {
+                assert false
+                return
+            }
+            assert rev2.author_agent == "agent-reviewer"
+            assert rev2.summary.contains("call budget guard")
+
+            let cites2 = store2.list_citations(rev2.id)?
+            assert cites2.len() == 1
+            assert cites2[0].path == "src/budget.txt"
+            assert cites2[0].start_line == 9 && cites2[0].end_line == 12
+            assert cites2[0].verified
+            assert cites2[0].blob_oid == "aaaa2222"
+
+            let ledger2 = store2.get_card_budget_ledger("card-1")?
+            assert ledger2.calls_used == 1
+            assert ledger2.input_tokens_used == 400
+            assert ledger2.output_tokens_used == 120
+            assert ledger2.cost_micro_usd_used == 250
+
+            let leases2 = store2.list_active_leases("room-1")?
+            assert leases2.len() == 1
+            assert leases2[0].holder_agent == "agent-worker"
+
+            let hits2 = store2.search_history("budget", 10)?
+            assert hits2.len() == 1
+            assert hits2[0].card_id == "card-1"
+            assert hits2[0].revision_id == .Some(rev2.id)
+
+            store2.update_card_status("card-1", "approved", .Some("deadbeef"))?
+            let .Some(updated) = store2.get_card("card-1")? else {
+                assert false
+                return
+            }
+            assert updated.status == "approved"
+            assert updated.plan_hash == "deadbeef"
+        }
+    }
+}
+
+test "RoomStore rolls back revision transaction atomically when citations or budget fail" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer RoomStore.close(move store)
+
+        let _ = store.create_room("room-tx", "tx_repo", "/repo/tx")?
+        let _ = store.create_card(NewSolveCard {
+            id: "card-tx",
+            room_id: "room-tx",
+            goal: "Atomic rollback verification",
+            base_commit_oid: "2222222222222222222222222222222222222222",
+        })?
+
+        // Case 1: second citation has invalid start_line = 0 -> entire revision must roll back.
+        let bad_cites: Vec<NewCitation> = [
+            NewCitation {
+                path: "src/ok.txt",
+                start_line: 1,
+                end_line: 2,
+                quote: "ok",
+                verified: true,
+                blob_oid: "b1",
+            },
+            NewCitation {
+                path: "src/bad.txt",
+                start_line: 0,
+                end_line: 2,
+                quote: "bad",
+                verified: false,
+                blob_oid: "b2",
+            },
+        ]
+        let r1 = try store.record_revision_with_evidence(
+            NewRevision {
+                card_id: "card-tx",
+                commit_oid: "2222222222222222222222222222222222222222",
+                author_agent: "agent-1",
+                summary: "UNIQUE_ROLLBACK_MARKER_ONE",
+            },
+            bad_cites.view_of(),
+            .None,
+        )
+        assert r1 is .Err(.InvalidInput { .. })
+        assert store.list_revisions("card-tx")?.is_empty()
+        assert store.search_history("UNIQUE_ROLLBACK_MARKER_ONE", 10)?.is_empty()
+
+        // Case 2: valid citation, but budget_event violates foreign key on card_id -> full rollback.
+        let good_cites: Vec<NewCitation> = [
+            NewCitation {
+                path: "src/ok.txt",
+                start_line: 1,
+                end_line: 3,
+                quote: "valid quote",
+                verified: true,
+                blob_oid: "b1",
+            }
+        ]
+        let r2 = try store.record_revision_with_evidence(
+            NewRevision {
+                card_id: "card-tx",
+                commit_oid: "2222222222222222222222222222222222222222",
+                author_agent: "agent-1",
+                summary: "UNIQUE_ROLLBACK_MARKER_TWO",
+            },
+            good_cites.view_of(),
+            .Some(NewBudgetEvent {
+                room_id: "room-tx",
+                card_id: .Some("nonexistent-card-fk"),
+                model: "m1",
+                calls_delta: 1,
+                input_tokens: 100,
+                output_tokens: 50,
+                cost_micro_usd: 99,
+                outcome: "ok",
+            }),
+        )
+        assert r2 is .Err(.InvalidInput { .. })
+        assert store.list_revisions("card-tx")?.is_empty()
+        assert store.get_room_budget_ledger("room-tx")?.calls_used == 0
+        assert store.search_history("UNIQUE_ROLLBACK_MARKER_TWO", 10)?.is_empty()
+
+        // Case 3: mismatched room_id on budget_event -> full rollback.
+        let r3 = try store.record_revision_with_evidence(
+            NewRevision {
+                card_id: "card-tx",
+                commit_oid: "2222222222222222222222222222222222222222",
+                author_agent: "agent-1",
+                summary: "UNIQUE_ROLLBACK_MARKER_THREE",
+            },
+            good_cites.view_of(),
+            .Some(NewBudgetEvent {
+                room_id: "other-room",
+                card_id: .Some("card-tx"),
+                model: "m1",
+                calls_delta: 1,
+                input_tokens: 10,
+                output_tokens: 10,
+                cost_micro_usd: 10,
+                outcome: "ok",
+            }),
+        )
+        assert r3 is .Err(.InvalidInput { .. })
+        assert store.list_revisions("card-tx")?.is_empty()
+
+        // Case 4: cross-room / cross-card isolation guards (budget_event, revision budget, file_lease)
+        let _ = store.create_room("room-other", "other_repo", "/repo/other")?
+        let _ = store.create_card(NewSolveCard {
+            id: "card-other",
+            room_id: "room-other",
+            goal: "Other room card",
+            base_commit_oid: "2222222222222222222222222222222222222222",
+        })?
+        let _ = store.create_card(NewSolveCard {
+            id: "card-tx-sibling",
+            room_id: "room-tx",
+            goal: "Sibling card in same room",
+            base_commit_oid: "2222222222222222222222222222222222222222",
+        })?
+
+        // Cross-room budget event must fail and write zero rows.
+        let cross_budget = try store.record_budget_event(NewBudgetEvent {
+            room_id: "room-tx",
+            card_id: .Some("card-other"),
+            model: "m1",
+            calls_delta: 1,
+            input_tokens: 10,
+            output_tokens: 10,
+            cost_micro_usd: 10,
+            outcome: "ok",
+        })
+        assert cross_budget is .Err(.InvalidInput { .. })
+        assert store.get_room_budget_ledger("room-tx")?.calls_used == 0
+        assert store.get_card_budget_ledger("card-other")?.calls_used == 0
+
+        // Revision attaching budget event to a different card_id must fail and roll back.
+        let cross_rev_budget = try store.record_revision_with_evidence(
+            NewRevision {
+                card_id: "card-tx",
+                commit_oid: "2222222222222222222222222222222222222222",
+                author_agent: "agent-1",
+                summary: "UNIQUE_ROLLBACK_MARKER_CROSS_CARD",
+            },
+            good_cites.view_of(),
+            .Some(NewBudgetEvent {
+                room_id: "room-tx",
+                card_id: .Some("card-tx-sibling"),
+                model: "m1",
+                calls_delta: 1,
+                input_tokens: 10,
+                output_tokens: 10,
+                cost_micro_usd: 10,
+                outcome: "ok",
+            }),
+        )
+        assert cross_rev_budget is .Err(.InvalidInput { .. })
+        assert store.list_revisions("card-tx")?.is_empty()
+        assert store.get_card_budget_ledger("card-tx-sibling")?.calls_used == 0
+
+        // Cross-room file lease must fail and create zero leases.
+        let cross_lease = try store.acquire_file_lease(LeaseRequest {
+            room_id: "room-tx",
+            path: "src/ok.txt",
+            holder_agent: "agent-1",
+            card_id: "card-other",
+            ttl_ns: 10_000_000_000,
+        })
+        assert cross_lease is .Err(.InvalidInput { .. })
+        assert store.list_active_leases("room-tx")?.is_empty()
+    }
+}
+
+test "RoomStore enforces exclusive file leases, holder-scoped release, and TTL expiry" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let store = open_memory_store()?
+            defer RoomStore.close(move store)
+
+            let _ = store.create_room("room-l", "lease_repo", "/repo/lease")?
+            let _ = store.create_card(NewSolveCard {
+                id: "card-l1",
+                room_id: "room-l",
+                goal: "Edit budget module",
+                base_commit_oid: "3333333333333333333333333333333333333333",
+            })?
+            let _ = store.create_card(NewSolveCard {
+                id: "card-l2",
+                room_id: "room-l",
+                goal: "Concurrent edit attempt",
+                base_commit_oid: "3333333333333333333333333333333333333333",
+            })?
+
+            let ttl_10s: i64 = 10_000_000_000
+            let l_a = store.acquire_file_lease(LeaseRequest {
+                room_id: "room-l",
+                path: "src/budget.txt",
+                holder_agent: "agent-a",
+                card_id: "card-l1",
+                ttl_ns: ttl_10s,
+            })?
+            assert l_a.holder_agent == "agent-a"
+            assert l_a.expires_at_ns == l_a.acquired_at_ns + ttl_10s
+
+            // Second agent attempting the same (room_id, path) gets typed LeaseConflict.
+            let conflict = try store.acquire_file_lease(LeaseRequest {
+                room_id: "room-l",
+                path: "src/budget.txt",
+                holder_agent: "agent-b",
+                card_id: "card-l2",
+                ttl_ns: ttl_10s,
+            })
+            assert conflict is .Err(.LeaseConflict { holder_agent: "agent-a", .. })
+
+            // Non-holder cannot release agent-a's lease.
+            assert !store.release_file_lease("room-l", "src/budget.txt", "agent-b")?
+            assert store.list_active_leases("room-l")?.len() == 1
+
+            // Holder releases -> agent-b can now acquire cleanly.
+            assert store.release_file_lease("room-l", "src/budget.txt", "agent-a")?
+            let l_b = store.acquire_file_lease(LeaseRequest {
+                room_id: "room-l",
+                path: "src/budget.txt",
+                holder_agent: "agent-b",
+                card_id: "card-l2",
+                ttl_ns: ttl_10s,
+            })?
+            assert l_b.holder_agent == "agent-b"
+
+            // Advance clock past TTL -> expired lease disappears from active list and can be claimed by agent-c.
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 15_000_000_000 })
+            assert store.list_active_leases("room-l")?.is_empty()
+
+            let l_c = store.acquire_file_lease(LeaseRequest {
+                room_id: "room-l",
+                path: "src/budget.txt",
+                holder_agent: "agent-c",
+                card_id: "card-l1",
+                ttl_ns: ttl_10s,
+            })?
+            assert l_c.holder_agent == "agent-c"
+            assert store.list_active_leases("room-l")?.len() == 1
+        }
+    }
+}
+
+test "RoomStore aggregates BudgetLedger across failed calls and saturates safely against overflow" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer RoomStore.close(move store)
+
+        let _ = store.create_room("room-b", "budget_repo", "/repo/budget")?
+        let _ = store.create_card(NewSolveCard {
+            id: "card-b1",
+            room_id: "room-b",
+            goal: "Card one",
+            base_commit_oid: "4444444444444444444444444444444444444444",
+        })?
+        let _ = store.create_card(NewSolveCard {
+            id: "card-b2",
+            room_id: "room-b",
+            goal: "Card two",
+            base_commit_oid: "4444444444444444444444444444444444444444",
+        })?
+
+        // Normal call on card-b1 + failed call on card-b1 (must still count calls_delta).
+        let _ = store.record_budget_event(NewBudgetEvent {
+            room_id: "room-b",
+            card_id: .Some("card-b1"),
+            model: "model-x",
+            calls_delta: 1,
+            input_tokens: 1_000,
+            output_tokens: 250,
+            cost_micro_usd: 500,
+            outcome: "ok",
+        })?
+        let _ = store.record_budget_event(NewBudgetEvent {
+            room_id: "room-b",
+            card_id: .Some("card-b1"),
+            model: "model-x",
+            calls_delta: 1,
+            input_tokens: 300,
+            output_tokens: 0,
+            cost_micro_usd: 75,
+            outcome: "failed",
+        })?
+        // Room-level call without card_id.
+        let _ = store.record_budget_event(NewBudgetEvent {
+            room_id: "room-b",
+            card_id: .None,
+            model: "model-y",
+            calls_delta: 1,
+            input_tokens: 200,
+            output_tokens: 50,
+            cost_micro_usd: 25,
+            outcome: "ok",
+        })?
+
+        let c1 = store.get_card_budget_ledger("card-b1")?
+        assert c1.calls_used == 2
+        assert c1.input_tokens_used == 1_300
+        assert c1.output_tokens_used == 250
+        assert c1.cost_micro_usd_used == 575
+
+        let r_led = store.get_room_budget_ledger("room-b")?
+        assert r_led.calls_used == 3
+        assert r_led.input_tokens_used == 1_500
+        assert r_led.output_tokens_used == 300
+        assert r_led.cost_micro_usd_used == 600
+
+        // Values above i64.MAX are rejected cleanly on write (never wrap negative).
+        let too_big = try store.record_budget_event(NewBudgetEvent {
+            room_id: "room-b",
+            card_id: .Some("card-b2"),
+            model: "model-x",
+            calls_delta: 1,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_micro_usd: std.u64.MAX,
+            outcome: "ok",
+        })
+        assert too_big is .Err(.InvalidInput { .. })
+
+        // Multiple large valid i64 events whose sum exceeds i64.MAX and then u64.MAX saturate safely.
+        let big_cost: u64 = 7_000_000_000_000_000_000
+        let _ = store.record_budget_event(NewBudgetEvent {
+            room_id: "room-b",
+            card_id: .Some("card-b2"),
+            model: "model-x",
+            calls_delta: 1,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_micro_usd: big_cost,
+            outcome: "ok",
+        })?
+        let _ = store.record_budget_event(NewBudgetEvent {
+            room_id: "room-b",
+            card_id: .Some("card-b2"),
+            model: "model-x",
+            calls_delta: 1,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_micro_usd: big_cost,
+            outcome: "ok",
+        })?
+        let c2_mid = store.get_card_budget_ledger("card-b2")?
+        assert c2_mid.cost_micro_usd_used == 14_000_000_000_000_000_000
+
+        let _ = store.record_budget_event(NewBudgetEvent {
+            room_id: "room-b",
+            card_id: .Some("card-b2"),
+            model: "model-x",
+            calls_delta: 1,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_micro_usd: big_cost,
+            outcome: "ok",
+        })?
+        let c2_sat = store.get_card_budget_ledger("card-b2")?
+        assert c2_sat.cost_micro_usd_used == std.u64.MAX
+    }
+}
+
+test "RoomStore FTS5 search_history matches goal, summary, path, quote and survives hostile syntax" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer RoomStore.close(move store)
+
+        let _ = store.create_room("room-f", "fts_repo", "/repo/fts")?
+        let _ = store.create_card(NewSolveCard {
+            id: "card-f1",
+            room_id: "room-f",
+            goal: "Eliminate WAL lock contention on Windows",
+            base_commit_oid: "5555555555555555555555555555555555555555",
+        })?
+        let _ = store.create_card(NewSolveCard {
+            id: "card-f2",
+            room_id: "room-f",
+            goal: "Verify citation anchor line shift logic",
+            base_commit_oid: "5555555555555555555555555555555555555555",
+        })?
+
+        let cites1: Vec<NewCitation> = [
+            NewCitation {
+                path: "src/budget.txt",
+                start_line: 4,
+                end_line: 6,
+                quote: "const MAX_CALLS_PER_ROOM = 12",
+                verified: true,
+                blob_oid: "b1",
+            }
+        ]
+        let _ = store.record_revision_with_evidence(
+            NewRevision {
+                card_id: "card-f1",
+                commit_oid: "5555555555555555555555555555555555555555",
+                author_agent: "agent-db",
+                summary: "Confirmed single-owner LockFileEx design avoids shared shm failure.",
+            },
+            cites1.view_of(),
+            .None,
+        )?
+
+        // Match by goal
+        let by_goal = store.search_history("Windows contention", 10)?
+        assert by_goal.len() == 1 && by_goal[0].card_id == "card-f1"
+
+        // Match by revision summary
+        let by_summary = store.search_history("LockFileEx", 10)?
+        assert by_summary.len() == 1 && by_summary[0].card_id == "card-f1"
+
+        // Match by citation path
+        let by_path = store.search_history("src/budget.txt", 10)?
+        assert by_path.len() == 1 && by_path[0].card_id == "card-f1"
+
+        // Match by citation quote
+        let by_quote = store.search_history("MAX_CALLS_PER_ROOM", 10)?
+        assert by_quote.len() == 1 && by_quote[0].card_id == "card-f1"
+
+        // Card without revisions is still searchable by its goal
+        let card_only = store.search_history("anchor shift", 10)?
+        assert card_only.len() == 1 && card_only[0].card_id == "card-f2"
+        assert card_only[0].revision_id is .None
+
+        // Non-matching query returns empty list
+        assert store.search_history("nonexistent_quantum_token_xyz", 10)?.is_empty()
+
+        // Limit 0 returns empty list
+        assert store.search_history("Windows", 0)?.is_empty()
+
+        // Hostile FTS5 operators & punctuation must never raise syntax errors or traps
+        assert sanitize_fts5_query("") is .None
+        assert sanitize_fts5_query("   \"\"\" *** --- ") is .None
+        let hostile: [str; 12] = [
+            "",
+            "   ",
+            "\"",
+            "\"\"\"",
+            "*",
+            "OR",
+            "AND",
+            "NOT",
+            "NEAR/",
+            "NEAR/3 Windows",
+            "Windows\" OR \"1=1",
+            "foo) (bar : ^baz*",
+        ]
+        for q in hostile {
+            let _ = store.search_history(q, 10)?
+        }
+    }
+}
+
+test "RoomStore syncs timestamps with std.sys.Clock.Fixed vs Live and never stalls on 2026-12-15" {
+    // 2026-12-15T16:00:00Z (bsqlite's default stopped clock) in nanoseconds since Unix epoch
+    let bsqlite_default_ns: i64 = 1_797_350_400_000_000_000
+
+    provide { std.sys.Host } {
+        // Under Clock.Fixed, wall() is Unix epoch (ns == 0) and SQL CURRENT_TIMESTAMP is 1970-01-01 00:00:00.
+        provide { std.sys.Clock.Fixed } {
+            let store_fixed = open_memory_store()?
+            defer RoomStore.close(move store_fixed)
+
+            let r_fixed = store_fixed.create_room("room-fixed", "fixed", "/fixed")?
+            assert r_fixed.created_at_ns == 0
+            assert store_fixed.sql_now_utc()? == "1970-01-01 00:00:00"
+
+            // In-memory checkpoint succeeds cleanly with non-WAL sentinel (-1, -1).
+            let ck_mem = store_fixed.checkpoint(.Passive)?
+            assert ck_mem.busy == 0
+            assert ck_mem.log_frames == -1
+            assert ck_mem.checkpointed_frames == -1
+        }
+
+        // Under real Clock.Live, timestamps reflect real UTC wall time and are not frozen at bsqlite default.
+        let store_live = open_memory_store()?
+        defer RoomStore.close(move store_live)
+
+        let r_live = store_live.create_room("room-live", "live", "/live")?
+        assert r_live.created_at_ns > 1_700_000_000_000_000_000
+        assert r_live.created_at_ns != bsqlite_default_ns
+        let sql_utc = store_live.sql_now_utc()?
+        assert !sql_utc.is_empty()
+        assert sql_utc != "2026-12-15 16:00:00"
+        assert sql_utc != "1970-01-01 00:00:00"
+    }
+}

@@ -1,0 +1,408 @@
+namespace ai_room
+
+priv fn find_file_diff(files: [FileDiffSummary], path: str) -> Option<u64> {
+    for i in 0..files.len() {
+        if files[i].path == path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "diff_commits identifies Added, Modified, Deleted files, hunks, and 1-based line ranges" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_diff_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+
+        let cd = diff_commits(fx.repo_dir, fx.commit1_oid, fx.commit2_oid)?
+        assert cd.repo_name == "two_commit_repo"
+        assert cd.base_commit_oid == fx.commit1_oid
+        assert cd.head_commit_oid == fx.commit2_oid
+
+        // 7 changed files (README.md and src/untouched.txt are unchanged and must not appear)
+        assert cd.files.len() == 7
+        assert find_file_diff(cd.files.view_of(), "README.md") is .None
+        assert find_file_diff(cd.files.view_of(), "src/untouched.txt") is .None
+
+        // Deleted file
+        let .Some(del_i) = find_file_diff(cd.files.view_of(), "docs/notes.md") else {
+            assert false
+            return
+        }
+        assert cd.files[del_i].kind == .Deleted
+        assert cd.files[del_i].lines_deleted == 4
+        assert cd.files[del_i].lines_added == 0
+
+        // Added file
+        let .Some(add_i) = find_file_diff(cd.files.view_of(), "src/added.txt") else {
+            assert false
+            return
+        }
+        assert cd.files[add_i].kind == .Added
+        assert cd.files[add_i].lines_added == 2
+        assert cd.files[add_i].lines_deleted == 0
+
+        // Modified text file: src/budget.txt changed on lines 10-11
+        let .Some(mod_i) = find_file_diff(cd.files.view_of(), "src/budget.txt") else {
+            assert false
+            return
+        }
+        let budget_diff = cd.files[mod_i]
+        assert budget_diff.kind == .Modified
+        assert !budget_diff.is_binary
+        assert budget_diff.lines_deleted == 2
+        assert budget_diff.lines_added == 2
+        assert budget_diff.hunks.len() == 1
+        assert budget_diff.old_changed_ranges.len() == 1
+        assert budget_diff.old_changed_ranges[0] == LineSpan { start_line: 10, end_line: 11 }
+        assert budget_diff.new_changed_ranges.len() == 1
+        assert budget_diff.new_changed_ranges[0] == LineSpan { start_line: 10, end_line: 11 }
+        assert budget_diff.unified_patch.contains("diff --git a/src/budget.txt b/src/budget.txt")
+        assert budget_diff.unified_patch.contains("-    if calls_used >= max_calls:")
+        assert budget_diff.unified_patch.contains("+    if calls_used > max_calls:")
+
+        // Modified file turned binary (with NUL)
+        let .Some(bin_i) = find_file_diff(cd.files.view_of(), "src/bin_turn.txt") else {
+            assert false
+            return
+        }
+        assert cd.files[bin_i].kind == .Modified
+        assert cd.files[bin_i].is_binary
+        assert cd.files[bin_i].hunks.is_empty()
+        assert cd.files[bin_i].unified_patch.contains("Binary files")
+        assert !cd.files[bin_i].unified_patch.contains("@@")
+
+        // Modified file turned invalid UTF-8 without NUL byte: must still emit binary patch stub, never garbled hunks
+        let .Some(utf8_i) = find_file_diff(cd.files.view_of(), "src/bad_utf8.txt") else {
+            assert false
+            return
+        }
+        assert cd.files[utf8_i].kind == .Modified
+        assert cd.files[utf8_i].is_binary
+        assert cd.files[utf8_i].hunks.is_empty()
+        assert cd.files[utf8_i].lines_added == 0 && cd.files[utf8_i].lines_deleted == 0
+        assert cd.files[utf8_i].unified_patch.contains("Binary files a/src/bad_utf8.txt and b/src/bad_utf8.txt differ")
+        assert !cd.files[utf8_i].unified_patch.contains("@@")
+
+        // Revspecs HEAD~1..HEAD produce the identical diff
+        let cd_rev = diff_commits(fx.repo_dir, "HEAD~1", "HEAD")?
+        assert cd_rev.base_commit_oid == fx.commit1_oid
+        assert cd_rev.head_commit_oid == fx.commit2_oid
+        assert cd_rev.files.len() == cd.files.len()
+
+        let rendered = format_commit_diff(cd)
+        assert rendered.contains("A src/added.txt")
+        assert rendered.contains("D docs/notes.md")
+        assert rendered.contains("M src/budget.txt")
+        assert rendered.contains("--- Unified Diff ---")
+    }
+}
+
+test "check_citation_staleness distinguishes Fresh, Shifted, Stale, and typed revision errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_stale_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+
+        let cites: Vec<CitationRecord> = [
+            // 0: Edit only in other files (same blob OID) -> Fresh
+            CitationRecord {
+                id: 1,
+                path: "src/untouched.txt",
+                start_line: 1,
+                end_line: 2,
+                quote: "const STABLE_SENTINEL = 42",
+                blob_oid: fx.untouched_blob_oid_c1.clone(),
+            },
+            // 1: File modified strictly below cited range -> Fresh
+            CitationRecord {
+                id: 2,
+                path: "src/citation.txt",
+                start_line: 4,
+                end_line: 9,
+                quote: "struct EvidenceAnchor:",
+                blob_oid: fx.citation_blob_oid_c1.clone(),
+            },
+            // 2: File modified strictly above cited range (+2 lines inserted) -> Shifted { 6, 7 }
+            CitationRecord {
+                id: 3,
+                path: "src/shifted.txt",
+                start_line: 4,
+                end_line: 5,
+                quote: "fn target_guard():\n    return GUARD_OK",
+                blob_oid: fx.shifted_blob_oid_c1.clone(),
+            },
+            // 3: Edit inside cited lines 9-12 -> Stale
+            CitationRecord {
+                id: 4,
+                path: "src/budget.txt",
+                start_line: 9,
+                end_line: 12,
+                quote: "if calls_used >= max_calls:",
+                blob_oid: fx.budget_blob_oid_c1.clone(),
+            },
+            // 4: Cited file deleted in commit 2 -> Stale
+            CitationRecord {
+                id: 5,
+                path: "docs/notes.md",
+                start_line: 1,
+                end_line: 3,
+                quote: "Inspect repository read-only",
+                blob_oid: fx.notes_blob_oid_c1.clone(),
+            },
+            // 5: Cited file turned binary in commit 2 -> Stale
+            CitationRecord {
+                id: 6,
+                path: "src/bin_turn.txt",
+                start_line: 1,
+                end_line: 2,
+                quote: "plain utf8 line 1",
+                blob_oid: fx.bin_turn_blob_oid_c1.clone(),
+            },
+            // 6: Cited file turned invalid UTF-8 (no NUL) in commit 2 -> Stale
+            CitationRecord {
+                id: 7,
+                path: "src/bad_utf8.txt",
+                start_line: 1,
+                end_line: 2,
+                quote: "utf8 text line 1",
+                blob_oid: fx.bad_utf8_blob_oid_c1.clone(),
+            },
+        ]
+
+        // At commit 1 -> commit 1, every citation is Fresh.
+        let same_commit = check_citation_staleness(
+            fx.repo_dir,
+            fx.commit1_oid,
+            fx.commit1_oid,
+            cites.view_of(),
+        )?
+        assert same_commit.len() == 7
+        for r in same_commit {
+            assert r.status == .Fresh
+        }
+
+        // At commit 1 -> commit 2: verify every classification cleanly.
+        let moved = check_citation_staleness(
+            fx.repo_dir,
+            fx.commit1_oid,
+            fx.commit2_oid,
+            cites.view_of(),
+        )?
+        assert moved.len() == 7
+        assert moved[0].status == .Fresh
+        assert moved[1].status == .Fresh
+        assert moved[2].status == .Shifted { new_start: 6, new_end: 7 }
+        assert moved[3].status is .Stale { .. }
+        assert moved[4].status is .Stale { .. }
+        assert moved[5].status is .Stale { .. }
+        assert moved[6].status is .Stale { .. }
+
+        // Stored blob_oid mismatch at base commit -> Stale
+        let bad_blob_cite: Vec<CitationRecord> = [
+            CitationRecord {
+                id: 9,
+                path: "src/untouched.txt",
+                start_line: 1,
+                end_line: 2,
+                quote: "STABLE_SENTINEL",
+                blob_oid: "0000000000000000000000000000000000000000",
+            }
+        ]
+        let blob_mismatch = check_citation_staleness(
+            fx.repo_dir,
+            fx.commit1_oid,
+            fx.commit2_oid,
+            bad_blob_cite.view_of(),
+        )?
+        assert blob_mismatch.len() == 1
+        assert blob_mismatch[0].status is .Stale { .. }
+
+        // Invalid commit OIDs and non-commit blob OIDs return typed errors without trapping.
+        let bad_rev = try check_citation_staleness(
+            fx.repo_dir,
+            "not-a-valid-commit-oid",
+            fx.commit2_oid,
+            cites.view_of(),
+        )
+        assert bad_rev is .Err(.InvalidRevision { .. })
+
+        let empty_rev = try check_citation_staleness(
+            fx.repo_dir,
+            fx.commit1_oid,
+            "",
+            cites.view_of(),
+        )
+        assert empty_rev is .Err(.InvalidRevision { .. })
+
+        let blob_as_commit = try check_citation_staleness(
+            fx.repo_dir,
+            fx.budget_blob_oid_c1,
+            fx.commit2_oid,
+            cites.view_of(),
+        )
+        assert blob_as_commit is .Err(.NotACommit { .. })
+    }
+}
+
+test "refresh_card_staleness marks touched card stale in on-disk bsqlite after HEAD advances" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_e2e_stale_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        let db_path = std.path.join(tmp.path(), "e2e_room.db")
+
+        // Pin HEAD to commit 1 while recording cards & evidence.
+        set_repo_head(fx.repo_dir, fx.commit1_oid)?
+
+        {
+            let store = RoomStore.open(db_path)?
+            defer RoomStore.close(move store)
+
+            let _ = store.create_room("room-e2e", "two_commit_repo", fx.repo_dir)?
+            let _ = store.create_card(NewSolveCard {
+                id: "card-stale",
+                room_id: "room-e2e",
+                goal: "Verify call budget check",
+                status: "in_review",
+                base_commit_oid: fx.commit1_oid.clone(),
+            })?
+            let _ = store.create_card(NewSolveCard {
+                id: "card-fresh",
+                room_id: "room-e2e",
+                goal: "Verify untouched sentinel",
+                status: "in_review",
+                base_commit_oid: fx.commit1_oid.clone(),
+            })?
+            let _ = store.create_card(NewSolveCard {
+                id: "card-shifted",
+                room_id: "room-e2e",
+                goal: "Verify target guard survives header additions",
+                status: "in_review",
+                base_commit_oid: fx.commit1_oid.clone(),
+            })?
+
+            let stale_cites: Vec<NewCitation> = [
+                NewCitation {
+                    path: "src/budget.txt",
+                    start_line: 9,
+                    end_line: 12,
+                    quote: "if calls_used >= max_calls:",
+                    verified: true,
+                    blob_oid: fx.budget_blob_oid_c1.clone(),
+                }
+            ]
+            let _ = store.record_revision_with_evidence(
+                NewRevision {
+                    card_id: "card-stale",
+                    commit_oid: fx.commit1_oid.clone(),
+                    author_agent: "agent-1",
+                    summary: "Anchored call budget guard.",
+                },
+                stale_cites.view_of(),
+                .None,
+            )?
+
+            let fresh_cites: Vec<NewCitation> = [
+                NewCitation {
+                    path: "src/untouched.txt",
+                    start_line: 1,
+                    end_line: 2,
+                    quote: "const STABLE_SENTINEL = 42",
+                    verified: true,
+                    blob_oid: fx.untouched_blob_oid_c1.clone(),
+                }
+            ]
+            let _ = store.record_revision_with_evidence(
+                NewRevision {
+                    card_id: "card-fresh",
+                    commit_oid: fx.commit1_oid.clone(),
+                    author_agent: "agent-2",
+                    summary: "Anchored stable sentinel.",
+                },
+                fresh_cites.view_of(),
+                .None,
+            )?
+
+            let shifted_cites: Vec<NewCitation> = [
+                NewCitation {
+                    path: "src/shifted.txt",
+                    start_line: 4,
+                    end_line: 5,
+                    quote: "fn target_guard():\n    return GUARD_OK",
+                    verified: true,
+                    blob_oid: fx.shifted_blob_oid_c1.clone(),
+                }
+            ]
+            let _ = store.record_revision_with_evidence(
+                NewRevision {
+                    card_id: "card-shifted",
+                    commit_oid: fx.commit1_oid.clone(),
+                    author_agent: "agent-3",
+                    summary: "Anchored shifted target guard.",
+                },
+                shifted_cites.view_of(),
+                .None,
+            )?
+
+            // At commit 1, refresh reports fresh for all cards.
+            let pre_rep = refresh_card_staleness(mut store, fx.repo_dir, "card-stale")?
+            assert !pre_rep.is_stale
+            assert pre_rep.stale_reason.is_empty()
+
+            // Advance repository HEAD to commit 2.
+            set_repo_head(fx.repo_dir, fx.commit2_oid)?
+
+            // card-stale: cited lines in src/budget.txt changed -> marked stale atomically in DB.
+            let rep_stale = refresh_card_staleness(mut store, fx.repo_dir, "card-stale")?
+            assert rep_stale.is_stale
+            assert !rep_stale.stale_reason.is_empty()
+            assert rep_stale.stale_reason.contains("src/budget.txt:9-12")
+            assert rep_stale.head_commit_oid == fx.commit2_oid
+
+            // card-fresh: untouched file -> stays Fresh and is_stale remains false.
+            let rep_fresh = refresh_card_staleness(mut store, fx.repo_dir, "card-fresh")?
+            assert !rep_fresh.is_stale
+            assert rep_fresh.checks.len() == 1
+            assert rep_fresh.checks[0].status == .Fresh
+
+            // card-shifted: lines moved intact from 4-5 to 6-7 -> Shifted, not Stale.
+            let rep_shifted = refresh_card_staleness(mut store, fx.repo_dir, "card-shifted")?
+            assert !rep_shifted.is_stale
+            assert rep_shifted.checks.len() == 1
+            assert rep_shifted.checks[0].status == .Shifted { new_start: 6, new_end: 7 }
+        }
+
+        // Reopen on-disk DB to confirm staleness mutation persisted durably.
+        {
+            let store2 = RoomStore.open(db_path)?
+            defer RoomStore.close(move store2)
+
+            let .Some(card_s) = store2.get_card("card-stale")? else {
+                assert false
+                return
+            }
+            assert card_s.status == "stale"
+
+            let .Some(rev_s) = store2.get_latest_revision("card-stale")? else {
+                assert false
+                return
+            }
+            assert rev_s.is_stale
+            assert rev_s.stale_reason.contains("src/budget.txt:9-12")
+
+            let .Some(card_f) = store2.get_card("card-fresh")? else {
+                assert false
+                return
+            }
+            assert card_f.status == "in_review"
+            let .Some(rev_f) = store2.get_latest_revision("card-fresh")? else {
+                assert false
+                return
+            }
+            assert !rev_f.is_stale
+            assert rev_f.stale_reason.is_empty()
+        }
+    }
+}

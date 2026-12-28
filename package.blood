@@ -3,15 +3,13 @@ Package {
     version: "0.1.0"
     entry: "ai_room.main"
     toolchain: "0.0.25"
-    caps: [.Env, .Fs, .Stdio, .Tty]
+    caps: [.Clock, .Env, .Fs, .Stdio, .Tty]
     ffi: Ffi {}
     deps: [
-        Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }
-        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
-    ]
-    grants: [
-        Grant {
-            via: ["git", "diff"]
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep {
+            name: "diff"
+            source: .Blood
             allow_ffi: true
             allow_callbacks: [
                 "blood_diff_abi_version"
@@ -26,6 +24,10 @@ Package {
                 "blood_edit_replace"
             ]
         }
+        Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+    grants: [
         Grant { via: ["git", "walk"], caps: [.Env, .Fs], allow_ffi: true }
         Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }
     ]

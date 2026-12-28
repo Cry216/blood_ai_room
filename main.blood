@@ -1,7 +1,7 @@
 namespace ai_room
 
 priv fn usage_text() -> str {
-    "Usage:\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --tui <repo_path>\n  ai_room --help\n"
+    "Usage:\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --tui <repo_path>\n  ai_room --help\n"
 }
 
 priv fn print_usage() -> u8 needs { std.sys.Stdio } {
@@ -164,6 +164,482 @@ priv fn run_inspect(repo_path: str, file_arg: Option<str>) -> u8 needs { std.sys
     }
 }
 
+priv fn run_diff(
+    repo_path: str,
+    base_rev: str,
+    head_rev: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cd = try {
+        diff_commits(repo_path, base_rev, head_rev)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("diff failed: $e")
+            return 1
+        }
+    }
+    let rendered = format_commit_diff(cd)
+    try {
+        std.sys.Stdio.write_out(rendered)?
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("stdout write failed: $e")
+            1
+        }
+    }
+}
+
+priv fn run_history(
+    db_path: str,
+    query: str,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let db_exists = try {
+        std.sys.Fs.exists(db_path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("history failed: cannot access '$db_path': $e")
+            return 1
+        }
+    }
+    if !db_exists {
+        std.sys.Stdio.eprintln("history failed: database not found: $db_path")
+        return 1
+    }
+    let store = try {
+        RoomStore.open(db_path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("history open failed: $e")
+            return 1
+        }
+    }
+    defer RoomStore.close(move store)
+
+    let hits = try {
+        store.search_history(query, 20)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("history search failed: $e")
+            return 1
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("=== History Search (FTS5) ===\n")
+    out.push_str("db: ")
+    out.push_str(db_path)
+    out.push_str("\nquery: ")
+    out.push_str(query)
+    out.push_str("\nmatches (")
+    out.push_u64(hits.len())
+    out.push_str("):\n")
+    if hits.is_empty() {
+        out.push_str("  (no matching history entries)\n")
+    } else {
+        for h in hits {
+            out.push_str("  - card=")
+            out.push_str(h.card_id)
+            if h.revision_id is .Some(rid) {
+                out.push_str(" rev=")
+                out.push_i64(rid)
+            }
+            out.push_str(" | goal: ")
+            out.push_str(h.goal)
+            if !h.summary.is_empty() {
+                out.push_str(" | summary: ")
+                out.push_str(h.summary)
+            }
+            if !h.citation_paths.is_empty() {
+                out.push_str(" | paths: ")
+                out.push_str(h.citation_paths.replace("\n", ", "))
+            }
+            out.push_byte('\n')
+        }
+    }
+    let rendered = std.bytes.Bytes.into_str_lossy(move out)
+    try {
+        std.sys.Stdio.write_out(rendered)?
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("stdout write failed: $e")
+            1
+        }
+    }
+}
+
+priv struct RecordArgs {
+    db_path: str
+    repo_path: str
+    card_id: str
+    goal: str
+}
+
+priv fn run_record(req: RecordArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let db_path = req.db_path
+    let repo_path = req.repo_path
+    let card_id = req.card_id
+    let goal = req.goal
+    let (snap, git_store, tree_oid) = try {
+        open_repo_bundle(repo_path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("record failed: cannot open repo '$repo_path': $e")
+            return 1
+        }
+    }
+    let store = try {
+        RoomStore.open(db_path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("record failed: cannot open db '$db_path': $e")
+            return 1
+        }
+    }
+    defer RoomStore.close(move store)
+
+    let room_id = "room:${snap.name}"
+    let existing_room = try {
+        store.get_room(room_id)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("record failed: $e")
+            return 1
+        }
+    }
+    if existing_room is .None {
+        let _ = try {
+            store.create_room(room_id, snap.name, snap.root)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("record failed: create_room: $e")
+                return 1
+            }
+        }
+    }
+
+    // Load first readable UTF-8 tracked file to anchor a verified citation at HEAD.
+    let cited_path = ""
+    let cited_blob = ""
+    let cited_quote = ""
+    let cited_end: u64 = 1
+    for rel_path in snap.tracked_files {
+        if (try read_file_from_tree(mut git_store, snap.commit_oid, tree_oid, rel_path)) is .Ok(rf) {
+            if !rf.lines.is_empty() {
+                cited_path = rf.path
+                cited_blob = rf.blob_oid
+                cited_quote = rf.lines[0].text.clone()
+                cited_end = if rf.lines.len() >= 3 { 3 } else { rf.lines.len() }
+                break
+            }
+        }
+    }
+
+    let existing_card = try {
+        store.get_card(card_id)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("record failed: $e")
+            return 1
+        }
+    }
+    if existing_card is .Some(card) {
+        if card.room_id != room_id {
+            std.sys.Stdio.eprintln("record failed: card '$card_id' belongs to room '${card.room_id}', not '$room_id'")
+            return 1
+        }
+    } else {
+        let scope_paths: Vec<str> = if cited_path.is_empty() { [] } else { [cited_path.clone()] }
+        let scope = std.json.encode(scope_paths)
+        let _ = try {
+            store.create_card(NewSolveCard {
+                id: card_id.clone(),
+                room_id: room_id.clone(),
+                goal: goal.clone(),
+                mode: "normal",
+                status: "open",
+                base_commit_oid: snap.commit_oid.clone(),
+                scope_json: scope,
+                plan_hash: "",
+            })?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("record failed: create_card: $e")
+                return 1
+            }
+        }
+    }
+
+    let cites: Vec<NewCitation> = []
+    if !cited_path.is_empty() {
+        let _ = try {
+            store.acquire_file_lease(LeaseRequest {
+                room_id: room_id.clone(),
+                path: cited_path.clone(),
+                holder_agent: "cli-inspector",
+                card_id: card_id.clone(),
+                ttl_ns: 30_000_000_000,
+            })?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("record failed: acquire_file_lease: $e")
+                return 1
+            }
+        }
+        cites.push(NewCitation {
+            path: cited_path.clone(),
+            start_line: 1,
+            end_line: cited_end,
+            quote: cited_quote,
+            verified: true,
+            blob_oid: cited_blob,
+        })
+    }
+
+    let rev_res = try store.record_revision_with_evidence(
+        NewRevision {
+            card_id: card_id.clone(),
+            commit_oid: snap.commit_oid.clone(),
+            author_agent: "cli-inspector",
+            summary: "Recorded HEAD snapshot (${snap.short_commit}) for $goal",
+        },
+        cites.view_of(),
+        .Some(NewBudgetEvent {
+            room_id: room_id.clone(),
+            card_id: .Some(card_id.clone()),
+            model: "local-inspector",
+            calls_delta: 1,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_micro_usd: 0,
+            outcome: "ok",
+        }),
+    )
+
+    if !cited_path.is_empty() {
+        let _ = try {
+            store.release_file_lease(room_id, cited_path, "cli-inspector")?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("record warning: release_file_lease: $e")
+                return 1
+            }
+        }
+    }
+
+    let rev = match rev_res {
+        .Ok(r) => r
+        .Err(e) => {
+            let _ = try {
+                store.record_budget_event(NewBudgetEvent {
+                    room_id: room_id.clone(),
+                    card_id: .Some(card_id.clone()),
+                    model: "local-inspector",
+                    calls_delta: 1,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cost_micro_usd: 0,
+                    outcome: "failed",
+                })?
+            } catch {
+                rb_e => {
+                    std.sys.Stdio.eprintln("record failed ($e); budget log failed ($rb_e)")
+                    return 1
+                }
+            }
+            std.sys.Stdio.eprintln("record failed: $e")
+            return 1
+        }
+    }
+
+    try {
+        store.update_card_status(card_id, "in_review", .Some(snap.short_commit.clone()))?
+        let _ = store.checkpoint(.Full)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("record failed: finalize: $e")
+            return 1
+        }
+    }
+
+    let out = "recorded: db=${store.path()} room=$room_id card=$card_id rev=${rev.id} commit=${snap.short_commit}\n"
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("stdout write failed: $e")
+            1
+        }
+    }
+}
+
+priv fn run_check_stale(
+    db_path: str,
+    repo_path: str,
+    card_id: str,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let db_exists = try {
+        std.sys.Fs.exists(db_path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("check-stale failed: cannot access '$db_path': $e")
+            return 1
+        }
+    }
+    if !db_exists {
+        std.sys.Stdio.eprintln("check-stale failed: database not found: $db_path")
+        return 1
+    }
+    let store = try {
+        RoomStore.open(db_path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("check-stale open failed: $e")
+            return 1
+        }
+    }
+    defer RoomStore.close(move store)
+
+    let rep = try {
+        refresh_card_staleness(mut store, repo_path, card_id)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("check-stale failed: $e")
+            return 1
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("=== Citation Staleness Report ===\n")
+    out.push_str("card: ")
+    out.push_str(rep.card_id)
+    out.push_str("\nrevision: ")
+    out.push_i64(rep.revision_id)
+    out.push_str("\nbase: ")
+    out.push_str(rep.base_commit_oid)
+    out.push_str("\nhead: ")
+    out.push_str(rep.head_commit_oid)
+    out.push_str("\nis_stale: ")
+    out.push_str(if rep.is_stale { "true" } else { "false" })
+    if !rep.stale_reason.is_empty() {
+        out.push_str("\nreason: ")
+        out.push_str(rep.stale_reason)
+    }
+    out.push_byte('\n')
+    for chk in rep.checks {
+        out.push_str("  - ")
+        out.push_str(chk.path)
+        out.push_byte(':')
+        out.push_u64(chk.start_line)
+        out.push_byte('-')
+        out.push_u64(chk.end_line)
+        out.push_str(" => ")
+        out.push_str("${chk.status}")
+        out.push_byte('\n')
+    }
+    let rendered = std.bytes.Bytes.into_str_lossy(move out)
+    try {
+        std.sys.Stdio.write_out(rendered)?
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("stdout write failed: $e")
+            1
+        }
+    }
+}
+
+priv fn run_status(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let db_exists = try {
+        std.sys.Fs.exists(db_path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("status failed: cannot access '$db_path': $e")
+            return 1
+        }
+    }
+    if !db_exists {
+        std.sys.Stdio.eprintln("status failed: database not found: $db_path")
+        return 1
+    }
+    let store = try {
+        RoomStore.open(db_path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("status open failed: $e")
+            return 1
+        }
+    }
+    defer RoomStore.close(move store)
+
+    let out = std.bytes.Bytes.new()
+    try {
+        let versions = store.schema_versions()?
+        let utc = store.sql_now_utc()?
+        let rooms = store.list_rooms()?
+
+        out.push_str("=== RoomStore Status ===\n")
+        out.push_str("db: ")
+        out.push_str(store.path())
+        out.push_str("\nschema_versions: ")
+        out.push_u64(versions.len())
+        out.push_str("\nsql_utc: ")
+        out.push_str(utc)
+        out.push_str("\nrooms (")
+        out.push_u64(rooms.len())
+        out.push_str("):\n")
+        for rm in rooms {
+            let cards = store.list_cards_for_room(rm.id)?
+            let leases = store.list_active_leases(rm.id)?
+            let r_led = store.get_room_budget_ledger(rm.id)?
+            out.push_str("  - ")
+            out.push_str(rm.id)
+            out.push_str(" (")
+            out.push_str(rm.name)
+            out.push_str(") cards=")
+            out.push_u64(cards.len())
+            out.push_str(" active_leases=")
+            out.push_u64(leases.len())
+            out.push_str(" calls=")
+            out.push_u64(r_led.calls_used)
+            out.push_str(" cost_micro_usd=")
+            out.push_u64(r_led.cost_micro_usd_used)
+            out.push_byte('\n')
+            for card in cards {
+                let revs = store.list_revisions(card.id)?
+                let c_led = store.get_card_budget_ledger(card.id)?
+                out.push_str("      * ")
+                out.push_str(card.id)
+                out.push_str(" [")
+                out.push_str(card.status)
+                out.push_str("] revs=")
+                out.push_u64(revs.len())
+                out.push_str(" calls=")
+                out.push_u64(c_led.calls_used)
+                out.push_str(" | ")
+                out.push_str(card.goal)
+                out.push_byte('\n')
+            }
+        }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("status failed: $e")
+            return 1
+        }
+    }
+    let rendered = std.bytes.Bytes.into_str_lossy(move out)
+    try {
+        std.sys.Stdio.write_out(rendered)?
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("stdout write failed: $e")
+            1
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
@@ -187,6 +663,88 @@ pub fn main() -> u8 {
             }
             let file_arg = args.get_cloned(2)
             return run_inspect(repo_path, file_arg)
+        }
+        if cmd == "--diff" {
+            let .Some(repo_path) = args.get_view(1) else {
+                std.sys.Stdio.eprintln("missing <repo_path> <base_rev> <head_rev> for --diff")
+                return 2
+            }
+            let .Some(base_rev) = args.get_view(2) else {
+                std.sys.Stdio.eprintln("missing <base_rev> <head_rev> for --diff")
+                return 2
+            }
+            let .Some(head_rev) = args.get_view(3) else {
+                std.sys.Stdio.eprintln("missing <head_rev> for --diff")
+                return 2
+            }
+            return run_diff(repo_path, base_rev, head_rev)
+        }
+        if cmd == "--history" {
+            let .Some(db_path) = args.get_view(1) else {
+                std.sys.Stdio.eprintln("missing <db_path> <query> for --history")
+                return 2
+            }
+            if args.len() < 3 {
+                std.sys.Stdio.eprintln("missing <query> for --history")
+                return 2
+            }
+            let query_parts: Vec<str> = []
+            for i in 2..args.len() {
+                query_parts.push(args[i].clone())
+            }
+            let query = std.text.join(query_parts, " ")
+            return run_history(db_path, query)
+        }
+        if cmd == "--record" {
+            let .Some(db_path) = args.get_view(1) else {
+                std.sys.Stdio.eprintln("missing <db_path> <repo_path> <card_id> <goal> for --record")
+                return 2
+            }
+            let .Some(repo_path) = args.get_view(2) else {
+                std.sys.Stdio.eprintln("missing <repo_path> <card_id> <goal> for --record")
+                return 2
+            }
+            let .Some(card_id) = args.get_view(3) else {
+                std.sys.Stdio.eprintln("missing <card_id> <goal> for --record")
+                return 2
+            }
+            if args.len() < 5 {
+                std.sys.Stdio.eprintln("missing <goal> for --record")
+                return 2
+            }
+            let goal_parts: Vec<str> = []
+            for i in 4..args.len() {
+                goal_parts.push(args[i].clone())
+            }
+            let goal = std.text.join(goal_parts, " ")
+            return run_record(RecordArgs {
+                db_path: db_path.to_owned(),
+                repo_path: repo_path.to_owned(),
+                card_id: card_id.to_owned(),
+                goal,
+            })
+        }
+        if cmd == "--check-stale" {
+            let .Some(db_path) = args.get_view(1) else {
+                std.sys.Stdio.eprintln("missing <db_path> <repo_path> <card_id> for --check-stale")
+                return 2
+            }
+            let .Some(repo_path) = args.get_view(2) else {
+                std.sys.Stdio.eprintln("missing <repo_path> <card_id> for --check-stale")
+                return 2
+            }
+            let .Some(card_id) = args.get_view(3) else {
+                std.sys.Stdio.eprintln("missing <card_id> for --check-stale")
+                return 2
+            }
+            return run_check_stale(db_path, repo_path, card_id)
+        }
+        if cmd == "--status" {
+            let .Some(db_path) = args.get_view(1) else {
+                std.sys.Stdio.eprintln("missing <db_path> for --status")
+                return 2
+            }
+            return run_status(db_path)
         }
         if cmd == "--tui" {
             let .Some(repo_path) = args.get_view(1) else {

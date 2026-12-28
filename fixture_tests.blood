@@ -113,6 +113,132 @@ priv fn create_binary_blob_repo(root: str) -> str needs { std.sys.Fs } fails { s
     repo_dir
 }
 
+priv struct TwoCommitFixture {
+    repo_dir: str
+    commit1_oid: str
+    commit2_oid: str
+    budget_blob_oid_c1: str
+    untouched_blob_oid_c1: str
+    shifted_blob_oid_c1: str
+    citation_blob_oid_c1: str
+    notes_blob_oid_c1: str
+    bin_turn_blob_oid_c1: str
+    bad_utf8_blob_oid_c1: str
+}
+
+priv fn set_repo_head(repo_dir: str, commit_oid: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ref_path = std.path.join(std.path.join(repo_dir, ".git"), "refs/heads/main")
+    std.sys.write_text(ref_path, "$commit_oid\n")?
+}
+
+/// Pure-Blood deterministic two-commit repository builder (zero `.Process`, zero external `git`).
+/// Commit 1 (parent) -> Commit 2 (child):
+///   - `docs/notes.md`: Deleted
+///   - `src/added.txt`: Added
+///   - `src/budget.txt`: Modified inside lines 9-12
+///   - `src/citation.txt`: Modified strictly below lines 1-11 (lines appended at 12-13)
+///   - `src/shifted.txt`: Modified strictly above lines 4-6 (2 lines inserted at top -> lines 6-8)
+///   - `src/untouched.txt`: Unchanged (identical blob OID across both commits)
+///   - `src/bin_turn.txt`: Valid UTF-8 in commit 1, replaced by binary NUL payload in commit 2
+priv fn create_two_commit_fixture_repo(root: str) -> TwoCommitFixture needs { std.sys.Fs } fails { std.sys.IoError } {
+    let repo_dir = std.path.join(root, "two_commit_repo")
+    let git_dir = std.path.join(repo_dir, ".git")
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects"))?
+
+    let readme_txt = "# Sample Service\n\nMinimal local fixture repository for AI Room read-only evidence inspection.\n"
+    let notes_txt = "# Architecture Notes\n\n1. Inspect repository read-only via git object store.\n2. Attach commit OID and line numbers to every claim.\n"
+    let budget_c1 = "// Budget policy sample (read-only fixture, not executed)\nmodule budget\n\nconst MAX_CALLS_PER_ROOM = 12\nconst MAX_INPUT_TOKENS = 32000\nconst MAX_OUTPUT_TOKENS = 8000\nconst MAX_COST_MICRO_USD = 250000\n\nfn check_call_budget(calls_used, max_calls):\n    if calls_used >= max_calls:\n        return ERR_CALL_LIMIT_EXCEEDED\n    return OK\n"
+    let budget_c2 = "// Budget policy sample (read-only fixture, not executed)\nmodule budget\n\nconst MAX_CALLS_PER_ROOM = 12\nconst MAX_INPUT_TOKENS = 32000\nconst MAX_OUTPUT_TOKENS = 8000\nconst MAX_COST_MICRO_USD = 250000\n\nfn check_call_budget(calls_used, max_calls):\n    if calls_used > max_calls:\n        return ERR_HARD_BUDGET_CAP\n    return OK\n"
+    let citation_c1 = "// Citation anchor specification\nmodule citation\n\nstruct EvidenceAnchor:\n    commit_oid: string\n    rel_path: string\n    line_start: uint\n    line_end: uint\n    quote_hash: string\n\n// Immutable commit OID and 1-based lines.\n"
+    let citation_c2 = "// Citation anchor specification\nmodule citation\n\nstruct EvidenceAnchor:\n    commit_oid: string\n    rel_path: string\n    line_start: uint\n    line_end: uint\n    quote_hash: string\n\n// Immutable commit OID and 1-based lines.\n// Trailing footnote added below cited range.\nconst ANCHOR_VERSION = 2\n"
+    let shifted_c1 = "line_alpha\nline_beta\nline_gamma\nfn target_guard():\n    return GUARD_OK\n// end\n"
+    let shifted_c2 = "// header 1\n// header 2\nline_alpha\nline_beta\nline_gamma\nfn target_guard():\n    return GUARD_OK\n// end\n"
+    let untouched_txt = "module untouched\nconst STABLE_SENTINEL = 42\n"
+    let bin_turn_c1 = "plain utf8 line 1\nplain utf8 line 2\n"
+    let bin_turn_c2: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x00u8, 0x0Du8, 0x0Au8]
+    let bad_utf8_c1 = "utf8 text line 1\nutf8 text line 2\n"
+    let bad_utf8_c2: Vec<u8> = [0xFFu8, 0xFEu8, 0xFDu8, 0x0Au8]
+    let added_c2 = "// Newly added module in commit 2\nconst NEW_FEATURE = true\n"
+
+    // Commit 1 blobs
+    let readme_oid = write_loose_object(git_dir, .Blob, std.bytes.of_str(readme_txt).view_of())?
+    let notes_oid = write_loose_object(git_dir, .Blob, std.bytes.of_str(notes_txt).view_of())?
+    let bad_utf8_c1_oid = write_loose_object(git_dir, .Blob, std.bytes.of_str(bad_utf8_c1).view_of())?
+    let budget_c1_oid = write_loose_object(git_dir, .Blob, std.bytes.of_str(budget_c1).view_of())?
+    let citation_c1_oid = write_loose_object(git_dir, .Blob, std.bytes.of_str(citation_c1).view_of())?
+    let shifted_c1_oid = write_loose_object(git_dir, .Blob, std.bytes.of_str(shifted_c1).view_of())?
+    let untouched_oid = write_loose_object(git_dir, .Blob, std.bytes.of_str(untouched_txt).view_of())?
+    let bin_turn_c1_oid = write_loose_object(git_dir, .Blob, std.bytes.of_str(bin_turn_c1).view_of())?
+
+    // Commit 1 trees (sorted in Git canonical byte order)
+    let docs_tree_c1 = std.bytes.Bytes.new()
+    push_tree_entry(mut docs_tree_c1, "100644", "notes.md", notes_oid)
+    let docs_tree_c1_oid = write_loose_object(git_dir, .Tree, docs_tree_c1.view_of())?
+
+    let src_tree_c1 = std.bytes.Bytes.new()
+    push_tree_entry(mut src_tree_c1, "100644", "bad_utf8.txt", bad_utf8_c1_oid)
+    push_tree_entry(mut src_tree_c1, "100644", "bin_turn.txt", bin_turn_c1_oid)
+    push_tree_entry(mut src_tree_c1, "100644", "budget.txt", budget_c1_oid)
+    push_tree_entry(mut src_tree_c1, "100644", "citation.txt", citation_c1_oid)
+    push_tree_entry(mut src_tree_c1, "100644", "shifted.txt", shifted_c1_oid)
+    push_tree_entry(mut src_tree_c1, "100644", "untouched.txt", untouched_oid)
+    let src_tree_c1_oid = write_loose_object(git_dir, .Tree, src_tree_c1.view_of())?
+
+    let root_tree_c1 = std.bytes.Bytes.new()
+    push_tree_entry(mut root_tree_c1, "100644", "README.md", readme_oid)
+    push_tree_entry(mut root_tree_c1, "40000", "docs", docs_tree_c1_oid)
+    push_tree_entry(mut root_tree_c1, "40000", "src", src_tree_c1_oid)
+    let root_tree_c1_oid = write_loose_object(git_dir, .Tree, root_tree_c1.view_of())?
+
+    let commit1_body = "tree ${root_tree_c1_oid.to_hex()}\nauthor AI Room Fixture <fixture@local.invalid> 1735390000 +0000\ncommitter AI Room Fixture <fixture@local.invalid> 1735390000 +0000\n\nCommit 1: baseline evidence snapshot\n"
+    let commit1_oid = write_loose_object(git_dir, .Commit, std.bytes.of_str(commit1_body).view_of())?
+
+    // Commit 2 blobs
+    let added_c2_oid = write_loose_object(git_dir, .Blob, std.bytes.of_str(added_c2).view_of())?
+    let bad_utf8_c2_oid = write_loose_object(git_dir, .Blob, bad_utf8_c2.view_of())?
+    let bin_turn_c2_oid = write_loose_object(git_dir, .Blob, bin_turn_c2.view_of())?
+    let budget_c2_oid = write_loose_object(git_dir, .Blob, std.bytes.of_str(budget_c2).view_of())?
+    let citation_c2_oid = write_loose_object(git_dir, .Blob, std.bytes.of_str(citation_c2).view_of())?
+    let shifted_c2_oid = write_loose_object(git_dir, .Blob, std.bytes.of_str(shifted_c2).view_of())?
+
+    // Commit 2 trees (`docs/notes.md` deleted; `src/added.txt` added)
+    let src_tree_c2 = std.bytes.Bytes.new()
+    push_tree_entry(mut src_tree_c2, "100644", "added.txt", added_c2_oid)
+    push_tree_entry(mut src_tree_c2, "100644", "bad_utf8.txt", bad_utf8_c2_oid)
+    push_tree_entry(mut src_tree_c2, "100644", "bin_turn.txt", bin_turn_c2_oid)
+    push_tree_entry(mut src_tree_c2, "100644", "budget.txt", budget_c2_oid)
+    push_tree_entry(mut src_tree_c2, "100644", "citation.txt", citation_c2_oid)
+    push_tree_entry(mut src_tree_c2, "100644", "shifted.txt", shifted_c2_oid)
+    push_tree_entry(mut src_tree_c2, "100644", "untouched.txt", untouched_oid)
+    let src_tree_c2_oid = write_loose_object(git_dir, .Tree, src_tree_c2.view_of())?
+
+    let root_tree_c2 = std.bytes.Bytes.new()
+    push_tree_entry(mut root_tree_c2, "100644", "README.md", readme_oid)
+    push_tree_entry(mut root_tree_c2, "40000", "src", src_tree_c2_oid)
+    let root_tree_c2_oid = write_loose_object(git_dir, .Tree, root_tree_c2.view_of())?
+
+    let commit2_body = "tree ${root_tree_c2_oid.to_hex()}\nparent ${commit1_oid.to_hex()}\nauthor AI Room Fixture <fixture@local.invalid> 1735393600 +0000\ncommitter AI Room Fixture <fixture@local.invalid> 1735393600 +0000\n\nCommit 2: modify budget, shift lines, delete notes, add file\n"
+    let commit2_oid = write_loose_object(git_dir, .Commit, std.bytes.of_str(commit2_body).view_of())?
+
+    std.sys.write_text(std.path.join(git_dir, "HEAD"), "ref: refs/heads/main\n")?
+    std.sys.write_text(std.path.join(git_dir, "refs/heads/main"), "${commit2_oid.to_hex()}\n")?
+    std.sys.write_text(std.path.join(git_dir, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n")?
+
+    TwoCommitFixture {
+        repo_dir,
+        commit1_oid: commit1_oid.to_hex(),
+        commit2_oid: commit2_oid.to_hex(),
+        budget_blob_oid_c1: budget_c1_oid.to_hex(),
+        untouched_blob_oid_c1: untouched_oid.to_hex(),
+        shifted_blob_oid_c1: shifted_c1_oid.to_hex(),
+        citation_blob_oid_c1: citation_c1_oid.to_hex(),
+        notes_blob_oid_c1: notes_oid.to_hex(),
+        bin_turn_blob_oid_c1: bin_turn_c1_oid.to_hex(),
+        bad_utf8_blob_oid_c1: bad_utf8_c1_oid.to_hex(),
+    }
+}
+
 test "portable pure-Blood Git fixture builder produces valid HEAD and tracked files" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ai_room_fixture_")?
@@ -123,5 +249,11 @@ test "portable pure-Blood Git fixture builder produces valid HEAD and tracked fi
         assert snap.branch == "main"
         assert snap.commit_oid.len() == 40
         assert snap.tracked_files.len() == 4
+
+        let two = create_two_commit_fixture_repo(tmp.path())?
+        assert two.commit1_oid != two.commit2_oid
+        let (snap2, _, _) = open_repo_bundle(two.repo_dir)?
+        assert snap2.commit_oid == two.commit2_oid
+        assert snap2.tracked_files.len() == 8
     }
 }
