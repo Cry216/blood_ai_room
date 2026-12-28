@@ -1,0 +1,192 @@
+namespace ai_room
+
+priv fn solve_policy(max_calls: u64) -> BudgetPolicy {
+    BudgetPolicy {
+        max_calls, max_input_tokens: 1000, max_output_tokens: 1000,
+        max_total_tokens: 2000, max_cost_micro_usd: 1000,
+    }
+}
+
+priv fn solve_card(mode: SolveMode) -> SolveCard {
+    new_solve_card(mode, ["src/budget.txt"], mode == .ExactSolo) ?? SolveCard { mode, status: .Open, scope: [] }
+}
+
+test "solve scope rejects traversal, wildcards, duplicates, and absolute paths" {
+    let bad: Vec<Vec<str>> = [[], [".."], ["src/../key"], ["/etc/passwd"], ["C:/foo"],
+        ["foo*"], ["foo?"], ["a\\b"], ["a", "a"], ["a\0b"], ["a", "b", "c", "d", "e"]]
+    for scope in bad { assert (try validate_solve_scope(scope.view_of())) is .Err(.InvalidScope) }
+    assert (try validate_solve_scope(["src/a", "src/b"])) is .Ok(())
+}
+
+test "normal rework is bounded and arbitration requires explicit falsifiable dispute" {
+    let card = solve_card(.Normal)
+    let ledger = BudgetLedger {}
+    let p = solve_policy(6)
+    card.apply(.Dispatch { input_tokens: 1, output_tokens: 1, cost_micro_usd: 1 }, p, mut ledger)?
+    card.apply(.Submit { author: "a", plan_hash: "", exact_pass: false, output_hash: "" }, p, mut ledger)?
+    assert (try card.apply(.BeginReview { reviewer: "a" }, p, mut ledger)) is .Err(.SelfReview)
+    card.apply(.BeginReview { reviewer: "r" }, p, mut ledger)?
+    card.apply(.Review { reviewer: "r", accept: false }, p, mut ledger)?
+    assert card.status == .ReworkRequested && card.reworks == 1
+    card.apply(.Submit { author: "a", plan_hash: "", exact_pass: false, output_hash: "" }, p, mut ledger)?
+    card.apply(.BeginReview { reviewer: "r" }, p, mut ledger)?
+    card.apply(.Review { reviewer: "r", accept: false }, p, mut ledger)?
+    assert card.status == .Disputed
+    assert (try card.apply(.Dispute { arbiter: "a", discriminating_test: "counterexample", dispute: true }, p, mut ledger)) is .Err(.InvalidArbiter)
+    assert (try card.apply(.Dispute { arbiter: "arb", discriminating_test: "", dispute: true }, p, mut ledger)) is .Err(.InvalidArbiter)
+    assert (try card.apply(.Dispute { arbiter: "arb", discriminating_test: "counterexample", dispute: false }, p, mut ledger)) is .Err(.InvalidArbiter)
+    card.apply(.Dispute { arbiter: "arb", discriminating_test: "counterexample", dispute: true }, p, mut ledger)?
+    assert card.status == .InArbitration && card.dispute
+    card.apply(.Arbitrate { arbiter: "arb", accept: true }, p, mut ledger)?
+    assert card.status == .Accepted
+    assert (try card.apply(.Cancel, p, mut ledger)) is .Err(.TerminalState)
+}
+
+test "blind plan approval, exact-solo check and bounded debate" {
+    let p = solve_policy(8)
+    let ledger = BudgetLedger {}
+    let blind = solve_card(.Blind)
+    assert (try blind.apply(.Submit { author: "a", plan_hash: "h", exact_pass: true, output_hash: "" }, p, mut ledger)) is .Err(.InvalidTransition)
+    assert (try blind.apply(.Dispatch { input_tokens: 0, output_tokens: 0, cost_micro_usd: 0 }, p, mut ledger)) is .Err(.PlanNotApproved)
+    blind.apply(.Plan { agent: "a", hash: "h1", edge_cases: "empty input" }, p, mut ledger)?
+    blind.apply(.Plan { agent: "b", hash: "h2", edge_cases: "boundary" }, p, mut ledger)?
+    assert blind.status == .PlanReady
+    blind.apply(.ApprovePlan { plan_hash: "h1" }, p, mut ledger)?
+    blind.apply(.Dispatch { input_tokens: 0, output_tokens: 0, cost_micro_usd: 0 }, p, mut ledger)?
+    assert (try blind.apply(.Submit { author: "a", plan_hash: "h2", exact_pass: true, output_hash: "" }, p, mut ledger)) is .Err(.PlanNotApproved)
+    blind.apply(.Submit { author: "a", plan_hash: "h1", exact_pass: true, output_hash: "" }, p, mut ledger)?
+    blind.apply(.BeginReview { reviewer: "b" }, p, mut ledger)?
+    blind.apply(.Review { reviewer: "b", accept: true, edge_cases_checked: true }, p, mut ledger)?
+    assert blind.status == .Accepted
+    let solo = solve_card(.ExactSolo)
+    solo.apply(.Dispatch { input_tokens: 1, output_tokens: 1, cost_micro_usd: 1 }, p, mut ledger)?
+    solo.apply(.Submit { author: "a", plan_hash: "", exact_pass: false, output_hash: "fail" }, p, mut ledger)?
+    solo.apply(.Submit { author: "a", plan_hash: "", exact_pass: false, output_hash: "fail" }, p, mut ledger)?
+    assert solo.status == .Rejected
+    let debate = solve_card(.Debate)
+    debate.apply(.DebateRound, p, mut ledger)?
+    debate.apply(.DebateRound, p, mut ledger)?
+    assert (try debate.apply(.DebateRound, p, mut ledger)) is .Err(.TurnLimit)
+    assert (try debate.apply(.Dispatch { input_tokens: 0, output_tokens: 0, cost_micro_usd: 0 }, p, mut ledger)) is .Err(.TurnLimit)
+    debate.apply(.Synthesize { moderator: "human", accept: true }, p, mut ledger)?
+    assert debate.status == .Accepted
+}
+
+test "budget halts on pre-call exhaustion and leases expire deterministically" {
+    let p = solve_policy(1)
+    let ledger = BudgetLedger {}
+    let card = solve_card(.Normal)
+    card.apply(.Dispatch { input_tokens: 1, output_tokens: 1, cost_micro_usd: 1 }, p, mut ledger)?
+    assert ledger.calls_used == 1
+    assert (try card.apply(.Dispatch { input_tokens: 1, output_tokens: 1, cost_micro_usd: 1 }, p, mut ledger)) is .Err(.Budget { .. })
+    assert card.status == .BudgetHalted && ledger.calls_used == 1
+    let leases = SolveLeases { items: [] }
+    acquire_solve_lease(mut leases,"room", "src/budget.txt", "a", 0, 10)?
+    assert (try acquire_solve_lease(mut leases,"room", "src/budget.txt", "b", 9, 10)) is .Err(.LeaseConflict)
+    acquire_solve_lease(mut leases,"room", "src/budget.txt", "b", 10, 10)?
+    assert leases.items.len() == 1
+    assert leases.items.get_view(0) is .Some { .. }
+    release_solve_lease(mut leases,"room", "src/budget.txt", "b")
+    assert leases.items.is_empty()
+}
+
+test "solve persistence refuses stale acceptance and retains stale revision across reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("solve_stale_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fixture = create_two_commit_fixture_repo(tmp.path())?
+        set_repo_head(fixture.repo_dir, fixture.commit1_oid)?
+        let db_path = std.path.join(tmp.path(), "solve.db")
+        {
+            let store = RoomStore.open(db_path)?
+            defer RoomStore.close(move store)
+            let _ = store.create_room("room", "fixture", fixture.repo_dir)?
+            let card = solve_card(.Normal)
+            let _ = solve_store_create(mut store, SolveStoreCreation {
+                id: "card", room_id: "room", goal: "check budget", base_commit_oid: fixture.commit1_oid.clone(),
+            }, card)?
+            let ledger = BudgetLedger {}
+            let policy = solve_policy(4)
+            let cites: Vec<NewCitation> = [NewCitation {
+                path: "src/budget.txt", start_line: 9, end_line: 12,
+                quote: "if calls_used >= max_calls:", verified: true,
+                blob_oid: fixture.budget_blob_oid_c1,
+            }]
+            let _ = solve_store_submit(mut store, SolveStoreSubmission {
+                card_id: "card", author: "author", plan_hash: "", commit_oid: fixture.commit1_oid,
+                summary: "cite budget",
+            }, mut card, cites.view_of(), policy, mut ledger)?
+            card.apply(.BeginReview { reviewer: "reviewer" }, policy, mut ledger)?
+            set_repo_head(fixture.repo_dir, fixture.commit2_oid)?
+            assert (try solve_store_accept(mut store, fixture.repo_dir, "card", mut card, "reviewer", false, policy, mut ledger)) is .Err(.RevisionStale)
+        }
+        {
+            let store = RoomStore.open(db_path)?
+            defer RoomStore.close(move store)
+            let .Some(card) = store.get_card("card")? else { assert false; return }
+            let .Some(rev) = store.get_latest_revision("card")? else { assert false; return }
+            assert card.status == "stale" && rev.is_stale
+        }
+    }
+}
+
+test "deterministic clock handles lease expiry, timeout, and cancellation" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let p = solve_policy(2)
+        let ledger = BudgetLedger {}
+        let leases = SolveLeases { items: [] }
+        let start = std.sys.Clock.now().to_i64()
+        acquire_solve_lease(mut leases, "room", "src/budget.txt", "first", start, 10)?
+        std.tasks.fiber_sleep(10)
+        let later = std.sys.Clock.now().to_i64()
+        assert later >= start + 10
+        acquire_solve_lease(mut leases, "room", "src/budget.txt", "second", later, 10)?
+        let timed = solve_card(.Normal)
+        timed.apply(.Timeout, p, mut ledger)?
+        assert timed.status == .Rejected
+        assert (try timed.apply(.Cancel, p, mut ledger)) is .Err(.TerminalState)
+        let cancelled = solve_card(.Blind)
+        cancelled.apply(.Cancel, p, mut ledger)?
+        assert cancelled.status == .Cancelled
+        assert (try cancelled.apply(.Plan { agent: "a", hash: "h", edge_cases: "edge" }, p, mut ledger)) is .Err(.TerminalState)
+    }
+}
+
+test "fresh reviewed revision is accepted and persisted" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("solve_fresh_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fixture = create_two_commit_fixture_repo(tmp.path())?
+        set_repo_head(fixture.repo_dir, fixture.commit1_oid)?
+        let db_path = std.path.join(tmp.path(), "solve.db")
+        {
+            let store = RoomStore.open(db_path)?
+            defer RoomStore.close(move store)
+            let _ = store.create_room("room", "fixture", fixture.repo_dir)?
+            let card = solve_card(.Normal)
+            let _ = solve_store_create(mut store, SolveStoreCreation {
+                id: "fresh", room_id: "room", goal: "review budget", base_commit_oid: fixture.commit1_oid.clone(),
+            }, card)?
+            let ledger = BudgetLedger {}
+            let policy = solve_policy(4)
+            let cites: Vec<NewCitation> = [NewCitation {
+                path: "src/budget.txt", start_line: 9, end_line: 12,
+                quote: "if calls_used >= max_calls:", verified: true,
+                blob_oid: fixture.budget_blob_oid_c1,
+            }]
+            let _ = solve_store_submit(mut store, SolveStoreSubmission {
+                card_id: "fresh", author: "author", plan_hash: "", commit_oid: fixture.commit1_oid,
+                summary: "cite budget",
+            }, mut card, cites.view_of(), policy, mut ledger)?
+            card.apply(.BeginReview { reviewer: "reviewer" }, policy, mut ledger)?
+            solve_store_accept(mut store, fixture.repo_dir, "fresh", mut card, "reviewer", false, policy, mut ledger)?
+        }
+        {
+            let store = RoomStore.open(db_path)?
+            defer RoomStore.close(move store)
+            let .Some(card) = store.get_card("fresh")? else { assert false; return }
+            let .Some(rev) = store.get_latest_revision("fresh")? else { assert false; return }
+            assert card.status == "accepted" && !rev.is_stale
+        }
+    }
+}

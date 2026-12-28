@@ -1,0 +1,79 @@
+namespace ai_room
+
+priv struct SolveStoreCreation {
+    id: str, room_id: str, goal: str, base_commit_oid: str,
+}
+priv struct SolveStoreSubmission {
+    card_id: str, author: str, plan_hash: str, commit_oid: str, summary: str,
+    repo_path: str = "", exact_pass: bool = false,
+}
+
+priv fn solve_store_create(
+    mut store: RoomStore, creation: SolveStoreCreation, card: SolveCard,
+) -> SolveCardRecord needs { std.sys.Fs, std.sys.Clock } fails { SolveError } {
+    validate_solve_scope(card.scope.view_of())?
+    let json = std.json.encode(card.scope)
+    try {
+        store.create_card(NewSolveCard {
+            id: creation.id.clone(), room_id: creation.room_id.clone(), goal: creation.goal.clone(),
+            base_commit_oid: creation.base_commit_oid.clone(), scope_json: json,
+            mode: card.mode.as_str(), status: card.status.as_str(),
+        })?
+    } catch { e => fail SolveError.Store(e) }
+}
+
+priv fn solve_store_submit(
+    mut store: RoomStore, submission: SolveStoreSubmission, mut card: SolveCard,
+    citations: [NewCitation], policy: BudgetPolicy, mut ledger: BudgetLedger,
+) -> RevisionRecord needs { std.sys.Fs, std.sys.Clock } fails { SolveError } {
+    if !submission.exact_pass {
+        card.apply(SolveEvent.Submit {
+            author: submission.author.clone(), plan_hash: submission.plan_hash.clone(),
+            exact_pass: false, output_hash: "",
+        }, policy, mut ledger)?
+    } else if card.mode != .ExactSolo || !card.all_checks_exact || submission.author.is_empty()
+        || (card.status != .Open && card.status != .ReworkRequested) || card.submissions >= 2 {
+        fail SolveError.InvalidTransition
+    }
+    let rev = try {
+        store.record_revision_with_evidence(NewRevision {
+            card_id: submission.card_id.clone(), commit_oid: submission.commit_oid.clone(),
+            author_agent: submission.author.clone(), summary: submission.summary.clone(),
+        }, citations, .None)?
+    } catch { e => fail SolveError.Store(e) }
+    if card.mode == .ExactSolo && submission.exact_pass {
+        if submission.repo_path.is_empty() { fail SolveError.InvalidTransition }
+        let report = try { refresh_card_staleness(mut store, submission.repo_path, submission.card_id)? }
+        catch { e => fail SolveError.Evidence(e) }
+        if report.is_stale { card.revision_stale = true; card.status = .StaleBlocked; fail SolveError.RevisionStale }
+    }
+    if submission.exact_pass {
+        card.apply(SolveEvent.Submit {
+            author: submission.author.clone(), plan_hash: submission.plan_hash.clone(),
+            exact_pass: true, output_hash: "",
+        }, policy, mut ledger)?
+    }
+    try { store.update_card_status(submission.card_id, card.status.as_str(), .None)? }
+    catch { e => fail SolveError.Store(e) }
+    rev
+}
+
+priv fn solve_store_accept(
+    mut store: RoomStore, repo_path: str, card_id: str,
+    mut card: SolveCard, reviewer: str, edge_cases_checked: bool,
+    policy: BudgetPolicy, mut ledger: BudgetLedger,
+) needs { std.sys.Fs, std.sys.Clock } fails { SolveError } {
+    if card.status != .InReview || reviewer != card.reviewer || reviewer == card.author {
+        fail SolveError.SelfReview
+    }
+    let report = try { refresh_card_staleness(mut store, repo_path, card_id)? }
+    catch { e => fail SolveError.Evidence(e) }
+    if report.is_stale {
+        card.revision_stale = true
+        card.status = .StaleBlocked
+        fail SolveError.RevisionStale
+    }
+    card.apply(SolveEvent.Review { reviewer: reviewer.clone(), accept: true, edge_cases_checked }, policy, mut ledger)?
+    try { store.update_card_status(card_id, card.status.as_str(), .None)? }
+    catch { e => fail SolveError.Store(e) }
+}

@@ -1,0 +1,289 @@
+namespace ai_room
+
+@derive(Copy, Eq, Hash)
+priv struct ProtocolState {
+    status: SolveStatus,
+    stale: bool = false,
+    calls: u8 = 0,
+    reworks: u8 = 0,
+    reviewer: bool = false,
+    arbiter: bool = false,
+    dispute: bool = false,
+    self_review: bool = false,
+}
+@derive(Copy, Eq, Hash)
+priv enum ProtocolAction {
+    Dispatch, Submit, StartReview, Accept, Reject, Dispute, Arbitrate,
+    RejectArbitration, Stale, Drift, Cancel, Idle,
+}
+@derive(Copy)
+priv struct ProtocolModel { stale_bug: bool = false, review_bug: bool = false }
+
+priv fn protocol_next(m: ProtocolModel, s: ProtocolState, a: ProtocolAction) -> Option<ProtocolState> {
+    let n = s
+    if a is .Idle { return if s.status is .Accepted | .Rejected | .Cancelled | .BudgetHalted { .Some(s) } else { .None } }
+    if s.status is .Accepted | .Rejected | .Cancelled | .BudgetHalted { return .None }
+    if a is .Cancel { n.status = .Cancelled; return .Some(n) }
+    if a is .Stale && !s.stale { n.stale = true; n.status = .StaleBlocked; return .Some(n) }
+    if a is .Drift && s.status == .InReview && !s.stale { n.stale = true; return .Some(n) }
+    if a is .Dispatch {
+        if s.calls == 2 { n.status = .BudgetHalted }
+        else { n.calls += 1 }
+        return .Some(n)
+    }
+    match a {
+        .Submit => {
+            if s.status is .Open | .ReworkRequested {
+                n.status = .Submitted
+                n.reviewer = false
+                return .Some(n)
+            }
+        }
+        .StartReview => {
+            if s.status is .Submitted {
+                n.status = .InReview
+                n.reviewer = true
+                n.self_review = m.review_bug
+                return .Some(n)
+            }
+        }
+        .Accept => {
+            if s.status is .InReview {
+                n.status = if s.stale && !m.stale_bug { .StaleBlocked } else { .Accepted }
+                return .Some(n)
+            }
+        }
+        .Reject => {
+            if s.status is .InReview {
+                if s.reworks == 0 { n.reworks = 1; n.status = .ReworkRequested }
+                else { n.status = .Disputed }
+                return .Some(n)
+            }
+        }
+        .Dispute => {
+            if s.status is .Disputed {
+                n.status = .InArbitration
+                n.dispute = true
+                n.arbiter = true
+                return .Some(n)
+            }
+        }
+        .Arbitrate | .RejectArbitration => {
+            if s.status is .InArbitration {
+                n.status = if a is .RejectArbitration { .Rejected }
+                    else if s.stale && !m.stale_bug { .StaleBlocked } else { .Accepted }
+                return .Some(n)
+            }
+        }
+        _ => (),
+    }
+    .None
+}
+
+impl verify.Model<ProtocolState, ProtocolAction> for ProtocolModel {
+    fn init(_m: Self, mut out: Vec<ProtocolState>) { out.push(ProtocolState { status: .Open }) }
+    fn actions(m: Self, s: ProtocolState, mut out: Vec<ProtocolAction>) {
+        let all: [ProtocolAction; 12] = [.Dispatch, .Submit, .StartReview, .Accept, .Reject,
+            .Dispute, .Arbitrate, .RejectArbitration, .Stale, .Drift, .Cancel, .Idle]
+        for a in all { if protocol_next(m, s, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, s: ProtocolState, a: ProtocolAction) -> Option<ProtocolState> { protocol_next(m, s, a) }
+    fn check(_m: Self, s: ProtocolState, mut broken: Vec<verify.FailureId>) {
+        if s.status == .Accepted && s.stale {
+            broken.push(verify.FailureId.invariant("INV-S1", .Custom("stale-accept")))
+        }
+        if s.reviewer && s.self_review {
+            broken.push(verify.FailureId.invariant("INV-S2", .Custom("self-review")))
+        }
+        if s.status == .InArbitration && (!s.dispute || !s.arbiter) {
+            broken.push(verify.FailureId.invariant("INV-S3", .Custom("arbiter-gate")))
+        }
+        if s.calls > 2 { broken.push(verify.FailureId.invariant("INV-S6", .Custom("budget"))) }
+    }
+}
+impl verify.Symmetric<ProtocolState> for ProtocolModel {
+    fn canonical(_m: Self, s: ProtocolState) -> ProtocolState { s }
+}
+impl verify.Named<ProtocolAction> for ProtocolModel {
+    fn action_name(_m: Self, a: ProtocolAction) -> str {
+        match a {
+            .Dispatch => "dispatch", .Submit => "submit", .StartReview => "start-review",
+            .Accept => "accept", .Reject => "reject", .Dispute => "dispute",
+            .Arbitrate => "arbitrate", .RejectArbitration => "arb-reject",
+            .Stale => "stale", .Drift => "drift", .Cancel => "cancel", .Idle => "idle",
+        }
+    }
+}
+@derive(Copy, Eq)
+priv enum ProtocolGoal { Terminal }
+@derive(Copy, Eq)
+priv enum ProtocolLaw { Progress }
+impl verify.Temporal<ProtocolState, ProtocolAction, ProtocolGoal, ProtocolLaw> for ProtocolModel {
+    fn holds(_m: Self, _p: ProtocolGoal, s: ProtocolState) -> bool {
+        s.status is .Accepted | .Rejected | .Cancelled | .BudgetHalted
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<ProtocolGoal>>, mut _fair: Vec<verify.Fairness<ProtocolLaw>>) {
+        props.push(.Eventually { pred: .Terminal })
+    }
+}
+
+priv struct ProtocolSut { card: SolveCard, ledger: BudgetLedger, policy: BudgetPolicy }
+impl verify.Sut<ProtocolState, ProtocolAction> for ProtocolSut {
+    fn reset(mut sut: Self) {
+        sut.card = solve_card(.Normal)
+        sut.ledger = BudgetLedger {}
+    }
+    fn apply(mut sut: Self, a: ProtocolAction) fails { verify.Refused } {
+        let event: SolveEvent = match a {
+            .Dispatch => .Dispatch { input_tokens: 0, output_tokens: 0, cost_micro_usd: 0 },
+            .Submit => .Submit { author: "author", plan_hash: "", exact_pass: false, output_hash: "" },
+            .StartReview => .BeginReview { reviewer: "reviewer" },
+            .Accept => .Review { reviewer: "reviewer", accept: true },
+            .Reject => .Review { reviewer: "reviewer", accept: false },
+            .Dispute => .Dispute { arbiter: "arb", discriminating_test: "falsify", dispute: true },
+            .Arbitrate => .Arbitrate { arbiter: "arb", accept: true },
+            .RejectArbitration => .Arbitrate { arbiter: "arb", accept: false },
+            .Stale => .MarkStale, .Drift => { sut.card.revision_stale = true; return }, .Cancel => .Cancel,
+            .Idle => return,
+        }
+        let result = try sut.card.apply(event, sut.policy, mut sut.ledger)
+        if result is .Err(e) && !(e is .Budget { .. } | .RevisionStale) { fail verify.Refused {} }
+    }
+    fn observe(sut: Self) -> ProtocolState {
+        ProtocolState {
+            status: sut.card.status, stale: sut.card.revision_stale,
+            calls: sut.ledger.calls_used.to_u8(), reworks: sut.card.reworks,
+            reviewer: !sut.card.reviewer.is_empty(), arbiter: !sut.card.arbiter.is_empty(),
+            dispute: sut.card.dispute, self_review: sut.card.author == sut.card.reviewer && !sut.card.reviewer.is_empty(),
+        }
+    }
+}
+
+test "exhaustive normal protocol safety, liveness, and real-engine conformance" {
+    provide { std.sys.Host } {
+    let m = ProtocolModel {}
+    let sp = verify.spec<ProtocolModel, ProtocolState, ProtocolAction>(m)
+    let folded = sp.fold().try_explore(.{ name: "solve-safety", deadlock: false })
+    if folded.verdict is .Proved { stats: .Graph { states, edges, depth, .. } } {
+        std.sys.Stdio.eprintln("solve-safety states=$states edges=$edges depth=$depth")
+    } else { assert false }
+    let full = sp.try_explore(.{ name: "solve-exact", deadlock: false })
+    if full.verdict is .Proved { stats: .Graph { states, edges, depth, .. } } {
+        assert states > 10 && edges > states && depth > 4
+        std.sys.Stdio.eprintln("solve-exact states=$states edges=$edges depth=$depth")
+    } else { assert false }
+    let live = sp.try_liveness(full.space, .{ name: "solve-live" })
+    if live is .Proved { stats: .Graph { states, edges, depth, .. } } {
+        std.sys.Stdio.eprintln("solve-live states=$states edges=$edges depth=$depth")
+    } else { assert false }
+    let sut = ProtocolSut { card: solve_card(.Normal), ledger: BudgetLedger {}, policy: solve_policy(2) }
+    let conform = sp.try_conform(full.space, mut sut, .{ name: "solve-conform" })
+    if conform is .Proved { stats: .Graph { states, edges, depth, .. } } {
+        std.sys.Stdio.eprintln("solve-conform states=$states edges=$edges depth=$depth")
+    } else { assert false }
+    }
+}
+
+test "verifier catches stale acceptance and self-review mutants with witnesses" {
+    let stale = verify.spec<ProtocolModel, ProtocolState, ProtocolAction>(ProtocolModel { stale_bug: true })
+        .try_explore(.{ name: "solve-stale-mutant" })
+    assert stale.verdict is .Violated { witness: .Trace { .. }, .. }
+    let review = verify.spec<ProtocolModel, ProtocolState, ProtocolAction>(ProtocolModel { review_bug: true })
+        .try_explore(.{ name: "solve-review-mutant" })
+    assert review.verdict is .Violated { witness: .Trace { .. }, .. }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct AuxiliaryState {
+    mode: SolveMode,
+    status: SolveStatus,
+    lease_owner: u8 = 0,
+    plan_count: u8 = 0,
+    approved: bool = false,
+    submitted: bool = false,
+    rounds: u8 = 0,
+}
+@derive(Copy, Eq, Hash, Show)
+priv enum AuxiliaryAction { LeaseA, LeaseB, Release, Plan, Approve, Submit, Review, Round, Synthesize, Cancel, Idle }
+@derive(Copy)
+priv struct AuxiliaryModel {}
+priv fn auxiliary_next(s: AuxiliaryState, a: AuxiliaryAction) -> Option<AuxiliaryState> {
+    let n = s
+    if s.status is .Accepted | .Rejected | .Cancelled | .BudgetHalted {
+        return if a == .Idle { .Some(n) } else { .None }
+    }
+    match a {
+        .LeaseA | .LeaseB => {
+            if n.lease_owner != 0 { return .None }
+            n.lease_owner = if a == .LeaseA { 1 } else { 2 }
+        }
+        .Release => { if n.lease_owner == 0 { return .None }; n.lease_owner = 0 }
+        .Plan => {
+            if n.mode != .Blind || n.status != .BlindPlanning || n.plan_count >= 2 { return .None }
+            n.plan_count += 1
+            if n.plan_count == 2 { n.status = .PlanReady }
+        }
+        .Approve => {
+            if n.mode != .Blind || n.status != .PlanReady { return .None }
+            n.approved = true
+            n.status = .Approved
+        }
+        .Submit => {
+            if n.mode != .Blind || n.status != .Approved || !n.approved { return .None }
+            n.submitted = true
+            n.status = .Submitted
+        }
+        .Review => {
+            if n.mode != .Blind || n.status != .Submitted || !n.approved || !n.submitted { return .None }
+            n.status = .Accepted
+        }
+        .Round => {
+            if n.mode != .Debate || n.rounds >= 2 { return .None }
+            n.rounds += 1
+            n.status = .InReview
+        }
+        .Synthesize => {
+            if n.mode != .Debate || n.rounds != 2 { return .None }
+            n.status = .Accepted
+        }
+        .Cancel => n.status = .Cancelled,
+        .Idle => return .None,
+    }
+    .Some(n)
+}
+impl verify.Model<AuxiliaryState, AuxiliaryAction> for AuxiliaryModel {
+    fn init(_m: Self, mut out: Vec<AuxiliaryState>) {
+        out.push(AuxiliaryState { mode: .Blind, status: .BlindPlanning })
+        out.push(AuxiliaryState { mode: .Debate, status: .Open })
+    }
+    fn actions(_m: Self, s: AuxiliaryState, mut out: Vec<AuxiliaryAction>) {
+        let all: [AuxiliaryAction; 11] = [.LeaseA, .LeaseB, .Release, .Plan, .Approve,
+            .Submit, .Review, .Round, .Synthesize, .Cancel, .Idle]
+        for a in all { if auxiliary_next(s, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(_m: Self, s: AuxiliaryState, a: AuxiliaryAction) -> Option<AuxiliaryState> { auxiliary_next(s, a) }
+    fn check(_m: Self, s: AuxiliaryState, mut broken: Vec<verify.FailureId>) {
+        if s.lease_owner > 2 { broken.push(verify.FailureId.invariant("INV-S4", .Custom("lease"))) }
+        if s.mode == .Blind && s.submitted && (!s.approved || s.plan_count != 2) {
+            broken.push(verify.FailureId.invariant("INV-S5", .Custom("blind-plan")))
+        }
+        if s.rounds > 2 { broken.push(verify.FailureId.invariant("INV-S6-rounds", .Custom("debate"))) }
+    }
+}
+impl verify.Symmetric<AuxiliaryState> for AuxiliaryModel {
+    fn canonical(_m: Self, s: AuxiliaryState) -> AuxiliaryState { s }
+}
+impl verify.Named<AuxiliaryAction> for AuxiliaryModel {
+    fn action_name(_m: Self, a: AuxiliaryAction) -> str { "$a" }
+}
+
+test "exhaustive blind and debate safety with exclusive leases" {
+    provide { std.sys.Host } {
+    let result = verify.spec<AuxiliaryModel, AuxiliaryState, AuxiliaryAction>(AuxiliaryModel {})
+        .fold().try_explore(.{ name: "solve-auxiliary-safety", deadlock: true })
+    if result.verdict is .Proved { stats: .Graph { states, edges, depth, .. } } {
+        assert states > 20 && edges > states && depth > 4
+        std.sys.Stdio.eprintln("solve-auxiliary-safety states=$states edges=$edges depth=$depth")
+    } else { assert false }
+    }
+}

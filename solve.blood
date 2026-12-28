@@ -1,0 +1,264 @@
+namespace ai_room
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SolveMode { Normal, ExactSolo, Blind, Debate }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SolveStatus {
+    Open, BlindPlanning, PlanReady, Approved, Submitted, InReview,
+    ReworkRequested, Disputed, InArbitration, Accepted, Rejected,
+    Cancelled, BudgetHalted, StaleBlocked,
+}
+
+pub fn SolveMode.as_str(m: SolveMode) -> str {
+    match m { .Normal => "normal", .ExactSolo => "exact_solo", .Blind => "blind", .Debate => "debate" }
+}
+pub fn SolveMode.from_str(s: str) -> Option<SolveMode> {
+    match s { "normal" => .Some(.Normal), "exact_solo" => .Some(.ExactSolo), "blind" => .Some(.Blind), "debate" => .Some(.Debate), _ => .None }
+}
+pub fn SolveStatus.as_str(s: SolveStatus) -> str {
+    match s {
+        .Open => "open", .BlindPlanning => "blind_planning", .PlanReady => "plan_ready",
+        .Approved => "approved", .Submitted => "submitted", .InReview => "in_review",
+        .ReworkRequested => "rework_requested", .Disputed => "disputed",
+        .InArbitration => "in_arbitration", .Accepted => "accepted", .Rejected => "rejected",
+        .Cancelled => "cancelled", .BudgetHalted => "budget_halted", .StaleBlocked => "stale",
+    }
+}
+pub fn SolveStatus.from_str(s: str) -> Option<SolveStatus> {
+    match s {
+        "open" => .Some(.Open), "blind_planning" => .Some(.BlindPlanning),
+        "plan_ready" => .Some(.PlanReady), "approved" => .Some(.Approved),
+        "submitted" => .Some(.Submitted), "in_review" => .Some(.InReview),
+        "rework_requested" => .Some(.ReworkRequested), "disputed" => .Some(.Disputed),
+        "in_arbitration" => .Some(.InArbitration), "accepted" => .Some(.Accepted),
+        "rejected" => .Some(.Rejected), "cancelled" => .Some(.Cancelled),
+        "budget_halted" => .Some(.BudgetHalted), "stale" => .Some(.StaleBlocked),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub enum SolveError {
+    InvalidScope, InvalidTransition, TerminalState, SelfReview, InvalidArbiter,
+    RevisionStale, PlanNotApproved, TurnLimit, Budget(BudgetError),
+    LeaseConflict, Store(StoreError), Evidence(EvidenceError),
+}
+
+pub fn validate_solve_scope(scope: [str]) fails { SolveError } {
+    if scope.len() < 1 || scope.len() > 4 { fail SolveError.InvalidScope }
+    let seen: Vec<str> = []
+    for path in scope {
+        if path.is_empty() || path.starts_with("/") || path.starts_with("\\")
+            || path.contains("\\") || path.contains("*") || path.contains("?")
+            || path.contains("\0") || path.contains(":") || seen.contains(path)
+        { fail SolveError.InvalidScope }
+        for part in path.split("/") {
+            if part.is_empty() || part == "." || part == ".." { fail SolveError.InvalidScope }
+        }
+        seen.push(path.clone())
+    }
+}
+
+@derive(Eq, Show)
+pub struct SolveLease { pub room_id: str, pub path: str, pub agent: str, pub expires_at_ns: i64 }
+@derive(Eq, Show)
+pub struct SolveLeases { pub items: Vec<SolveLease> }
+priv fn acquire_solve_lease(mut leases: SolveLeases, room: str, path: str, agent: str, now_ns: i64, ttl_ns: i64) fails { SolveError } {
+    let paths: Vec<str> = [path.clone()]
+    validate_solve_scope(paths.view_of())?
+    if room.is_empty() || agent.is_empty() || ttl_ns <= 0 || now_ns > std.i64.MAX - ttl_ns {
+        fail SolveError.LeaseConflict
+    }
+    for lease in leases.items {
+        if lease.room_id == room && lease.path == path && lease.expires_at_ns > now_ns {
+            fail SolveError.LeaseConflict
+        }
+    }
+    leases.items.retain { lease => !(lease.room_id == room && lease.path == path) }
+    leases.items.push(SolveLease { room_id: room.clone(), path: path.clone(), agent: agent.clone(), expires_at_ns: now_ns + ttl_ns })
+}
+priv fn release_solve_lease(mut leases: SolveLeases, room: str, path: str, agent: str) {
+    leases.items.retain { lease => !(lease.room_id == room && lease.path == path && lease.agent == agent) }
+}
+
+@derive(Eq, Show)
+pub enum SolveEvent {
+    Plan { agent: str, hash: str, edge_cases: str },
+    ApprovePlan { plan_hash: str },
+    Dispatch { input_tokens: u64, output_tokens: u64, cost_micro_usd: u64 },
+    Submit { author: str, plan_hash: str, exact_pass: bool, output_hash: str },
+    BeginReview { reviewer: str },
+    Review { reviewer: str, accept: bool, edge_cases_checked: bool = false },
+    Dispute { arbiter: str, discriminating_test: str, dispute: bool },
+    Arbitrate { arbiter: str, accept: bool },
+    DebateRound, Synthesize { moderator: str, accept: bool },
+    MarkStale, Cancel, Timeout,
+}
+
+@derive(Eq, Show)
+pub struct SolveCard {
+    pub mode: SolveMode,
+    pub status: SolveStatus,
+    pub scope: Vec<str>,
+    pub author: str = "",
+    pub reviewer: str = "",
+    pub arbiter: str = "",
+    pub dispute: bool = false,
+    pub discriminating_test: str = "",
+    pub plan_a_agent: str = "",
+    pub plan_a_hash: str = "",
+    pub plan_b_agent: str = "",
+    pub plan_b_hash: str = "",
+    pub approved_plan_hash: str = "",
+    pub submission_plan_hash: str = "",
+    pub all_checks_exact: bool = false,
+    pub revision_stale: bool = false,
+    pub reworks: u8 = 0,
+    pub submissions: u8 = 0,
+    pub plan_a_edge_cases: str = "",
+    pub plan_b_edge_cases: str = "",
+    pub turns: u8 = 0,
+    pub max_turns: u8 = 6,
+    pub debate_rounds: u8 = 0,
+    pub last_failed_output_hash: str = "",
+}
+
+priv fn new_solve_card(mode: SolveMode, scope: Vec<str>, all_checks_exact: bool) -> SolveCard fails { SolveError } {
+    validate_solve_scope(scope.view_of())?
+    SolveCard {
+        mode, scope: scope.clone(), all_checks_exact,
+        status: if mode == .Blind { .BlindPlanning } else { .Open },
+        max_turns: if mode == .ExactSolo { 2 } else { 6 },
+    }
+}
+
+priv fn solve_terminal(s: SolveStatus) -> bool {
+    s == .Accepted || s == .Rejected || s == .Cancelled || s == .BudgetHalted
+}
+
+pub fn SolveCard.apply(mut card: SolveCard, event: SolveEvent, policy: BudgetPolicy, mut ledger: BudgetLedger) fails { SolveError } {
+    if solve_terminal(card.status) { fail SolveError.TerminalState }
+    if event is .Cancel { card.status = .Cancelled; return }
+    if event is .Timeout { card.status = .Rejected; return }
+    if event is .MarkStale { card.revision_stale = true; card.status = .StaleBlocked; return }
+    if event is .Dispatch { input_tokens, output_tokens, cost_micro_usd } {
+        if card.mode == .Blind && (card.status != .Approved && card.status != .ReworkRequested
+            || card.approved_plan_hash.is_empty()) { fail SolveError.PlanNotApproved }
+        if card.mode == .Debate && card.debate_rounds >= 2 { fail SolveError.TurnLimit }
+        if card.turns >= card.max_turns { card.status = .BudgetHalted; fail SolveError.TurnLimit }
+        try { ledger.check_pre_call(policy, input_tokens, output_tokens, cost_micro_usd)? }
+        catch { e => { card.status = .BudgetHalted; fail SolveError.Budget(e) } }
+        ledger.calls_used += 1
+        card.turns += 1
+        try {
+            ledger.record_post_call(policy, TokenUsage {
+                input_tokens, output_tokens, cost_micro_usd,
+            })?
+        } catch { e => { card.status = .BudgetHalted; fail SolveError.Budget(e) } }
+        return
+    }
+    match event {
+        .Plan { agent, hash, edge_cases } => {
+            if card.mode != .Blind || card.status != .BlindPlanning || agent.is_empty()
+                || hash.is_empty() || edge_cases.trim().is_empty() { fail SolveError.InvalidTransition }
+            if card.plan_a_agent.is_empty() { card.plan_a_agent = agent.clone(); card.plan_a_hash = hash.clone(); card.plan_a_edge_cases = edge_cases.clone() }
+            else {
+                if agent == card.plan_a_agent { fail SolveError.InvalidTransition }
+                card.plan_b_agent = agent.clone()
+                card.plan_b_hash = hash.clone()
+                card.plan_b_edge_cases = edge_cases.clone()
+                card.status = .PlanReady
+            }
+        }
+        .ApprovePlan { plan_hash } => {
+            if card.mode != .Blind || card.status != .PlanReady
+                || (plan_hash != card.plan_a_hash && plan_hash != card.plan_b_hash)
+            { fail SolveError.PlanNotApproved }
+            card.approved_plan_hash = plan_hash.clone()
+            card.status = .Approved
+        }
+        .Submit { author, plan_hash, exact_pass, output_hash } => {
+            if author.is_empty() || (card.status != .Open && card.status != .Approved && card.status != .ReworkRequested)
+                || card.mode == .Debate { fail SolveError.InvalidTransition }
+            if card.mode == .Blind && (card.approved_plan_hash.is_empty() || plan_hash != card.approved_plan_hash) {
+                fail SolveError.PlanNotApproved
+            }
+            if card.mode == .ExactSolo && !card.all_checks_exact { fail SolveError.InvalidTransition }
+            if card.submissions >= 2 { card.status = .BudgetHalted; fail SolveError.TurnLimit }
+            card.submissions += 1
+            if card.mode == .ExactSolo && !exact_pass && !output_hash.is_empty() && output_hash == card.last_failed_output_hash {
+                card.status = .Rejected
+                return
+            }
+            card.author = author.clone()
+            card.submission_plan_hash = plan_hash.clone()
+            card.reviewer = ""
+            if card.mode == .ExactSolo {
+                if exact_pass {
+                    if card.revision_stale { card.status = .StaleBlocked; fail SolveError.RevisionStale }
+                    card.status = .Accepted
+                }
+                else { card.last_failed_output_hash = output_hash.clone(); card.status = .ReworkRequested }
+            } else { card.status = .Submitted }
+        }
+        .BeginReview { reviewer } => {
+            if card.status != .Submitted || reviewer.is_empty() || reviewer == card.author {
+                fail SolveError.SelfReview
+            }
+            card.reviewer = reviewer.clone()
+            card.status = .InReview
+        }
+        .Review { reviewer, accept, edge_cases_checked } => {
+            if card.status != .InReview || reviewer != card.reviewer || reviewer == card.author {
+                fail SolveError.SelfReview
+            }
+            if accept {
+                if card.mode == .Blind && (!edge_cases_checked || card.plan_a_edge_cases.is_empty() || card.plan_b_edge_cases.is_empty()) {
+                    fail SolveError.PlanNotApproved
+                }
+                if card.revision_stale { card.status = .StaleBlocked; fail SolveError.RevisionStale }
+                if card.mode == .Blind && (card.approved_plan_hash.is_empty() || card.submission_plan_hash != card.approved_plan_hash) {
+                    fail SolveError.PlanNotApproved
+                }
+                card.status = .Accepted
+            } else if card.reworks < 1 {
+                card.reworks += 1
+                card.status = .ReworkRequested
+            } else { card.status = .Disputed }
+        }
+        .Dispute { arbiter, discriminating_test, dispute } => {
+            if card.mode != .Normal || card.status != .Disputed || !dispute || discriminating_test.trim().is_empty()
+                || arbiter.is_empty() || arbiter == card.author || arbiter == card.reviewer {
+                fail SolveError.InvalidArbiter
+            }
+            card.dispute = true
+            card.discriminating_test = discriminating_test.clone()
+            card.arbiter = arbiter.clone()
+            card.status = .InArbitration
+        }
+        .Arbitrate { arbiter, accept } => {
+            if card.status != .InArbitration || !card.dispute || card.discriminating_test.is_empty()
+                || arbiter != card.arbiter || arbiter == card.author || arbiter == card.reviewer {
+                fail SolveError.InvalidArbiter
+            }
+            if accept && card.revision_stale { card.status = .StaleBlocked; fail SolveError.RevisionStale }
+            card.status = if accept { .Accepted } else { .Rejected }
+        }
+        .DebateRound => {
+            if card.mode != .Debate || (card.status != .Open && card.status != .InReview) || card.debate_rounds >= 2 {
+                fail SolveError.TurnLimit
+            }
+            card.debate_rounds += 1
+            card.status = .InReview
+        }
+        .Synthesize { moderator, accept } => {
+            if card.mode != .Debate || card.status != .InReview || card.debate_rounds != 2 || moderator.is_empty() {
+                fail SolveError.InvalidTransition
+            }
+            if accept && card.revision_stale { card.status = .StaleBlocked; fail SolveError.RevisionStale }
+            card.status = if accept { .Accepted } else { .Rejected }
+        }
+        _ => fail SolveError.InvalidTransition,
+    }
+}

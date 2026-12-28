@@ -1,7 +1,7 @@
 namespace ai_room
 
 priv fn usage_text() -> str {
-    "Usage:\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --tui <repo_path>\n  ai_room --help\n"
+    "Usage:\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --tui <repo_path>\n  ai_room --help\n"
 }
 
 priv fn print_usage() -> u8 needs { std.sys.Stdio } {
@@ -640,6 +640,24 @@ priv fn run_status(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
     }
 }
 
+priv fn run_solve_check(mode_text: str, path: str) -> u8 needs { std.sys.Stdio } {
+    let .Some(mode) = SolveMode.from_str(mode_text) else {
+        std.sys.Stdio.eprintln("invalid solve mode")
+        return 2
+    }
+    let card = try { new_solve_card(mode, [path.clone()], mode == .ExactSolo)? }
+    catch { e => { std.sys.Stdio.eprintln("invalid solve scope: $e"); return 2 } }
+    let ledger = BudgetLedger {}
+    let policy = BudgetPolicy {
+        max_calls: 1, max_input_tokens: 1, max_output_tokens: 1,
+        max_total_tokens: 2, max_cost_micro_usd: 1,
+    }
+    try { card.apply(.Cancel, policy, mut ledger)? }
+    catch { e => { std.sys.Stdio.eprintln("solve transition failed: $e"); return 1 } }
+    try { std.sys.Stdio.write_out("${mode.as_str()} ${card.status.as_str()}\n")?; 0 }
+    catch { e => { std.sys.Stdio.eprintln("stdout failed: $e"); 1 } }
+}
+
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
@@ -738,6 +756,11 @@ pub fn main() -> u8 {
                 return 2
             }
             return run_check_stale(db_path, repo_path, card_id)
+        }
+        if cmd == "--solve-check" {
+            let .Some(mode) = args.get_view(1) else { return print_usage() }
+            let .Some(path) = args.get_view(2) else { return print_usage() }
+            return run_solve_check(mode, path)
         }
         if cmd == "--status" {
             let .Some(db_path) = args.get_view(1) else {
