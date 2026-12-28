@@ -22,9 +22,19 @@ priv fn solve_store_create(
     } catch { e => fail SolveError.Store(e) }
 }
 
+priv fn solve_store_approve_plan(
+    mut store: RoomStore, card_id: str, mut card: SolveCard, plan_hash: str,
+    policy: BudgetPolicy, mut ledger: BudgetLedger,
+) needs { std.sys.Fs, std.sys.Clock } fails { SolveError } {
+    card.apply(.ApprovePlan { plan_hash: plan_hash.clone() }, policy, mut ledger)?
+    try { store.update_card_status(card_id, card.status.as_str(), .Some(card.approved_plan_hash.clone()))? }
+    catch { e => fail SolveError.Store(e) }
+}
+
 priv fn solve_store_submit(
     mut store: RoomStore, submission: SolveStoreSubmission, mut card: SolveCard,
-    citations: [NewCitation], policy: BudgetPolicy, mut ledger: BudgetLedger,
+    citations: [NewCitation], budget_event: Option<NewBudgetEvent>,
+    policy: BudgetPolicy, mut ledger: BudgetLedger,
 ) -> RevisionRecord needs { std.sys.Fs, std.sys.Clock } fails { SolveError } {
     if !submission.exact_pass {
         card.apply(SolveEvent.Submit {
@@ -39,7 +49,7 @@ priv fn solve_store_submit(
         store.record_revision_with_evidence(NewRevision {
             card_id: submission.card_id.clone(), commit_oid: submission.commit_oid.clone(),
             author_agent: submission.author.clone(), summary: submission.summary.clone(),
-        }, citations, .None)?
+        }, citations, budget_event)?
     } catch { e => fail SolveError.Store(e) }
     if card.mode == .ExactSolo && submission.exact_pass {
         if submission.repo_path.is_empty() { fail SolveError.InvalidTransition }
@@ -58,6 +68,18 @@ priv fn solve_store_submit(
     rev
 }
 
+priv fn solve_store_refresh_for_accept(
+    mut store: RoomStore, repo_path: str, card_id: str, mut card: SolveCard,
+) needs { std.sys.Fs, std.sys.Clock } fails { SolveError } {
+    let report = try { refresh_card_staleness(mut store, repo_path, card_id)? }
+    catch { e => fail SolveError.Evidence(e) }
+    if report.is_stale {
+        card.revision_stale = true
+        card.status = .StaleBlocked
+        fail SolveError.RevisionStale
+    }
+}
+
 priv fn solve_store_accept(
     mut store: RoomStore, repo_path: str, card_id: str,
     mut card: SolveCard, reviewer: str, edge_cases_checked: bool,
@@ -66,14 +88,35 @@ priv fn solve_store_accept(
     if card.status != .InReview || reviewer != card.reviewer || reviewer == card.author {
         fail SolveError.SelfReview
     }
-    let report = try { refresh_card_staleness(mut store, repo_path, card_id)? }
-    catch { e => fail SolveError.Evidence(e) }
-    if report.is_stale {
-        card.revision_stale = true
-        card.status = .StaleBlocked
-        fail SolveError.RevisionStale
-    }
+    solve_store_refresh_for_accept(mut store, repo_path, card_id, mut card)?
     card.apply(SolveEvent.Review { reviewer: reviewer.clone(), accept: true, edge_cases_checked }, policy, mut ledger)?
+    try { store.update_card_status(card_id, card.status.as_str(), .None)? }
+    catch { e => fail SolveError.Store(e) }
+}
+
+priv fn solve_store_arbitrate_accept(
+    mut store: RoomStore, repo_path: str, card_id: str,
+    mut card: SolveCard, arbiter: str, policy: BudgetPolicy, mut ledger: BudgetLedger,
+) needs { std.sys.Fs, std.sys.Clock } fails { SolveError } {
+    if card.status != .InArbitration || !card.dispute || card.discriminating_test.is_empty()
+        || arbiter != card.arbiter || arbiter == card.author || arbiter == card.reviewer {
+        fail SolveError.InvalidArbiter
+    }
+    solve_store_refresh_for_accept(mut store, repo_path, card_id, mut card)?
+    card.apply(.Arbitrate { arbiter: arbiter.clone(), accept: true }, policy, mut ledger)?
+    try { store.update_card_status(card_id, card.status.as_str(), .None)? }
+    catch { e => fail SolveError.Store(e) }
+}
+
+priv fn solve_store_synthesize_accept(
+    mut store: RoomStore, repo_path: str, card_id: str,
+    mut card: SolveCard, moderator: str, policy: BudgetPolicy, mut ledger: BudgetLedger,
+) needs { std.sys.Fs, std.sys.Clock } fails { SolveError } {
+    if card.mode != .Debate || card.status != .InReview || card.debate_rounds != 2 || moderator.is_empty() {
+        fail SolveError.InvalidTransition
+    }
+    solve_store_refresh_for_accept(mut store, repo_path, card_id, mut card)?
+    card.apply(.Synthesize { moderator: moderator.clone(), accept: true }, policy, mut ledger)?
     try { store.update_card_status(card_id, card.status.as_str(), .None)? }
     catch { e => fail SolveError.Store(e) }
 }
