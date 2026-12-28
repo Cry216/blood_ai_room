@@ -758,8 +758,14 @@ pub fn main() -> u8 {
             return run_check_stale(db_path, repo_path, card_id)
         }
         if cmd == "--solve-check" {
-            let .Some(mode) = args.get_view(1) else { return print_usage() }
-            let .Some(path) = args.get_view(2) else { return print_usage() }
+            let .Some(mode) = args.get_view(1) else {
+                std.sys.Stdio.eprintln("missing <mode> <relative-path> for --solve-check")
+                return 2
+            }
+            let .Some(path) = args.get_view(2) else {
+                std.sys.Stdio.eprintln("missing <relative-path> for --solve-check")
+                return 2
+            }
             return run_solve_check(mode, path)
         }
         if cmd == "--status" {
