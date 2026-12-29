@@ -50,6 +50,14 @@ test "real git worktree stays isolated and refuses dirty main merge" {
         assert handle.base_commit_oid == base
         assert inspect_worktree_status(handle.path)?.branch == "ai-room/card-wt-1"
         let wt_file = std.path.join(handle.path, "tracked.txt")
+        std.sys.write_text(wt_file, "staged in worktree\n")?
+        let _stage = worktree_git(["-C", handle.path.clone(), "add", "tracked.txt"])?
+        std.sys.write_text(wt_file, "unstaged in worktree\n")?
+        let linked = diff_working_tree(handle.path, true, true)?
+        assert linked.staged_count == 1 && linked.unstaged_count == 1
+        assert linked.files.len() == 2
+        assert linked.files[0].section == "staged" && linked.files[0].unified_patch.contains("staged in worktree")
+        assert linked.files[1].section == "unstaged" && linked.files[1].unified_patch.contains("unstaged in worktree")
         std.sys.write_text(wt_file, "changed in worktree\n")?
         let _wtadd = worktree_git(["-C", handle.path.clone(), "add", "tracked.txt"])?
         let _wtcommit = worktree_git(["-C", handle.path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "change"])?
@@ -80,4 +88,16 @@ test "real git worktree stays isolated and refuses dirty main merge" {
         assert !std.sys.Fs.exists(handle.path)?
         assert try { worktree_git(["-C", repo, "show-ref", "--verify", "refs/heads/ai-room/card-wt-1"])? } is .Err
     }
+}
+
+
+test "worktree test tail strips terminal controls and bounds lossy output" {
+    let raw = std.bytes.of_str("start\u{1b}[31m\u{80}\u{9f}end")
+    let safe = worktree_safe_tail(raw.view_of())
+    assert safe == "start?[31m??end"
+    let long = std.bytes.Bytes.new()
+    for _ in 0..3000 { long.push_byte(0xFFu8) }
+    let tail = worktree_safe_tail(long.view_of())
+    assert tail.len() <= 4096 && tail.len() > 2000
+    assert !tail.contains("\u{1b}")
 }

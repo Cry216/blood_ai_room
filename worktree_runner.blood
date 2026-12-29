@@ -168,9 +168,16 @@ priv fn remove_card_worktree(repo_path: str, worktree_path: str, branch: str, de
 priv fn worktree_safe_tail(raw: [u8]) -> str {
     let start = if raw.len > 1365 { raw.len - 1365 } else { 0 }
     let out = std.bytes.Bytes.new()
-    for i in start..raw.len {
+    let i = start
+    while i < raw.len {
         let b = raw[i]
-        out.push_byte(if b < 32 && b != 9 && b != 10 && b != 13 { '?' } else if b == 127 { '?' } else { b })
+        if b == 0xC2u8 && i + 1 < raw.len && raw[i + 1] >= 0x80u8 && raw[i + 1] <= 0x9Fu8 {
+            out.push_byte('?')
+            i += 2
+        } else {
+            out.push_byte(if b < 32 && b != 9 && b != 10 && b != 13 { '?' } else if b == 127 { '?' } else { b })
+            i += 1
+        }
     }
     std.bytes.Bytes.into_str_lossy(move out)
 }

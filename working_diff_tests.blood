@@ -120,3 +120,31 @@ test "working diff display path replaces terminal controls" {
     assert working_diff_display_path("src/escape\u{1b}[31m.txt") == "src/escape?[31m.txt"
     assert working_diff_display_path("src/line\nname") == "src/line?name"
 }
+
+test "oversized regular working file does not hide other changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fixture = create_two_commit_fixture_repo(tmp.path())?
+        working_diff_fixture_index(fixture.repo_dir, fixture.commit2_oid)?
+        let large = std.bytes.Bytes.new()
+        for _ in 0..1_048_577 { large.push_byte('x') }
+        std.sys.Fs.write(std.path.join(fixture.repo_dir, "src/untouched.txt"), std.bytes.Bytes.into_vec(move large))?
+        std.sys.write_text(std.path.join(fixture.repo_dir, "src/budget.txt"), "a small edit\n")?
+        let diff = diff_working_tree(fixture.repo_dir, false, true)?
+        assert diff.unstaged_count == 2 && diff.files.len() == 2
+        let oversized = false
+        let small = false
+        for file in diff.files {
+            if file.path == "src/untouched.txt" {
+                oversized = true
+                assert file.is_binary && file.unified_patch.contains("File exceeds 1 MiB working-tree diff limit")
+            }
+            if file.path == "src/budget.txt" {
+                small = true
+                assert !file.is_binary && file.unified_patch.contains("a small edit")
+            }
+        }
+        assert oversized && small
+    }
+}
