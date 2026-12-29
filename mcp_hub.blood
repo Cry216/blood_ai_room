@@ -22,6 +22,9 @@ priv const MAX_LEASE_TTL_MS: i64 = 3_600_000
 priv const DEFAULT_LEASE_TTL_MS: i64 = 30_000
 priv const MAX_REVSPEC_BYTES: u64 = 256
 priv const MAX_TRACKED_CARDS: u64 = 4_096
+priv const DEFAULT_ROOM_MESSAGES_LIMIT: u64 = 50
+priv const MAX_ROOM_MESSAGES_LIMIT: u64 = 200
+priv const MAX_CANCEL_REASON_BYTES: u64 = 4_096
 
 @derive(Eq, Show)
 pub enum McpHubError {
@@ -164,6 +167,32 @@ priv struct LeaseReleaseArgs {
 @std.Json(deny_unknown_fields)
 priv struct BudgetStatusArgs {
     pub card_id: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RoomPostArgs {
+    pub author: str
+    pub body: str
+    pub card_id: Option<str> = .None
+    pub to_agent: Option<str> = .None
+    pub kind: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RoomMessagesArgs {
+    pub after_id: Option<i64> = .None
+    pub limit: Option<u64> = .None
+    pub card_id: Option<str> = .None
+    pub only_for_agent: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SolveCancelArgs {
+    pub card_id: str
+    pub reason: Option<str> = .None
 }
 
 // ---------------------------------------------------------------------------
@@ -355,6 +384,47 @@ priv struct BudgetStatusOut {
     pub remaining: BudgetRemainingOut
 }
 
+@derive(std.Json)
+priv struct RoomMessageOut {
+    pub id: i64
+    pub room_id: str
+    pub card_id: Option<str>
+    pub author_agent: str
+    pub recipient_agent: Option<str>
+    pub kind: str
+    pub body: str
+    pub created_at_ns: i64
+}
+
+@derive(std.Json)
+priv struct RoomPostOut {
+    pub id: i64
+    pub room_id: str
+    pub card_id: Option<str>
+    pub author_agent: str
+    pub recipient_agent: Option<str>
+    pub kind: str
+    pub body: str
+    pub created_at_ns: i64
+    pub mentions: Vec<str>
+}
+
+@derive(std.Json)
+priv struct RoomMessagesOut {
+    pub room_id: str
+    pub after_id: i64
+    pub next_after_id: i64
+    pub messages: Vec<RoomMessageOut>
+}
+
+@derive(std.Json)
+priv struct SolveCancelOut {
+    pub card_id: str
+    pub status: str
+    pub released_leases: u64
+    pub system_message_id: i64
+}
+
 // ---------------------------------------------------------------------------
 // Catalog & Session Builders (Dual-Era `2025-11-25` + `2026-07-28`)
 // ---------------------------------------------------------------------------
@@ -379,7 +449,7 @@ priv fn state_tool_annotations(title: str) -> mcp.Tool.Annotations {
     }
 }
 
-/// Builds the validated MCP tool catalog for Blood AI Room (14 tools with strict JSON Schemas).
+/// Builds the validated MCP tool catalog for Blood AI Room (17 tools with strict JSON Schemas).
 pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     let empty_obj_schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#
 
@@ -406,6 +476,12 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     let lease_release_schema = r#"{"type":"object","properties":{"path":{"type":"string","minLength":1},"agent":{"type":"string","minLength":1}},"required":["path","agent"],"additionalProperties":false}"#
 
     let budget_status_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1}},"additionalProperties":false}"#
+
+    let room_post_schema = r#"{"type":"object","properties":{"author":{"type":"string","minLength":1},"body":{"type":"string","minLength":1},"card_id":{"type":"string","minLength":1},"to_agent":{"type":"string","minLength":1},"kind":{"type":"string","enum":["chat","handoff","review","system"]}},"required":["author","body"],"additionalProperties":false}"#
+
+    let room_messages_schema = r#"{"type":"object","properties":{"after_id":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200},"card_id":{"type":"string","minLength":1},"only_for_agent":{"type":"string","minLength":1}},"additionalProperties":false}"#
+
+    let solve_cancel_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"reason":{"type":"string"}},"required":["card_id"],"additionalProperties":false}"#
 
     let tools: Vec<mcp.Tool> = [
         mcp.Tool.new("room_status", "Inspect room status, active /solve cards, active leases, budget ledger, and HEAD commit.", mcp.Schema.parse(empty_obj_schema)?)
@@ -436,6 +512,12 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
             .with_annotations(state_tool_annotations("Release File Lease")),
         mcp.Tool.new("budget_status", "Inspect room or card BudgetLedger usage and remaining BudgetPolicy headroom.", mcp.Schema.parse(budget_status_schema)?)
             .with_annotations(read_only_annotations("Budget Status")),
+        mcp.Tool.new("room_post", "Post a coordinated chat, handoff, review, or system message to the room feed with @mention parsing.", mcp.Schema.parse(room_post_schema)?)
+            .with_annotations(state_tool_annotations("Post Room Message")),
+        mcp.Tool.new("room_messages", "Read room chat messages after a cursor id with optional card and agent filters.", mcp.Schema.parse(room_messages_schema)?)
+            .with_annotations(read_only_annotations("Read Room Messages")),
+        mcp.Tool.new("solve_cancel", "Cancel a non-terminal /solve card, release its active file leases, and log a system notice.", mcp.Schema.parse(solve_cancel_schema)?)
+            .with_annotations(state_tool_annotations("Cancel Solve Card")),
     ]
 
     mcp.Catalog.new(tools: move tools)?
@@ -917,8 +999,8 @@ priv fn tool_solve_create(
     let .Some(mode) = SolveMode.from_str(args.mode) else {
         return .Err(jsonrpc.RpcError.invalid_params("mode must be one of normal, exact_solo, blind, debate"))
     }
-    if args.card_id.trim().is_empty() || contains_nul(args.card_id) {
-        return .Ok(tool_domain_error("InvalidInput", "card_id must be non-empty without NUL bytes"))
+    if args.card_id.trim().is_empty() || args.card_id.len() > MAX_IDENTIFIER_BYTES || contains_nul(args.card_id) {
+        return .Ok(tool_domain_error("InvalidInput", "card_id must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes"))
     }
     if args.goal.trim().is_empty() || contains_nul(args.goal) {
         return .Ok(tool_domain_error("InvalidInput", "goal must be non-empty without NUL bytes"))
@@ -1761,15 +1843,18 @@ priv fn tool_budget_status(mut hub: McpHub, args: BudgetStatusArgs) -> mcp.Tool.
     }
     let card_ledger_out: Option<BudgetLedgerOut> = .None
     if args.card_id is .Some(cid) {
-        if cid.trim().is_empty() || contains_nul(cid) {
-            return tool_domain_error("InvalidInput", "card_id must be non-empty without NUL bytes")
+        if cid.trim().is_empty() || cid.len() > MAX_IDENTIFIER_BYTES || contains_nul(cid) {
+            return tool_domain_error("InvalidInput", "card_id must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes")
         }
         let exists = try {
             hub.store.get_card(cid)?
         } catch {
             e => return map_store_error(e)
         }
-        if exists is .None {
+        let .Some(card_rec) = exists else {
+            return tool_domain_error("NotFound", "solve_card '$cid' not found")
+        }
+        if card_rec.room_id != hub.room_id {
             return tool_domain_error("NotFound", "solve_card '$cid' not found")
         }
         let c_led = try {
@@ -1786,6 +1871,136 @@ priv fn tool_budget_status(mut hub: McpHub, args: BudgetStatusArgs) -> mcp.Tool.
         room_ledger: ledger_to_out(room_ledger),
         card_ledger: card_ledger_out,
         remaining: remaining_to_out(hub.policy, room_ledger),
+    })
+}
+
+priv fn message_record_to_out(m: RoomMessageRecord) -> RoomMessageOut {
+    RoomMessageOut {
+        id: m.id,
+        room_id: m.room_id.clone(),
+        card_id: m.card_id.clone(),
+        author_agent: m.author_agent.clone(),
+        recipient_agent: m.recipient_agent.clone(),
+        kind: m.kind.clone(),
+        body: m.body.clone(),
+        created_at_ns: m.created_at_ns,
+    }
+}
+
+priv fn tool_room_post(mut hub: McpHub, args: RoomPostArgs) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    if args.author.trim().is_empty() || args.author.len() > MAX_IDENTIFIER_BYTES || contains_nul(args.author) {
+        return tool_domain_error("InvalidInput", "author must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes")
+    }
+    if args.body.trim().is_empty() || args.body.len() > MAX_ROOM_MESSAGE_BYTES || contains_nul(args.body) {
+        return tool_domain_error("InvalidInput", "body must be non-empty (<= $MAX_ROOM_MESSAGE_BYTES bytes) without NUL bytes")
+    }
+    if args.to_agent is .Some(target) {
+        if target.trim().is_empty() || target.len() > MAX_IDENTIFIER_BYTES || contains_nul(target) {
+            return tool_domain_error("InvalidInput", "to_agent must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes")
+        }
+    }
+    if args.card_id is .Some(cid) {
+        if cid.trim().is_empty() || cid.len() > MAX_IDENTIFIER_BYTES || contains_nul(cid) {
+            return tool_domain_error("InvalidInput", "card_id must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes")
+        }
+    }
+    let mentions = extract_mentions(args.body)
+    let recipient: Option<str> = match args.to_agent {
+        .Some(target) => .Some(target.clone())
+        .None => if mentions.get_view(0) is .Some(first) { .Some(first.to_owned()) } else { .None }
+    }
+    let kind = match args.kind {
+        .Some(k) => k.clone()
+        .None => "chat"
+    }
+    let rec = try {
+        hub.store.post_message(NewRoomMessage {
+            room_id: hub.room_id.clone(),
+            card_id: args.card_id.clone(),
+            author_agent: args.author.clone(),
+            recipient_agent: recipient,
+            kind,
+            body: args.body.clone(),
+        })?
+    } catch {
+        e => return map_store_error(e)
+    }
+    structured_ok(RoomPostOut {
+        id: rec.id,
+        room_id: rec.room_id,
+        card_id: rec.card_id,
+        author_agent: rec.author_agent,
+        recipient_agent: rec.recipient_agent,
+        kind: rec.kind,
+        body: rec.body,
+        created_at_ns: rec.created_at_ns,
+        mentions,
+    })
+}
+
+priv fn tool_room_messages(mut hub: McpHub, args: RoomMessagesArgs) -> mcp.Tool.Result needs { std.sys.Fs } {
+    let after_id = args.after_id ?? 0
+    if after_id < 0 {
+        return tool_domain_error("InvalidInput", "after_id must be >= 0")
+    }
+    let limit = args.limit ?? DEFAULT_ROOM_MESSAGES_LIMIT
+    if limit == 0 || limit > MAX_ROOM_MESSAGES_LIMIT {
+        return tool_domain_error("InvalidInput", "limit must be between 1 and $MAX_ROOM_MESSAGES_LIMIT")
+    }
+    let recs = try {
+        hub.store.list_messages_since(hub.room_id, after_id, limit, args.card_id, args.only_for_agent)?
+    } catch {
+        e => return map_store_error(e)
+    }
+    let next_after_id = after_id
+    let messages: Vec<RoomMessageOut> = Vec.with_capacity(recs.len())
+    for r in recs {
+        if r.id > next_after_id {
+            next_after_id = r.id
+        }
+        messages.push(message_record_to_out(r))
+    }
+    structured_ok(RoomMessagesOut {
+        room_id: hub.room_id.clone(),
+        after_id,
+        next_after_id,
+        messages: move messages,
+    })
+}
+
+priv fn tool_solve_cancel(mut hub: McpHub, args: SolveCancelArgs) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    if args.card_id.trim().is_empty() || args.card_id.len() > MAX_IDENTIFIER_BYTES || contains_nul(args.card_id) {
+        return tool_domain_error("InvalidInput", "card_id must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes")
+    }
+    if args.reason is .Some(r) {
+        if contains_nul(r) || r.len() > MAX_CANCEL_REASON_BYTES {
+            return tool_domain_error("InvalidInput", "reason must not contain NUL bytes and must be <= $MAX_CANCEL_REASON_BYTES bytes")
+        }
+    }
+    let .Some(card) = hub.cards.get_cloned_str(args.card_id) else {
+        return tool_domain_error("NotFound", "solve_card '${args.card_id}' not found")
+    }
+    let ledger = try {
+        hub.store.get_room_budget_ledger(hub.room_id)?
+    } catch {
+        e => return map_store_error(e)
+    }
+    let apply_res = try card.apply(.Cancel, hub.policy, mut ledger)
+    if apply_res is .Err(e) {
+        return map_solve_error(e)
+    }
+    let state_json = std.json.encode(card_to_snapshot(card))
+    let (released_leases, sys_msg_id) = try {
+        hub.store.cancel_card_atomic(hub.room_id, args.card_id, state_json, args.reason)?
+    } catch {
+        e => return map_store_error(e)
+    }
+    hub.cards.insert(args.card_id.clone(), move card)
+    structured_ok(SolveCancelOut {
+        card_id: args.card_id.clone(),
+        status: "cancelled",
+        released_leases,
+        system_message_id: sys_msg_id,
     })
 }
 
@@ -1892,6 +2107,24 @@ pub fn McpHub.dispatch_tool_call(
         "budget_status" => {
             match try call.decode<BudgetStatusArgs>() {
                 .Ok(args) => { let _ = session.reply_tool(id, tool_budget_status(mut hub, args)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "room_post" => {
+            match try call.decode<RoomPostArgs>() {
+                .Ok(args) => { let _ = session.reply_tool(id, tool_room_post(mut hub, args)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "room_messages" => {
+            match try call.decode<RoomMessagesArgs>() {
+                .Ok(args) => { let _ = session.reply_tool(id, tool_room_messages(mut hub, args)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "solve_cancel" => {
+            match try call.decode<SolveCancelArgs>() {
+                .Ok(args) => { let _ = session.reply_tool(id, tool_solve_cancel(mut hub, args)) }
                 .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
             }
         }

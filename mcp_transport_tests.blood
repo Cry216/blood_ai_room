@@ -135,7 +135,7 @@ test "HTTP-MCP loopback security fence: health, 401 auth, 403 Host/Origin, 413 b
                 let tl1 = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_rpc_req("11", "tools/list", "{}"), secret, sid1, "")?)?
                 assert tl1.status == 200
                 let tl1_val = mcp_test_result_val(jsonrpc.parse_response_bytes(tl1.bytes())?)?
-                assert tl1_val.get_view("tools") is .Some(ts) && ts.len() == 14
+                assert tl1_val.get_view("tools") is .Some(ts) && ts.len() == 17
 
                 let mk_card = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_legacy_tool_call("12", "solve_create", r#"{"card_id":"c-shared","goal":"Shared lease test","mode":"normal","scope":["src/budget.txt"]}"#), secret, sid1, "")?)?
                 assert mk_card.status == 200
@@ -364,6 +364,7 @@ priv layer RedirectTrapApp(
         b.add(.Get, "/steal", 2u32, http.RoutePolicy { max_body: .Some(65_536) })?
         b.add(.Post, "/steal", 3u32, http.RoutePolicy { max_body: .Some(65_536) })?
         b.add(.Post, "/newline", 4u32, http.RoutePolicy { max_body: .Some(65_536) })?
+        b.add(.Post, "/ansi", 5u32, http.RoutePolicy { max_body: .Some(65_536) })?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -378,6 +379,10 @@ priv layer RedirectTrapApp(
         }
         if req.route_id == 4u32 {
             return http.Response.text(200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n{\"extra\":true}")
+                .with_content_type("application/json")
+        }
+        if req.route_id == 5u32 {
+            return http.Response.text(200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\\u001b[31mRED\\u001b]2;pwn\\u0007end\"}]}}")
                 .with_content_type("application/json")
         }
         http.Response.empty(302)
@@ -639,5 +644,279 @@ test "mcp-proxy forwards 2025-11-25 initialize, Mcp-Session-Id, 202 notification
         }
         assert client_res is .Ok(())
         assert srv_ok
+    }
+}
+
+test "mcp-config outputs valid copy-paste JSON, rejects non-loopback URLs, and never emits AI_ROOM_TOKEN" {
+    let secret = "super-secret-live-token-xyz-99"
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("AI_ROOM_TOKEN", secret)
+        // Verify AI_ROOM_TOKEN truly is set in this test environment
+        assert std.sys.Env.var("AI_ROOM_TOKEN") == .Some(secret.clone())
+
+        // Valid loopback URL produces parseable JSON containing all three bridge configs and ZERO secret leak
+        assert run_mcp_config("http://localhost:8765/mcp") == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert !out.contains(secret)
+        assert out.contains(MCP_TOKEN_PLACEHOLDER)
+        assert out.contains("http://127.0.0.1:8765/mcp")
+        assert out.contains("--mcp-proxy")
+        assert out.contains("--call")
+
+        let parsed = std.json.Value.parse(out)?
+        assert parsed.is_object()
+        assert parsed.get_view("endpoint") is .Some(ep) && ep.as_str() == .Some("http://127.0.0.1:8765/mcp")
+        assert parsed.get_view("streamable_http") is .Some(sh) && sh.is_object()
+        assert parsed.get_view("stdio_proxy") is .Some(sp) && sp.is_object()
+        assert parsed.get_view("cli_bridge") is .Some(cb) && cb.is_object()
+
+        // Non-loopback URL MUST be rejected with exit code 2
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_mcp_config("http://example.com:8765/mcp") == 2
+        assert run_mcp_config("https://127.0.0.1:8765/mcp") == 2
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
+priv fn run_mcp_call_live_checks(port: u16, token: str) -> Result<(), str> needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+} {
+    let url = "http://localhost:$port/mcp"
+    provide { std.sys.Stdio.Capture } {
+        // 1. External URL -> exit 2 before any network call
+        let rc_ext = run_mcp_call("http://example.com/mcp", "room_status", "{}", .Some(std.Redacted.new<str>(token.clone())))
+        if rc_ext != 2 { return .Err("expected exit 2 for external URL, got $rc_ext") }
+
+        // 2. Invalid JSON arguments -> exit 2
+        let rc_bad_json = run_mcp_call(url, "room_status", "{not-json", .Some(std.Redacted.new<str>(token.clone())))
+        if rc_bad_json != 2 { return .Err("expected exit 2 for malformed JSON, got $rc_bad_json") }
+        let rc_arr_json = run_mcp_call(url, "room_status", "[1,2]", .Some(std.Redacted.new<str>(token.clone())))
+        if rc_arr_json != 2 { return .Err("expected exit 2 for non-object JSON, got $rc_arr_json") }
+
+        // 3. Unauthorized (no Bearer token) -> 401 -> exit 1
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_401 = run_mcp_call(url, "room_messages", r#"{"after_id":0}"#, .None)
+        if rc_401 != 1 { return .Err("expected exit 1 on 401, got $rc_401") }
+
+        // 4. Authenticated room_post -> exit 0
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_post = run_mcp_call(
+            url,
+            "room_post",
+            r#"{"author":"capy-cli","body":"Hello @orchestrator from CLI"}"#,
+            .Some(std.Redacted.new<str>(token.clone())),
+        )
+        if rc_post != 0 { return .Err("expected exit 0 on room_post, got $rc_post") }
+        let post_out = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => return .Err("post stdout utf8") }
+        let post_val = try { std.json.Value.parse(post_out)? } catch { e => return .Err("post json: $e") }
+        if !(post_val.get_view("recipient_agent") is .Some(r) && r.as_str() == .Some("orchestrator")) {
+            return .Err("room_post did not extract @orchestrator recipient")
+        }
+
+        // 5. Authenticated room_messages -> exit 0 and contains posted message
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_msgs = run_mcp_call(
+            url,
+            "room_messages",
+            r#"{"after_id":0,"only_for_agent":"orchestrator"}"#,
+            .Some(std.Redacted.new<str>(token.clone())),
+        )
+        if rc_msgs != 0 { return .Err("expected exit 0 on room_messages, got $rc_msgs") }
+        let msgs_out = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => return .Err("msgs stdout utf8") }
+        let msgs_val = try { std.json.Value.parse(msgs_out)? } catch { e => return .Err("msgs json: $e") }
+        let .Some(arr) = msgs_val.get_view("messages") else { return .Err("missing messages array") }
+        if arr.len() != 1 { return .Err("expected 1 message, got ${arr.len()}") }
+
+        // 6. Tool error (solve_cancel on nonexistent card) -> exit 1
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_tool_err = run_mcp_call(
+            url,
+            "solve_cancel",
+            r#"{"card_id":"does-not-exist"}"#,
+            .Some(std.Redacted.new<str>(token.clone())),
+        )
+        if rc_tool_err != 1 { return .Err("expected exit 1 on tool error, got $rc_tool_err") }
+        .Ok(())
+    }
+}
+
+test "mcp-call real 127.0.0.1:0 test: Bearer room_post + room_messages, 401 refusal, external URL exit 2" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_call_e2e_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_dir = create_sample_fixture_repo(tmp.path())?
+        let db_path = std.path.join(tmp.path(), "call_e2e.db")
+        let token = "call-loopback-secret-77"
+
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic<bool>(move stop)
+        let port_ch = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release<u16>(move port_ch)
+        let cfg_ch = std.sync.Channel.new<(str, str, str)>(1)
+        defer std.sync.Channel.release<(str, str, str)>(move cfg_ch)
+        assert cfg_ch.try_send((db_path.clone(), repo_dir.clone(), token.clone())) is .Ok(())
+
+        let (client_res, srv_ok) = scope {
+            let srv = fork {
+                let srv_stop = stop.share()
+                defer std.sync.Shared.release_atomic<bool>(move srv_stop)
+                let ok = false
+                match cfg_ch.try_recv() {
+                    .Ok((srv_db, srv_repo, srv_tok)) => {
+                        match try http.listen(0) {
+                            .Ok(listener) => {
+                                defer std.sys.Net.close_quiet(move listener)
+                                match try std.sys.Net.local_port(listener) {
+                                    .Ok(bound_port) => {
+                                        match try open_mcp_http_state(srv_db, srv_repo) {
+                                            .Ok(state) => {
+                                                let _ = port_ch.try_send(bound_port)
+                                                let cfg = McpHttpConfig {
+                                                    bearer_token: .Some(std.Redacted.new<str>(srv_tok)),
+                                                    max_body_bytes: MAX_MCP_MESSAGE_BYTES,
+                                                    max_sessions: MAX_HTTP_SESSIONS,
+                                                }
+                                                ok = provide { McpHttpApp(move state, cfg) } {
+                                                    serve_until_flag(listener, srv_stop, MAX_MCP_MESSAGE_BYTES).is_ok()
+                                                }
+                                            }
+                                            .Err(_) => { let _ = port_ch.try_send(0u16) }
+                                        }
+                                    }
+                                    .Err(_) => { let _ = port_ch.try_send(0u16) }
+                                }
+                            }
+                            .Err(_) => { let _ = port_ch.try_send(0u16) }
+                        }
+                    }
+                    .Err(_) => { let _ = port_ch.try_send(0u16) }
+                }
+                ok
+            }
+
+            let port = (try port_ch.recv()).ok() ?? 0u16
+            let cres: Result<(), str> = if port == 0 {
+                .Err("call test server failed to bind")
+            } else {
+                run_mcp_call_live_checks(port, token)
+            }
+
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |a: std.sync.Atomic<bool>| {
+                a.store(true, std.sync.Ordering.Release)
+            })
+            let ok = srv.join_ok()
+            (cres, ok)
+        }
+        assert client_res is .Ok(())
+        assert srv_ok
+    }
+}
+
+priv fn run_mcp_call_redirect_and_ansi_checks(port: u16) -> Result<(), str> needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+} {
+    let secret = "call-secret-never-leak"
+    provide { std.sys.Stdio.Capture } {
+        // 1. 302 redirect refused (exit 1), zero stdout, zero secret leak in stderr
+        let rc_redir = run_mcp_call(
+            "http://127.0.0.1:$port/mcp",
+            "room_status",
+            "{}",
+            .Some(std.Redacted.new<str>(secret.clone())),
+        )
+        if rc_redir != 1 { return .Err("expected exit 1 on 302 redirect, got $rc_redir") }
+        if !std.sys.Stdio.Capture.stdout_bytes().is_empty() {
+            return .Err("302 redirect must not write to stdout")
+        }
+        let err_txt = try { std.sys.Stdio.Capture.stderr_text()? } catch { _ => return .Err("stderr utf8") }
+        if err_txt.contains(secret) {
+            return .Err("bearer token leaked in stderr")
+        }
+
+        // 2. Terminal ANSI/OSC escape sequences in response are sanitized by safe_cli_output
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_ansi = run_mcp_call(
+            "http://127.0.0.1:$port/ansi",
+            "room_messages",
+            "{}",
+            .Some(std.Redacted.new<str>(secret.clone())),
+        )
+        if rc_ansi != 0 { return .Err("expected exit 0 on /ansi, got $rc_ansi") }
+        let out_ansi = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => return .Err("ansi stdout utf8") }
+        if out_ansi.contains("\x1b") || out_ansi.contains("\x07") {
+            return .Err("escape sequences leaked to stdout: $out_ansi")
+        }
+        if !out_ansi.contains("ok") || !out_ansi.contains("RED") || !out_ansi.contains("end") {
+            return .Err("expected sanitized text in stdout, got: $out_ansi")
+        }
+        .Ok(())
+    }
+}
+
+test "mcp-call refuses 302 redirects without Authorization leak and sanitizes ANSI/OSC escape sequences" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic<bool>(move stop)
+        let steal_hit = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic<bool>(move steal_hit)
+        let port_ch = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release<u16>(move port_ch)
+
+        let (client_res, srv_ok) = scope {
+            let srv = fork {
+                let srv_stop = stop.share()
+                defer std.sync.Shared.release_atomic<bool>(move srv_stop)
+                let srv_steal = steal_hit.share()
+                let ok = false
+                match try http.listen(0) {
+                    .Ok(listener) => {
+                        defer std.sys.Net.close_quiet(move listener)
+                        match try std.sys.Net.local_port(listener) {
+                            .Ok(bound_port) => {
+                                let _ = port_ch.try_send(bound_port)
+                                ok = provide { RedirectTrapApp(bound_port, move srv_steal) } {
+                                    serve_until_flag(listener, srv_stop, 65_536).is_ok()
+                                }
+                            }
+                            .Err(_) => {
+                                release_atomic_bool(move srv_steal)
+                                let _ = port_ch.try_send(0u16)
+                            }
+                        }
+                    }
+                    .Err(_) => {
+                        release_atomic_bool(move srv_steal)
+                        let _ = port_ch.try_send(0u16)
+                    }
+                }
+                ok
+            }
+
+            let port = (try port_ch.recv()).ok() ?? 0u16
+            let cres: Result<(), str> = if port == 0 {
+                .Err("call trap server failed to bind")
+            } else {
+                run_mcp_call_redirect_and_ansi_checks(port)
+            }
+
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |a: std.sync.Atomic<bool>| {
+                a.store(true, std.sync.Ordering.Release)
+            })
+            let ok = srv.join_ok()
+            (cres, ok)
+        }
+        assert client_res is .Ok(())
+        assert srv_ok
+
+        let leaked = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(steal_hit, |a: std.sync.Atomic<bool>| {
+            a.load(std.sync.Ordering.Acquire)
+        })
+        assert !leaked
     }
 }

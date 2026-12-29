@@ -2,21 +2,47 @@ namespace ai_room
 
 /// Render a source line with byte-accurate lexer spans; every fragment is terminal-sanitized.
 pub fn render_source_line(mut v: tui.View<OrchestratorMsg>, mut lexer: syntax.Lexer, line: str, number: u64) {
+    render_source_line_highlighted(mut v, mut lexer, line, number, false)
+}
+
+/// Render a source line with optional visual highlight for jumped citation ranges.
+pub fn render_source_line_highlighted(
+    mut v: tui.View<OrchestratorMsg>,
+    mut lexer: syntax.Lexer,
+    line: str,
+    number: u64,
+    highlighted: bool,
+) {
     let spans: Vec<syntax.Span> = []
     syntax.lex_line(mut lexer, line, mut spans)
     v.rich(.{}) { mut v =>
-        v.span("$number | ", .{ dim: true })
+        if highlighted {
+            v.span(">> $number | ", tui.Style { bold: true, reverse: true })
+        } else {
+            v.span("$number | ", .{ dim: true })
+        }
         for sp in spans {
             if sp.end <= line.len() && sp.start <= sp.end {
                 let fragment: view str = line[sp.start..sp.end]
                 let safe = sanitize_terminal_label(fragment.to_owned())
-                let style = match sp.tone {
-                    .Keyword => tui.Style { bold: true }
-                    .Comment => tui.Style { dim: true }
-                    .Addition => tui.Style { bold: true }
-                    .Deletion => tui.Style { dim: true }
-                    .StringLit => tui.Style { italic: true }
-                    _ => tui.Style {}
+                let style = if highlighted {
+                    match sp.tone {
+                        .Keyword => tui.Style { bold: true, reverse: true }
+                        .Comment => tui.Style { dim: true, reverse: true }
+                        .Addition => tui.Style { bold: true, reverse: true }
+                        .Deletion => tui.Style { dim: true, reverse: true }
+                        .StringLit => tui.Style { italic: true, reverse: true }
+                        _ => tui.Style { reverse: true }
+                    }
+                } else {
+                    match sp.tone {
+                        .Keyword => tui.Style { bold: true }
+                        .Comment => tui.Style { dim: true }
+                        .Addition => tui.Style { bold: true }
+                        .Deletion => tui.Style { dim: true }
+                        .StringLit => tui.Style { italic: true }
+                        _ => tui.Style {}
+                    }
                 }
                 v.span(safe, style)
             }

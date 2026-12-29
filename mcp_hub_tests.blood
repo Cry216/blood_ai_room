@@ -114,7 +114,7 @@ test "MCP dual-era lifecycle: 2025-11-25 handshake and 2026-07-28 stateless disc
         let list_resp = mcp_test_send_one(mut hub, mut s2025, mcp_test_rpc_req("2", "tools/list", "{}"))?
         let list_val = mcp_test_result_val(list_resp)?
         let .Some(tools_arr) = list_val.get_view("tools") else { assert false; return }
-        assert tools_arr.len() == 14
+        assert tools_arr.len() == 17
 
         let call_resp = mcp_test_send_one(mut hub, mut s2025, mcp_test_legacy_tool_call("3", "evidence_list", "{}"))?
         let call_val = mcp_test_result_val(call_resp)?
@@ -632,6 +632,160 @@ test "MCP ExactSolo exact_pass, duplicate output_hash rejection, 3rd-submit Budg
             assert c_dup.status == "rejected"
             assert c_halt.status == "budget_halted"
             assert c_cite.status == "budget_halted"
+        }
+    }
+}
+
+test "MCP room_post, room_messages cursor/mentions, and solve_cancel lease release + terminal guard" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_mcp_v11_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        set_repo_head(fx.repo_dir, fx.commit1_oid)?
+        let db_path = std.path.join(tmp.path(), "v11.db")
+
+        {
+            let hub = McpHub.open(db_path, fx.repo_dir)?
+            defer McpHub.close(move hub)
+            let s = new_mcp_session()?
+
+            // Unknown fields denied strictly on all three new tools (-32602)
+            let bad_post = mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("1", "room_post", r#"{"author":"a","body":"hi","extra":1}"#))?
+            assert bad_post.is_err()
+            let .Some(rpc_err) = bad_post.error() else { assert false; return }
+            assert rpc_err.code == jsonrpc.ERR_INVALID_PARAMS
+
+            let bad_msgs = mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("101", "room_messages", r#"{"after_id":0,"extra":1}"#))?
+            assert bad_msgs.is_err()
+            let .Some(rpc_err2) = bad_msgs.error() else { assert false; return }
+            assert rpc_err2.code == jsonrpc.ERR_INVALID_PARAMS
+
+            let bad_can = mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("102", "solve_cancel", r#"{"card_id":"x","extra":1}"#))?
+            assert bad_can.is_err()
+            let .Some(rpc_err3) = bad_can.error() else { assert false; return }
+            assert rpc_err3.code == jsonrpc.ERR_INVALID_PARAMS
+
+            // Oversized identifiers (> 128 bytes) and > 16 KiB mention-flood body are rejected cleanly
+            let long_ident_b = std.bytes.Bytes.with_capacity(MAX_IDENTIFIER_BYTES + 8)
+            for _i in 0..(MAX_IDENTIFIER_BYTES + 1) { long_ident_b.push_byte('a') }
+            let long_ident = std.bytes.Bytes.into_str_lossy(move long_ident_b)
+
+            let big_card = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("103", "solve_create", "{\"card_id\":\"$long_ident\",\"goal\":\"Too long id\",\"mode\":\"normal\",\"scope\":[\"src/budget.txt\"]}"))?)?
+            assert mcp_test_is_tool_error(big_card)
+            assert mcp_test_first_text(big_card).contains("InvalidInput")
+
+            let big_author = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("104", "room_post", "{\"author\":\"$long_ident\",\"body\":\"hi\"}"))?)?
+            assert mcp_test_is_tool_error(big_author)
+            assert mcp_test_first_text(big_author).contains("InvalidInput")
+
+            let big_to = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("105", "room_post", "{\"author\":\"dev\",\"to_agent\":\"$long_ident\",\"body\":\"hi\"}"))?)?
+            assert mcp_test_is_tool_error(big_to)
+            assert mcp_test_first_text(big_to).contains("InvalidInput")
+
+            let flood_b = std.bytes.Bytes.with_capacity(MAX_ROOM_MESSAGE_BYTES + 64)
+            let fi: u64 = 0
+            while flood_b.len() <= MAX_ROOM_MESSAGE_BYTES {
+                flood_b.push_str("@m")
+                flood_b.push_u64(fi)
+                flood_b.push_byte(' ')
+                fi += 1
+            }
+            let flood_txt = std.bytes.Bytes.into_str_lossy(move flood_b)
+            let big_body = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("106", "room_post", "{\"author\":\"dev\",\"body\":\"$flood_txt\"}"))?)?
+            assert mcp_test_is_tool_error(big_body)
+            assert mcp_test_first_text(big_body).contains("InvalidInput")
+
+            // Create two cards: one to cancel with active lease, one to accept (terminal)
+            let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("2", "solve_create", r#"{"card_id":"c-cancel","goal":"Cancel me","mode":"normal","scope":["src/budget.txt"]}"#))?)?
+            let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("3", "solve_create", r#"{"card_id":"c-done","goal":"Finish me","mode":"exact_solo","scope":["src/budget.txt"],"all_checks_exact":true}"#))?)?
+
+            // Acquire lease on c-cancel
+            let la = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("4", "lease_acquire", r#"{"card_id":"c-cancel","path":"src/budget.txt","agent":"dev-1","ttl_ms":60000}"#))?)?
+            assert !mcp_test_is_tool_error(la)
+
+            // Post chat message without explicit to_agent -> extracts first @handle as recipient_agent & returns mentions list
+            let p1 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("5", "room_post", r#"{"author":"dev-1","card_id":"c-cancel","kind":"handoff","body":"Passing to @rev-1 and @arb-2 (cc mail@rev-1.io)"}"#))?)?
+            assert !mcp_test_is_tool_error(p1)
+            let .Some(p1_sc) = p1.get_view("structuredContent") else { assert false; return }
+            assert p1_sc.get_view("recipient_agent") is .Some(ra) && ra.as_str() == .Some("rev-1")
+            assert p1_sc.get_view("mentions") is .Some(ms) && ms.len() == 2
+            let .Some(m1_id_val) = p1_sc.get_view("id") else { assert false; return }
+            let m1_id = m1_id_val.as_i64() ?? 0
+            assert m1_id > 0
+
+            // Post second message with explicit to_agent
+            let p2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("6", "room_post", r#"{"author":"rev-1","to_agent":"dev-1","kind":"review","body":"Please add boundary test"}"#))?)?
+            assert !mcp_test_is_tool_error(p2)
+
+            // room_messages cursor & only_for_agent filter
+            let all_msgs = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("7", "room_messages", r#"{"after_id":0,"limit":50}"#))?)?
+            assert !mcp_test_is_tool_error(all_msgs)
+            let .Some(all_sc) = all_msgs.get_view("structuredContent") else { assert false; return }
+            assert all_sc.get_view("messages") is .Some(arr) && arr.len() == 2
+
+            let cursor_msgs = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("8", "room_messages", "{\"after_id\":$m1_id,\"limit\":50}"))?)?
+            let .Some(cur_sc) = cursor_msgs.get_view("structuredContent") else { assert false; return }
+            assert cur_sc.get_view("messages") is .Some(arr2) && arr2.len() == 1
+
+            let for_arb = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("9", "room_messages", r#"{"only_for_agent":"arb-2"}"#))?)?
+            let .Some(arb_sc) = for_arb.get_view("structuredContent") else { assert false; return }
+            assert arb_sc.get_view("messages") is .Some(arr3) && arr3.len() == 1
+
+            // Cancel c-cancel -> status=cancelled, released_leases=1, system message posted
+            let cancel_ok = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("10", "solve_cancel", r#"{"card_id":"c-cancel","reason":"superseded by v2"}"#))?)?
+            assert !mcp_test_is_tool_error(cancel_ok)
+            let .Some(can_sc) = cancel_ok.get_view("structuredContent") else { assert false; return }
+            assert can_sc.get_view("status") is .Some(st) && st.as_str() == .Some("cancelled")
+            assert can_sc.get_view("released_leases") is .Some(rl) && rl.as_u64() == .Some(1)
+            assert can_sc.get_view("system_message_id") is .Some(sm) && (sm.as_i64() ?? 0) > m1_id
+
+            // Cancelling already-cancelled card MUST fail with TerminalState
+            let cancel_again = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("11", "solve_cancel", r#"{"card_id":"c-cancel"}"#))?)?
+            assert mcp_test_is_tool_error(cancel_again)
+            assert mcp_test_first_text(cancel_again).contains("TerminalState")
+
+            // Lease was freed -> another agent can now acquire src/budget.txt on c-done
+            let la2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("12", "lease_acquire", r#"{"card_id":"c-done","path":"src/budget.txt","agent":"dev-2","ttl_ms":60000}"#))?)?
+            assert !mcp_test_is_tool_error(la2)
+
+            // Accept c-done (terminal), then attempt solve_cancel -> MUST fail with TerminalState and keep lease intact
+            let sub_done = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("13", "solve_submit", r#"{"card_id":"c-done","author":"dev-2","exact_pass":true,"summary":"Done","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#))?)?
+            assert !mcp_test_is_tool_error(sub_done)
+            let cancel_done = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("14", "solve_cancel", r#"{"card_id":"c-done","reason":"too late"}"#))?)?
+            assert mcp_test_is_tool_error(cancel_done)
+            assert mcp_test_first_text(cancel_done).contains("TerminalState")
+
+            // Verify c-done's active lease actually survived the rejected cancel!
+            let st_after = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("141", "room_status", "{}"))?)?
+            let .Some(st_sc) = st_after.get_view("structuredContent") else { assert false; return }
+            assert st_sc.get_view("active_leases") is .Some(al) && al.len() == 1
+
+            // Verify cross-room budget_status isolation (foreign-room card_id MUST return NotFound)
+            let _ = hub.store.create_room("room:foreign", "foreign", "/foreign/repo")?
+            let _ = hub.store.create_card(NewSolveCard {
+                id: "foreign-budget-card", room_id: "room:foreign", goal: "Secret foreign card",
+                base_commit_oid: fx.commit1_oid.clone(),
+            })?
+            let foreign_bs = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("142", "budget_status", r#"{"card_id":"foreign-budget-card"}"#))?)?
+            assert mcp_test_is_tool_error(foreign_bs)
+            assert mcp_test_first_text(foreign_bs).contains("NotFound")
+
+            // Verify system cancel message appears in room_messages
+            let after_cancel = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("15", "room_messages", r#"{"card_id":"c-cancel"}"#))?)?
+            let .Some(ac_sc) = after_cancel.get_view("structuredContent") else { assert false; return }
+            assert ac_sc.get_view("messages") is .Some(arr4) && arr4.len() == 2
+        }
+
+        // Reopen on disk and confirm cancelled status, full state snapshot, and system message persisted
+        {
+            let store = RoomStore.open(db_path)?
+            defer RoomStore.close(move store)
+            let .Some(c_can) = store.get_card("c-cancel")? else { assert false; return }
+            assert c_can.status == "cancelled"
+            let .Some(st_json) = store.get_card_state("c-cancel")? else { assert false; return }
+            assert st_json.contains("\"cancelled\"")
+            let msgs = store.list_messages_since("room:two_commit_repo", 0, 50, .Some("c-cancel"), .None)?
+            assert msgs.len() == 2 && msgs[1].kind == "system" && msgs[1].body.contains("superseded by v2")
         }
     }
 }

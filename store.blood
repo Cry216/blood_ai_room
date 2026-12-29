@@ -178,15 +178,42 @@ pub struct HistoryHit {
     pub rank_score: f64
 }
 
+@derive(Eq, Show)
+pub struct NewRoomMessage {
+    pub room_id: str
+    pub card_id: Option<str> = .None
+    pub author_agent: str
+    pub recipient_agent: Option<str> = .None
+    pub kind: str = "chat"
+    pub body: str
+}
+
+@derive(Eq, Show)
+pub struct RoomMessageRecord {
+    pub id: i64
+    pub room_id: str
+    pub card_id: Option<str>
+    pub author_agent: str
+    pub recipient_agent: Option<str>
+    pub kind: str
+    pub body: str
+    pub created_at_ns: i64
+}
+
 /// Linear single-owner SQLite store for AI Room state, revisions, leases, budgets, and FTS5 history.
 pub linear struct RoomStore {
     priv db: bsqlite.Database
     priv path: str
 }
 
+pub const MAX_ROOM_MESSAGE_BYTES: u64 = 16_384
+pub const MAX_IDENTIFIER_BYTES: u64 = 128
+pub const MAX_EXTRACTED_MENTIONS: u64 = 64
+priv const MAX_ROOM_ID_BYTES: u64 = 256
 priv const DEFAULT_BUSY_TIMEOUT_NS: i64 = 5_000_000_000
 priv const MAX_FTS_TERMS: u64 = 32
 priv const MAX_HISTORY_LIMIT: u64 = 1_000
+priv const ROOM_MESSAGES_SCAN_BATCH: i64 = 256
 
 priv struct SchemaMigration {
     version: i64
@@ -228,6 +255,14 @@ priv fn build_migrations() -> Vec<SchemaMigration> {
             name: "0003_solve_card_state",
             stmts: [
                 "CREATE TABLE IF NOT EXISTS solve_card_state (card_id TEXT PRIMARY KEY REFERENCES solve_cards(id) ON DELETE CASCADE, state_json TEXT NOT NULL, updated_at_ns INTEGER NOT NULL)",
+            ],
+        },
+        SchemaMigration {
+            version: 4,
+            name: "0004_room_messages",
+            stmts: [
+                "CREATE TABLE IF NOT EXISTS room_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE, card_id TEXT REFERENCES solve_cards(id) ON DELETE SET NULL, author_agent TEXT NOT NULL, recipient_agent TEXT, kind TEXT NOT NULL DEFAULT 'chat', body TEXT NOT NULL, created_at_ns INTEGER NOT NULL)",
+                "CREATE INDEX IF NOT EXISTS idx_room_messages_room_id ON room_messages(room_id, id)",
             ],
         },
     ]
@@ -1525,6 +1560,59 @@ pub fn RoomStore.release_file_lease(
     changed > 0
 }
 
+priv fn release_leases_for_card_in_tx(
+    mut tx: bsqlite.Database,
+    room_id: str,
+    card_id: str,
+    now_ns: i64,
+) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    verify_card_belongs_to_room(mut tx, card_id, room_id, "release_leases_for_card")?
+    let _ = exec_stmt(
+        mut tx,
+        "DELETE FROM file_leases WHERE room_id = ?1 AND card_id = ?2 AND expires_at_ns <= ?3",
+        [
+            bsqlite.OwnedVal.text(room_id),
+            bsqlite.OwnedVal.text(card_id),
+            bsqlite.OwnedVal.Int(now_ns),
+        ],
+        "purge expired card leases",
+    )?
+    let released = exec_stmt(
+        mut tx,
+        "DELETE FROM file_leases WHERE room_id = ?1 AND card_id = ?2",
+        [
+            bsqlite.OwnedVal.text(room_id),
+            bsqlite.OwnedVal.text(card_id),
+        ],
+        "release active card leases",
+    )?
+    if released > 0 { released.to_u64() } else { 0 }
+}
+
+/// Releases all active file leases bound to `card_id` within `room_id`, rejecting cross-room cards.
+/// Joins an enclosing transaction when already active, or opens an atomic `BEGIN IMMEDIATE` tx.
+/// Returns the number of active (non-expired) leases deleted.
+pub fn RoomStore.release_leases_for_card(
+    mut store: RoomStore,
+    room_id: str,
+    card_id: str,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if room_id.trim().is_empty() || room_id.len() > MAX_ROOM_ID_BYTES || has_nul_byte(room_id)
+        || card_id.trim().is_empty() || has_nul_byte(card_id)
+    {
+        fail StoreError.InvalidInput { detail: "room_id and card_id must be non-empty without NUL bytes" }
+    }
+    let now_ns = sync_clock(mut store.db)
+    if store.db.is_in_transaction() {
+        return release_leases_for_card_in_tx(mut store.db, room_id, card_id, now_ns)?
+    }
+    run_tx(mut store.db, "release_leases_for_card") { mut tx =>
+        try {
+            release_leases_for_card_in_tx(mut tx, room_id, card_id, now_ns)?
+        }
+    }?
+}
+
 pub fn RoomStore.list_active_leases(
     mut store: RoomStore,
     room_id: str,
@@ -1699,6 +1787,453 @@ pub fn RoomStore.search_history(
             created_at_ns: cell_i64(row.view_of(), 7, "search_history")?,
             rank_score: cell_f64(row.view_of(), 8, "search_history")?,
         })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Room Chat Messages & Exact `@mention` Tokenization (Migration v4)
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_message_kind(kind: str) -> bool {
+    kind == "chat" || kind == "handoff" || kind == "review" || kind == "system"
+}
+
+priv fn is_mention_start_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_mention_body_byte(b: u8) -> bool {
+    is_mention_start_byte(b) || b == '-' || b == '.'
+}
+
+/// Extracts unique `@handle` tokens in first-appearance order without false substring matches
+/// or email-address matches (e.g. `user@agent.com` is ignored; `@agent-10` does not match `agent-1`).
+/// Strictly linear-bounded: handles > `MAX_IDENTIFIER_BYTES` are skipped and at most
+/// `MAX_EXTRACTED_MENTIONS` unique handles are collected.
+pub fn extract_mentions(body: str) -> Vec<str> {
+    let bs: [u8] = body
+    let n = bs.len()
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < n && out.len() < MAX_EXTRACTED_MENTIONS {
+        if bs[i] == '@' {
+            let boundary_ok = if i == 0 {
+                true
+            } else {
+                let prev = bs[i - 1]
+                !is_mention_body_byte(prev) && prev != '@'
+            }
+            if boundary_ok && i + 1 < n && is_mention_start_byte(bs[i + 1]) {
+                let start = i + 1
+                let end = start + 1
+                while end < n && is_mention_body_byte(bs[end]) {
+                    end += 1
+                }
+                while end > start && bs[end - 1] == '.' {
+                    end -= 1
+                }
+                let handle_len = end - start
+                if handle_len > 0 && handle_len <= MAX_IDENTIFIER_BYTES {
+                    let handle_view: view str = body[start..end]
+                    let handle = handle_view.to_owned()
+                    if !out.contains(handle) {
+                        out.push(move handle)
+                    }
+                }
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Linear-time zero-allocation check for an exact `@<agent>` token in `body`.
+priv fn body_mentions_agent(body: str, agent: str) -> bool {
+    let target_len = agent.len()
+    if target_len == 0 || target_len > MAX_IDENTIFIER_BYTES {
+        return false
+    }
+    let bs: [u8] = body
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == '@' {
+            let boundary_ok = if i == 0 {
+                true
+            } else {
+                let prev = bs[i - 1]
+                !is_mention_body_byte(prev) && prev != '@'
+            }
+            if boundary_ok && i + 1 < n && is_mention_start_byte(bs[i + 1]) {
+                let start = i + 1
+                let end = start + 1
+                while end < n && is_mention_body_byte(bs[end]) {
+                    end += 1
+                }
+                while end > start && bs[end - 1] == '.' {
+                    end -= 1
+                }
+                if end - start == target_len {
+                    let handle_view: view str = body[start..end]
+                    if handle_view == agent {
+                        return true
+                    }
+                }
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn decode_room_message_row(row: [bsqlite.OwnedVal]) -> RoomMessageRecord fails { StoreError } {
+    RoomMessageRecord {
+        id: cell_i64(row, 0, "room_messages")?,
+        room_id: cell_str(row, 1, "room_messages")?,
+        card_id: cell_opt_str(row, 2, "room_messages")?,
+        author_agent: cell_str(row, 3, "room_messages")?,
+        recipient_agent: cell_opt_str(row, 4, "room_messages")?,
+        kind: cell_str(row, 5, "room_messages")?,
+        body: cell_str(row, 6, "room_messages")?,
+        created_at_ns: cell_i64(row, 7, "room_messages")?,
+    }
+}
+
+priv fn format_cancel_system_body(card_id: str, reason: Option<str>, released_leases: u64) -> str {
+    let raw = match reason {
+        .Some(r) => {
+            let trimmed = r.trim()
+            if trimmed.is_empty() {
+                "Card $card_id cancelled (released $released_leases active lease(s))."
+            } else {
+                "Card $card_id cancelled: $trimmed (released $released_leases active lease(s))."
+            }
+        }
+        .None => "Card $card_id cancelled (released $released_leases active lease(s))."
+    }
+    if raw.len() <= MAX_ROOM_MESSAGE_BYTES {
+        raw
+    } else {
+        let cut = raw.floor_char_boundary(MAX_ROOM_MESSAGE_BYTES)
+        let head_view: view str = raw[0..cut]
+        head_view.to_owned()
+    }
+}
+
+/// Atomically cancels `card_id` in `room_id` inside one `BEGIN IMMEDIATE` transaction:
+/// verifies cross-room ownership, updates `solve_cards.status = 'cancelled'`, upserts
+/// `solve_card_state`, purges expired & deletes active `file_leases`, and appends a `"system"`
+/// notice into `room_messages`. Returns `(released_active_leases, system_message_id)`.
+pub fn RoomStore.cancel_card_atomic(
+    mut store: RoomStore,
+    room_id: str,
+    card_id: str,
+    state_json: str,
+    reason: Option<str>,
+) -> (u64, i64) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if room_id.trim().is_empty() || room_id.len() > MAX_ROOM_ID_BYTES || has_nul_byte(room_id) {
+        fail StoreError.InvalidInput { detail: "room_id must be bounded non-empty without NUL bytes" }
+    }
+    if card_id.trim().is_empty() || has_nul_byte(card_id) {
+        fail StoreError.InvalidInput { detail: "card_id must be non-empty without NUL bytes" }
+    }
+    if state_json.trim().is_empty() || has_nul_byte(state_json) {
+        fail StoreError.InvalidInput { detail: "state_json must be non-empty without NUL bytes" }
+    }
+    if reason is .Some(r) && has_nul_byte(r) {
+        fail StoreError.InvalidInput { detail: "cancel reason must not contain NUL bytes" }
+    }
+    let now_ns = sync_clock(mut store.db)
+    let _ = exec_stmt(mut store.db, "BEGIN IMMEDIATE", [], "cancel_card_atomic begin")?
+    let body_res = try {
+        verify_card_belongs_to_room(mut store.db, card_id, room_id, "cancel_card_atomic")?
+        let changed = exec_stmt(
+            mut store.db,
+            "UPDATE solve_cards SET status = 'cancelled', updated_at_ns = ?1 WHERE id = ?2 AND room_id = ?3",
+            [
+                bsqlite.OwnedVal.Int(now_ns),
+                bsqlite.OwnedVal.text(card_id),
+                bsqlite.OwnedVal.text(room_id),
+            ],
+            "cancel solve_card",
+        )?
+        if changed == 0 {
+            fail StoreError.NotFound { entity: "solve_card", id: card_id.clone() }
+        }
+        let _ = exec_stmt(
+            mut store.db,
+            "INSERT INTO solve_card_state(card_id, state_json, updated_at_ns) VALUES (?1, ?2, ?3) ON CONFLICT(card_id) DO UPDATE SET state_json = excluded.state_json, updated_at_ns = excluded.updated_at_ns",
+            [
+                bsqlite.OwnedVal.text(card_id),
+                bsqlite.OwnedVal.text(state_json),
+                bsqlite.OwnedVal.Int(now_ns),
+            ],
+            "upsert cancelled card state",
+        )?
+        let released = store.release_leases_for_card(room_id, card_id)?
+        let sys_body = format_cancel_system_body(card_id, reason, released)
+        let _ = exec_stmt(
+            mut store.db,
+            "INSERT INTO room_messages(room_id, card_id, author_agent, recipient_agent, kind, body, created_at_ns) VALUES (?1, ?2, 'system', NULL, 'system', ?3, ?4)",
+            [
+                bsqlite.OwnedVal.text(room_id),
+                bsqlite.OwnedVal.text(card_id),
+                bsqlite.OwnedVal.text(sys_body),
+                bsqlite.OwnedVal.Int(now_ns),
+            ],
+            "insert cancel system message",
+        )?
+        let msg_id = store.db.last_insert_rowid()
+        (released, msg_id)
+    }
+    match body_res {
+        .Ok(pair) => {
+            let commit_res = try exec_stmt(mut store.db, "COMMIT", [], "cancel_card_atomic commit")
+            match commit_res {
+                .Ok(_) => pair
+                .Err(e) => {
+                    if store.db.is_in_transaction() {
+                        let rb = try exec_stmt(mut store.db, "ROLLBACK", [], "cancel_card_atomic rollback")
+                        if rb is .Err(rb_err) {
+                            fail StoreError.SqliteError { detail: "cancel_card_atomic commit failed ($e); rollback failed ($rb_err)" }
+                        }
+                    }
+                    fail e
+                }
+            }
+        }
+        .Err(e) => {
+            if store.db.is_in_transaction() {
+                let rb = try exec_stmt(mut store.db, "ROLLBACK", [], "cancel_card_atomic rollback")
+                if rb is .Err(rb_err) {
+                    fail StoreError.SqliteError { detail: "cancel_card_atomic failed ($e); rollback failed ($rb_err)" }
+                }
+            }
+            fail e
+        }
+    }
+}
+
+/// Persists a validated room message into `room_messages` (migration v4).
+pub fn RoomStore.post_message(
+    mut store: RoomStore,
+    msg: NewRoomMessage,
+) -> RoomMessageRecord needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if msg.room_id.trim().is_empty() || msg.room_id.len() > MAX_ROOM_ID_BYTES || has_nul_byte(msg.room_id) {
+        fail StoreError.InvalidInput { detail: "room_id must be bounded non-empty without NUL bytes" }
+    }
+    if msg.author_agent.trim().is_empty() || msg.author_agent.len() > MAX_IDENTIFIER_BYTES || has_nul_byte(msg.author_agent) {
+        fail StoreError.InvalidInput { detail: "author_agent must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes" }
+    }
+    if msg.body.trim().is_empty() || has_nul_byte(msg.body) {
+        fail StoreError.InvalidInput { detail: "message body must be non-empty without NUL bytes" }
+    }
+    if msg.body.len() > MAX_ROOM_MESSAGE_BYTES {
+        fail StoreError.InvalidInput { detail: "message body exceeds maximum size of $MAX_ROOM_MESSAGE_BYTES bytes" }
+    }
+    if !is_valid_message_kind(msg.kind) {
+        fail StoreError.InvalidInput { detail: "message kind must be one of chat, handoff, review, system" }
+    }
+    if msg.recipient_agent is .Some(r) {
+        if r.trim().is_empty() || r.len() > MAX_IDENTIFIER_BYTES || has_nul_byte(r) {
+            fail StoreError.InvalidInput { detail: "recipient_agent must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes" }
+        }
+    }
+    if msg.card_id is .Some(cid) {
+        if cid.trim().is_empty() || cid.len() > MAX_IDENTIFIER_BYTES || has_nul_byte(cid) {
+            fail StoreError.InvalidInput { detail: "card_id must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes" }
+        }
+    }
+
+    let now_ns = sync_clock(mut store.db)
+    run_tx(mut store.db, "post_message") { mut tx =>
+        try {
+            if msg.card_id is .Some(cid) {
+                verify_card_belongs_to_room(mut tx, cid, msg.room_id, "post_message")?
+            }
+            let card_val = match msg.card_id {
+                .Some(cid) => bsqlite.OwnedVal.text(cid)
+                .None => bsqlite.OwnedVal.Null
+            }
+            let recip_val = match msg.recipient_agent {
+                .Some(r) => bsqlite.OwnedVal.text(r)
+                .None => bsqlite.OwnedVal.Null
+            }
+            let _ = exec_stmt(
+                mut tx,
+                "INSERT INTO room_messages(room_id, card_id, author_agent, recipient_agent, kind, body, created_at_ns) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                [
+                    bsqlite.OwnedVal.text(msg.room_id),
+                    card_val,
+                    bsqlite.OwnedVal.text(msg.author_agent),
+                    recip_val,
+                    bsqlite.OwnedVal.text(msg.kind),
+                    bsqlite.OwnedVal.text(msg.body),
+                    bsqlite.OwnedVal.Int(now_ns),
+                ],
+                "insert room_message",
+            )?
+            let id = tx.last_insert_rowid()
+            RoomMessageRecord {
+                id,
+                room_id: msg.room_id.clone(),
+                card_id: msg.card_id.clone(),
+                author_agent: msg.author_agent.clone(),
+                recipient_agent: msg.recipient_agent.clone(),
+                kind: msg.kind.clone(),
+                body: msg.body.clone(),
+                created_at_ns: now_ns,
+            }
+        }
+    }?
+}
+
+/// Reads room messages after cursor `after_id` in ascending `id` order, with optional `card_id`
+/// and exact `only_for_agent` (`recipient_agent == agent` or exact `@<agent>` body token) filters.
+pub fn RoomStore.list_messages_since(
+    mut store: RoomStore,
+    room_id: str,
+    after_id: i64,
+    limit: u64,
+    card_id: Option<str>,
+    only_for_agent: Option<str>,
+) -> Vec<RoomMessageRecord> needs { std.sys.Fs } fails { StoreError } {
+    if room_id.trim().is_empty() || room_id.len() > MAX_ROOM_ID_BYTES || has_nul_byte(room_id) {
+        fail StoreError.InvalidInput { detail: "room_id must be bounded non-empty without NUL bytes" }
+    }
+    if card_id is .Some(cid) {
+        if cid.trim().is_empty() || cid.len() > MAX_IDENTIFIER_BYTES || has_nul_byte(cid) {
+            fail StoreError.InvalidInput { detail: "card_id must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes" }
+        }
+    }
+    if only_for_agent is .Some(ag) {
+        if ag.trim().is_empty() || ag.len() > MAX_IDENTIFIER_BYTES || has_nul_byte(ag) {
+            fail StoreError.InvalidInput { detail: "only_for_agent must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes" }
+        }
+    }
+    if limit == 0 {
+        return []
+    }
+    let bounded_limit = if limit > MAX_HISTORY_LIMIT { MAX_HISTORY_LIMIT } else { limit }
+
+    match only_for_agent {
+        .None => {
+            let rows = match card_id {
+                .Some(cid) => query_rows(
+                    mut store.db,
+                    "SELECT id, room_id, card_id, author_agent, recipient_agent, kind, body, created_at_ns FROM room_messages WHERE room_id = ?1 AND id > ?2 AND card_id = ?3 ORDER BY id ASC LIMIT ?4",
+                    [
+                        bsqlite.OwnedVal.text(room_id),
+                        bsqlite.OwnedVal.Int(after_id),
+                        bsqlite.OwnedVal.text(cid),
+                        bsqlite.OwnedVal.Int(bounded_limit.to_i64()),
+                    ],
+                    "list_messages_since",
+                )?
+                .None => query_rows(
+                    mut store.db,
+                    "SELECT id, room_id, card_id, author_agent, recipient_agent, kind, body, created_at_ns FROM room_messages WHERE room_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3",
+                    [
+                        bsqlite.OwnedVal.text(room_id),
+                        bsqlite.OwnedVal.Int(after_id),
+                        bsqlite.OwnedVal.Int(bounded_limit.to_i64()),
+                    ],
+                    "list_messages_since",
+                )?
+            }
+            let out: Vec<RoomMessageRecord> = Vec.with_capacity(rows.len())
+            for row in rows {
+                out.push(decode_room_message_row(row.view_of())?)
+            }
+            out
+        }
+        .Some(target_agent) => {
+            let out: Vec<RoomMessageRecord> = []
+            let cur_after = after_id
+            loop {
+                if out.len() >= bounded_limit {
+                    break
+                }
+                let rows = match card_id {
+                    .Some(cid) => query_rows(
+                        mut store.db,
+                        "SELECT id, room_id, card_id, author_agent, recipient_agent, kind, body, created_at_ns FROM room_messages WHERE room_id = ?1 AND id > ?2 AND card_id = ?3 ORDER BY id ASC LIMIT ?4",
+                        [
+                            bsqlite.OwnedVal.text(room_id),
+                            bsqlite.OwnedVal.Int(cur_after),
+                            bsqlite.OwnedVal.text(cid),
+                            bsqlite.OwnedVal.Int(ROOM_MESSAGES_SCAN_BATCH),
+                        ],
+                        "list_messages_since",
+                    )?
+                    .None => query_rows(
+                        mut store.db,
+                        "SELECT id, room_id, card_id, author_agent, recipient_agent, kind, body, created_at_ns FROM room_messages WHERE room_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3",
+                        [
+                            bsqlite.OwnedVal.text(room_id),
+                            bsqlite.OwnedVal.Int(cur_after),
+                            bsqlite.OwnedVal.Int(ROOM_MESSAGES_SCAN_BATCH),
+                        ],
+                        "list_messages_since",
+                    )?
+                }
+                if rows.is_empty() {
+                    break
+                }
+                let batch_count = rows.len()
+                for row in rows {
+                    let rec = decode_room_message_row(row.view_of())?
+                    cur_after = rec.id
+                    let direct = rec.recipient_agent == .Some(target_agent.clone())
+                    if direct || body_mentions_agent(rec.body, target_agent) {
+                        out.push(move rec)
+                        if out.len() >= bounded_limit {
+                            break
+                        }
+                    }
+                }
+                if batch_count < ROOM_MESSAGES_SCAN_BATCH.to_u64() {
+                    break
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Returns up to `limit` newest messages in `room_id`, ordered chronologically (ascending `id`),
+/// so bounded live UI feeds never stall behind older history.
+pub fn RoomStore.list_recent_messages(
+    mut store: RoomStore,
+    room_id: str,
+    limit: u64,
+) -> Vec<RoomMessageRecord> needs { std.sys.Fs } fails { StoreError } {
+    if room_id.trim().is_empty() || room_id.len() > MAX_ROOM_ID_BYTES || has_nul_byte(room_id) {
+        fail StoreError.InvalidInput { detail: "room_id must be bounded non-empty without NUL bytes" }
+    }
+    if limit == 0 {
+        return []
+    }
+    let bounded_limit = if limit > MAX_HISTORY_LIMIT { MAX_HISTORY_LIMIT } else { limit }
+    let rows = query_rows(
+        mut store.db,
+        "SELECT id, room_id, card_id, author_agent, recipient_agent, kind, body, created_at_ns FROM room_messages WHERE room_id = ?1 ORDER BY id DESC LIMIT ?2",
+        [
+            bsqlite.OwnedVal.text(room_id),
+            bsqlite.OwnedVal.Int(bounded_limit.to_i64()),
+        ],
+        "list_recent_messages",
+    )?
+    let out: Vec<RoomMessageRecord> = Vec.with_capacity(rows.len())
+    let idx = rows.len()
+    while idx > 0 {
+        idx -= 1
+        out.push(decode_room_message_row(rows[idx].view_of())?)
     }
     out
 }

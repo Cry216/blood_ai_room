@@ -6,14 +6,17 @@ priv fn empty_orchestrator() -> OrchestratorState {
             repo_name: "sample", branch: "main", commit_oid: "abcdef0123456789", short_commit: "abcdef01",
             files: [LoadedFile { path: "sample.blood", blob_oid: "a", lines: [NumberedLine { line_no: 1, text: "pub fn main() { }" }] }],
         },
-        snapshot: RoomUiSnapshot { cards: [], leases: [], ledger: BudgetLedger {}, history: [] },
-        repo_path: ".", mode_label: "LOCAL DB", search: tui.TextInputState.single_line(),
+        snapshot: RoomUiSnapshot { cards: [], leases: [], ledger: BudgetLedger {}, history: [], messages: [] },
+        repo_path: ".", mode_label: "LOCAL DB",
+        search: tui.TextInputState.single_line(),
+        chat_input: tui.TextInputState.single_line(),
+        card_goal_input: tui.TextInputState.single_line(),
     }
 }
 
-test "four-tab orchestrator renders empty room at small and wide viewports" {
+test "five-tab orchestrator renders empty room at small and wide viewports" {
     let state = empty_orchestrator()
-    for tab in 0..4u64 {
+    for tab in 0..5u64 {
         state.tab = tab
         for size in [(80u16, 8u16), (80u16, 10u16), (120u16, 30u16), (160u16, 40u16)] {
             let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
@@ -383,5 +386,385 @@ test "card list window includes selected at max_rows and scroll clamps past EOF 
         let _ = diff_app.draw { mut v => draw_orchestrator(state, mut v) }
         assert diff_app.contains("Commit diff") && diff_app.contains(" | ")
         assert !diff_app.contains("\x1b")
+    }
+}
+
+test "5:Chat tab sends orchestrator message, sanitizes escapes, scrolls with clamp, and updates live from MCP" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let tmp = std.r#test.TempDir.with_prefix("room_ui_chat_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_dir = create_sample_fixture_repo(tmp.path())?
+        let db_path = std.path.join(tmp.path(), "chat.db")
+
+        let state_mutex = open_mcp_http_state(db_path, repo_dir)?
+        let state = std.sync.Shared.new_mutex<McpHttpState>(std.sync.Mutex.into_inner<McpHttpState>(move state_mutex))
+        defer close_live_state(move state)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let ch = std.sync.Channel.new<OrchestratorMsg>(16)
+        defer std.sync.Channel.release(ch)
+        let sink = std.sync.Channel.sink(ch)
+        defer release_live_sink(move sink)
+        let secret = "chat-live-secret"
+        let cfg = McpHttpConfig { bearer_token: .Some(std.Redacted.new<str>(secret.clone())), max_body_bytes: MAX_MCP_MESSAGE_BYTES, max_sessions: MAX_HTTP_SESSIONS }
+
+        provide { McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
+            let ui_state = std.sync.Shared.with_mutex<McpHttpState, OrchestratorState>(state) { mut server =>
+                new_orchestrator(repo_dir, "HUB LIVE 127.0.0.1:8300 auth=bearer", mut server.hub.store)?
+            }
+            // Switch to Tab 5:Chat via key '5'
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                handle_live_orchestrator_key(mut ui_state, terminal.Event.Key { code: '5', mods: 0, kind: terminal.KEY_PRESS }, mut server.hub)
+            }
+            assert ui_state.tab == 4
+
+            // Press 'm', then Enter with empty input -> MUST NOT post a message
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                handle_live_orchestrator_key(mut ui_state, terminal.Event.Key { code: 'm', mods: 0, kind: terminal.KEY_PRESS }, mut server.hub)
+            }
+            assert ui_state.composing_chat
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                handle_live_orchestrator_key(mut ui_state, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, mut server.hub)
+            }
+            assert !ui_state.composing_chat
+            assert ui_state.snapshot.messages.is_empty()
+
+            // Press 'm', type message mentioning @dev-1, press Enter -> posts as "orchestrator"
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                handle_live_orchestrator_key(mut ui_state, terminal.Event.Key { code: 'm', mods: 0, kind: terminal.KEY_PRESS }, mut server.hub)
+            }
+            ui_state.chat_input.set_text("@dev-1 inspect budget guard")
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                handle_live_orchestrator_key(mut ui_state, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, mut server.hub)
+            }
+            assert ui_state.snapshot.messages.len() == 1
+            assert ui_state.snapshot.messages[0].author_agent == "orchestrator"
+            assert ui_state.snapshot.messages[0].recipient_agent == .Some("dev-1")
+
+            // External agent posts a message with ANSI escape bytes via MCP room_post -> Refresh arrives via WakeChannel
+            let post_call = mcp_test_modern_tool_call("1", "room_post", r#"{"author":"dev-1","body":"Ack @orchestrator \u001b[31mRED\u001b]2;pwn\u0007 done"}"#)
+            let resp = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", post_call, secret, "", "")?)?
+            assert resp.status == 200
+            assert ch.try_recv() is .Ok(.Refresh)
+
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                update_live_orchestrator(mut ui_state, .Refresh, mut server.hub)
+            }
+            assert ui_state.snapshot.messages.len() == 2
+
+            // Render Tab 5 on 80x10, 120x30, 160x40 and verify sanitization + zero layout/focus/frame issues
+            for size in [(80u16, 10u16), (120u16, 30u16), (160u16, 40u16)] {
+                let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
+                let _ = app.draw { mut v => draw_orchestrator(ui_state, mut v) }
+                assert !app.contains("\x1b") && !app.contains("\x07")
+                if size.0 >= 120u16 && size.1 >= 30u16 {
+                    assert app.contains("orchestrator -> @dev-1 (chat):")
+                    assert app.contains("dev-1 -> @orchestrator (chat):")
+                    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+                    assert tui.audit_focus(app.rt).is_empty()
+                    assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+                }
+            }
+
+            // Scroll j/k and d/u clamp cleanly
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                handle_live_orchestrator_key(mut ui_state, terminal.Event.Key { code: 'd', mods: 0, kind: terminal.KEY_PRESS }, mut server.hub)
+            }
+            assert ui_state.scroll == 1
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                handle_live_orchestrator_key(mut ui_state, terminal.Event.Key { code: 'k', mods: 0, kind: terminal.KEY_PRESS }, mut server.hub)
+            }
+            assert ui_state.scroll == 0
+        }
+    }
+}
+
+test "1:/solve n (new card), x (cancel with confirm + lease release + hub sync), and g (jump to citation highlight)" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let tmp = std.r#test.TempDir.with_prefix("room_ui_nxg_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        set_repo_head(fx.repo_dir, fx.commit1_oid)?
+        let db_path = std.path.join(tmp.path(), "nxg.db")
+
+        let state_mutex = open_mcp_http_state(db_path, fx.repo_dir)?
+        let state = std.sync.Shared.new_mutex<McpHttpState>(std.sync.Mutex.into_inner<McpHttpState>(move state_mutex))
+        defer close_live_state(move state)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let ch = std.sync.Channel.new<OrchestratorMsg>(16)
+        defer std.sync.Channel.release(ch)
+        let sink = std.sync.Channel.sink(ch)
+        defer release_live_sink(move sink)
+        let secret = "nxg-live-secret"
+        let cfg = McpHttpConfig { bearer_token: .Some(std.Redacted.new<str>(secret.clone())), max_body_bytes: MAX_MCP_MESSAGE_BYTES, max_sessions: MAX_HTTP_SESSIONS }
+
+        provide { McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
+            let ui_state = std.sync.Shared.with_mutex<McpHttpState, OrchestratorState>(state) { mut server =>
+                new_orchestrator(fx.repo_dir, "HUB LIVE 127.0.0.1:8300 auth=bearer", mut server.hub.store)?
+            }
+            // Select src/budget.txt in screen state so `n` scopes the new card to src/budget.txt
+            for i in 0..ui_state.screen.files.len() {
+                if ui_state.screen.files[i].path == "src/budget.txt" {
+                    ui_state.screen.selected_index = i
+                }
+            }
+
+            // 1. Press 'n' on Tab 1:/solve -> draw inline composer (audit clean) -> Enter creates card & syncs hub.cards
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                handle_live_orchestrator_key(mut ui_state, terminal.Event.Key { code: 'n', mods: 0, kind: terminal.KEY_PRESS }, mut server.hub)
+            }
+            assert ui_state.creating_card
+            let comp_app = tui.TestApp.new<OrchestratorMsg>(120, 30)
+            let _ = comp_app.draw { mut v => draw_orchestrator(ui_state, mut v) }
+            assert tui.lint_layout(comp_app.rt.view.decl, comp_app.rt.laid).is_empty()
+            assert tui.audit_focus(comp_app.rt).is_empty()
+            assert tui.audit_frame(comp_app.rt.view.decl, comp_app.rt.laid, comp_app.rt.grid).is_empty()
+
+            ui_state.card_goal_input.set_text("Audit call budget via TUI")
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                handle_live_orchestrator_key(mut ui_state, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, mut server.hub)
+            }
+            assert !ui_state.creating_card
+            assert ui_state.snapshot.cards.len() == 1
+            let created_id = ui_state.snapshot.cards[0].card.id.clone()
+            assert ui_state.snapshot.cards[0].card.base_commit_oid == fx.commit1_oid
+
+            // Connected MCP agent MUST immediately be able to acquire a lease and submit on the TUI-created card (proving hub.cards sync!)
+            let la_call = mcp_test_modern_tool_call("1", "lease_acquire", "{\"card_id\":\"$created_id\",\"path\":\"src/budget.txt\",\"agent\":\"dev-a\",\"ttl_ms\":60000}")
+            let r_la = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", la_call, secret, "", "")?)?
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(r_la.bytes())?)?)
+
+            let sub_call = mcp_test_modern_tool_call("2", "solve_submit", "{\"card_id\":\"$created_id\",\"author\":\"dev-a\",\"summary\":\"Verified lines 9-12\",\"citations\":[{\"path\":\"src/budget.txt\",\"start_line\":9,\"end_line\":12,\"quote\":\"if calls_used >= max_calls:\"}]}")
+            let r_sub = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", sub_call, secret, "", "")?)?
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(r_sub.bytes())?)?)
+
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                update_live_orchestrator(mut ui_state, .Refresh, mut server.hub)
+            }
+            assert ui_state.snapshot.cards[0].citations.len() == 1
+            assert ui_state.snapshot.leases.len() == 1
+
+            // 2. Press 'g' (Jump to Citation) -> switches to 2:Evidence, selects src/budget.txt, scrolls to 8 (line 9), highlights 9..=12
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                handle_live_orchestrator_key(mut ui_state, terminal.Event.Key { code: 'g', mods: 0, kind: terminal.KEY_PRESS }, mut server.hub)
+            }
+            assert ui_state.tab == 1
+            assert ui_state.screen.files[ui_state.screen.selected_index].path == "src/budget.txt"
+            assert ui_state.scroll == 8
+            assert ui_state.highlight_path == "src/budget.txt" && ui_state.highlight_start == 9 && ui_state.highlight_end == 12
+
+            let ev_app = tui.TestApp.new<OrchestratorMsg>(120, 30)
+            let _ = ev_app.draw { mut v => draw_orchestrator(ui_state, mut v) }
+            assert ev_app.contains(">> 9 | ") && ev_app.contains(">> 12 | ")
+            assert tui.lint_layout(ev_app.rt.view.decl, ev_app.rt.laid).is_empty()
+            assert tui.audit_focus(ev_app.rt).is_empty()
+            assert tui.audit_frame(ev_app.rt.view.decl, ev_app.rt.laid, ev_app.rt.grid).is_empty()
+
+            // Changing file on 2:Evidence clears citation highlight
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                handle_live_orchestrator_key(mut ui_state, terminal.Event.Key { code: 'k', mods: 0, kind: terminal.KEY_PRESS }, mut server.hub)
+            }
+            assert ui_state.highlight_path.is_empty() && ui_state.highlight_start == 0 && ui_state.highlight_end == 0
+
+            // 3. Switch back to 1:/solve, press 'x' -> opens confirm_dialog -> CancelConfirm cancels card, frees lease, syncs hub.cards
+            ui_state.tab = 0
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                handle_live_orchestrator_key(mut ui_state, terminal.Event.Key { code: 'x', mods: 0, kind: terminal.KEY_PRESS }, mut server.hub)
+            }
+            assert ui_state.confirming_cancel
+            let dlg_app = tui.TestApp.new<OrchestratorMsg>(120, 30)
+            let _ = dlg_app.draw { mut v => draw_orchestrator(ui_state, mut v) }
+            assert dlg_app.contains("Cancel /solve card")
+            assert tui.lint_layout(dlg_app.rt.view.decl, dlg_app.rt.laid).is_empty()
+            assert tui.audit_focus(dlg_app.rt).is_empty()
+            assert tui.audit_frame(dlg_app.rt.view.decl, dlg_app.rt.laid, dlg_app.rt.grid).is_empty()
+
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                update_live_orchestrator(mut ui_state, .CancelConfirm, mut server.hub)
+            }
+            assert !ui_state.confirming_cancel
+            assert ui_state.snapshot.cards[0].card.status == "cancelled"
+            assert ui_state.snapshot.leases.is_empty()
+            assert !ui_state.snapshot.messages.is_empty()
+
+            // Verify McpHub.cards is synchronously updated to .Cancelled (MCP review/cancel fail on terminal card!)
+            let cached_cancelled = std.sync.Shared.with_mutex<McpHttpState, bool>(state) { mut server =>
+                if server.hub.cards.get_cloned_str(created_id) is .Some(c) {
+                    c.status == .Cancelled
+                } else {
+                    false
+                }
+            }
+            assert cached_cancelled
+            let rev_after = mcp_test_modern_tool_call("3", "solve_review", "{\"card_id\":\"$created_id\",\"reviewer\":\"rev-b\",\"action\":\"begin\"}")
+            let r_rev = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", rev_after, secret, "", "")?)?
+            let rev_val = mcp_test_result_val(jsonrpc.parse_response_bytes(r_rev.bytes())?)?
+            assert mcp_test_is_tool_error(rev_val)
+            assert mcp_test_first_text(rev_val).contains("TerminalState")
+
+            let cancel_mcp = mcp_test_modern_tool_call("4", "solve_cancel", "{\"card_id\":\"$created_id\"}")
+            let r_can = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", cancel_mcp, secret, "", "")?)?
+            let can_val = mcp_test_result_val(jsonrpc.parse_response_bytes(r_can.bytes())?)?
+            assert mcp_test_is_tool_error(can_val)
+            assert mcp_test_first_text(can_val).contains("TerminalState")
+
+            // Pressing 'x' again on now-terminal card MUST NOT open confirm_dialog
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                handle_live_orchestrator_key(mut ui_state, terminal.Event.Key { code: 'x', mods: 0, kind: terminal.KEY_PRESS }, mut server.hub)
+            }
+            assert !ui_state.confirming_cancel
+            assert ui_state.toast == "Terminal card cannot be cancelled"
+        }
+    }
+}
+
+test "hub-tui port 0 binds real ephemeral port before OrchestratorState header and serves live health" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("room_ui_port0_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_dir = create_sample_fixture_repo(tmp.path())?
+        let db_path = std.path.join(tmp.path(), "port0.db")
+
+        let (listener, bound_port) = bind_live_mcp_listener(0)?
+        let listener_ch = std.sync.Channel.new<std.os.Fd>(1)
+        defer close_listener_channel(move listener_ch)
+        match listener_ch.try_send(move listener) {
+            .Ok(()) => ()
+            .Err(.Full { item: fd }) | .Err(.Closed { item: fd }) => {
+                std.sys.Net.close_quiet(move fd)
+                assert false
+            }
+        }
+        assert bound_port > 0
+        let label = hub_mode_label(bound_port, true)
+        assert label == "HUB LIVE 127.0.0.1:$bound_port auth=bearer"
+        assert !label.contains(":0 ")
+
+        let state_mutex = open_mcp_http_state(db_path, repo_dir)?
+        let state = std.sync.Shared.new_mutex<McpHttpState>(std.sync.Mutex.into_inner<McpHttpState>(move state_mutex))
+        defer close_live_state(move state)
+
+        let ui_state = std.sync.Shared.with_mutex<McpHttpState, OrchestratorState>(state) { mut server =>
+            new_orchestrator(repo_dir, label, mut server.hub.store)?
+        }
+        let app = tui.TestApp.new<OrchestratorMsg>(120, 30)
+        let _ = app.draw { mut v => draw_orchestrator(ui_state, mut v) }
+        assert app.contains("HUB LIVE 127.0.0.1:$bound_port auth=bearer")
+
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let ch = std.sync.Channel.new<OrchestratorMsg>(16)
+        defer std.sync.Channel.release(ch)
+        let sink = std.sync.Channel.sink(ch)
+        defer release_live_sink(move sink)
+        let stop = std.sync.Atomic.new<bool>(false)
+        let cfg = McpHttpConfig { bearer_token: .Some(std.Redacted.new<str>("port0-tok")), max_body_bytes: MAX_MCP_MESSAGE_BYTES, max_sessions: MAX_HTTP_SESSIONS }
+
+        let (health_status, srv_rc) = scope {
+            let srv = fork {
+                match listener_ch.try_recv() {
+                    .Ok(srv_listener) => {
+                        provide { McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), waker) } {
+                            serve_live_mcp_on(move srv_listener, stop)
+                        }
+                    }
+                    .Err(_) => 1u8
+                }
+            }
+            let resp = try http.Client.execute(http.ClientRequest.get("http://127.0.0.1:$bound_port/health"))
+            std.sync.Atomic.store(stop, true, .Release)
+            let rc = std.tasks.Task.join_ok(move srv)
+            let code = match resp { .Ok(r) => r.status, .Err(_) => 0u16 }
+            (code, rc)
+        }
+        assert health_status == 200
+        assert srv_rc == 0
+    }
+}
+
+priv fn orch_live_press(
+    mut app: tui.TestApp<OrchestratorMsg>,
+    mut s: OrchestratorState,
+    code: u32,
+    mods: u8,
+    mut hub: McpHub,
+) -> tui.Action needs { std.sys.Fs, std.sys.Clock } {
+    if app.press(code, mods) is .Some(msg_idx) {
+        update_live_orchestrator(mut s, app.rt.view.msgs[msg_idx], mut hub)
+    } else {
+        handle_live_orchestrator_key(mut s, terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }, mut hub)
+    }
+}
+
+test "TUI focus dispatch: n composer creates card with Enter on non-empty room and 5:Chat stays within layout bounds with 35 messages and toast" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let tmp = std.r#test.TempDir.with_prefix("room_ui_focus_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_dir = create_sample_fixture_repo(tmp.path())?
+        let db_path = std.path.join(tmp.path(), "focus.db")
+
+        let hub = McpHub.open(db_path, repo_dir)?
+        defer McpHub.close(move hub)
+
+        // Seed 1 existing card so card_0 button is rendered and focused on Tab 1:/solve
+        let _ = hub.store.create_card(NewSolveCard {
+            id: "existing-card", room_id: hub.room_id.clone(), goal: "Existing card",
+            mode: "normal", status: "open", base_commit_oid: "1111111111111111111111111111111111111111",
+            scope_json: r#"["src/budget.txt"]"#, plan_hash: "",
+        })?
+        // Seed 35 chat messages to stress-test 5:Chat viewport row budget with active toast
+        for idx in 1..=35u64 {
+            let _ = hub.store.post_message(NewRoomMessage {
+                room_id: hub.room_id.clone(),
+                author_agent: "agent-a",
+                recipient_agent: .Some("orchestrator"),
+                kind: "chat",
+                body: "Stress line #$idx",
+            })?
+        }
+
+        let ui_state = new_orchestrator(repo_dir, "HUB LIVE 127.0.0.1:8300 auth=none", mut hub.store)?
+        assert ui_state.snapshot.cards.len() == 1
+        assert ui_state.snapshot.messages.len() == 35
+
+        // Draw Tab 1:/solve with existing card (card_0 button gets focus), press 'n', redraw, type goal, press Enter via TestApp.press!
+        let app = tui.TestApp.new<OrchestratorMsg>(120, 30)
+        let _ = app.draw { mut v => draw_orchestrator(ui_state, mut v) }
+        assert orch_live_press(mut app, mut ui_state, 'n', 0, mut hub) == .Redraw
+        assert ui_state.creating_card
+        let _ = app.draw { mut v => draw_orchestrator(ui_state, mut v) }
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+        assert tui.audit_focus(app.rt).is_empty()
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+
+        ui_state.card_goal_input.set_text("Second card created via real Enter dispatch")
+        assert orch_live_press(mut app, mut ui_state, terminal.KEY_ENTER, 0, mut hub) == .Redraw
+        assert !ui_state.creating_card
+        assert ui_state.snapshot.cards.len() == 2
+        let new_id = ui_state.snapshot.cards[ui_state.selected].card.id.clone()
+        assert new_id != "existing-card"
+        assert hub.cards.get_cloned_str(new_id) is .Some(_)
+
+        // Switch to Tab 5:Chat with 35 messages AND active toast -> verify zero lint_layout/audit_focus/audit_frame issues
+        ui_state.tab = 4
+        ui_state.toast = "Message sent"
+        for size in [(120u16, 30u16), (160u16, 40u16)] {
+            let chat_app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
+            let _ = chat_app.draw { mut v => draw_orchestrator(ui_state, mut v) }
+            assert chat_app.contains("Stress line #1")
+            assert tui.lint_layout(chat_app.rt.view.decl, chat_app.rt.laid).is_empty()
+            assert tui.audit_focus(chat_app.rt).is_empty()
+            assert tui.audit_frame(chat_app.rt.view.decl, chat_app.rt.laid, chat_app.rt.grid).is_empty()
+        }
     }
 }

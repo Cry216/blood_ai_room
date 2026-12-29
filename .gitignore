@@ -7,3 +7,6 @@
 *.o
 *.obj
 /ai_room
+*.db
+*.db-wal
+*.db-shm

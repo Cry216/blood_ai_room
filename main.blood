@@ -1,7 +1,7 @@
 namespace ai_room
 
 priv fn usage_text() -> str {
-    "Usage:\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]\n  ai_room --mcp-stdio <db_path> <repo_path>\n  ai_room --mcp-proxy <loopback_url>\n  ai_room --tui <repo_path> [--db <db_path>]\n  ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]\n  ai_room --help\n"
+    "Usage:\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]\n  ai_room --mcp-stdio <db_path> <repo_path>\n  ai_room --mcp-proxy <loopback_url>\n  ai_room --mcp-config [--port <PORT>] [--url <loopback_url>]\n  ai_room --call <loopback_url> <tool_name> [json_args]\n  ai_room --tui <repo_path> [--db <db_path>]\n  ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]\n  ai_room --help\n"
 }
 
 priv fn print_usage() -> u8 needs { std.sys.Stdio } {
@@ -879,6 +879,68 @@ pub fn main() -> u8 {
                 }
             }
             return run_mcp_proxy(url_owned, token)
+        }
+        if cmd == "--mcp-config" {
+            let target_url = "http://127.0.0.1:${DEFAULT_MCP_HTTP_PORT}/mcp"
+            if args.len() == 1 {
+                return run_mcp_config(target_url)
+            }
+            if args.len() == 3 {
+                let .Some(flag) = args.get_view(1) else { return 2 }
+                let .Some(val) = args.get_view(2) else { return 2 }
+                if flag == "--port" {
+                    let parsed_u64 = try {
+                        std.num.parse_u64(val)?
+                    } catch {
+                        _ => {
+                            std.sys.Stdio.eprintln(safe_cli_output("invalid port for --mcp-config: $val"))
+                            return 2
+                        }
+                    }
+                    if parsed_u64 == 0 || parsed_u64 > 65_535 {
+                        std.sys.Stdio.eprintln(safe_cli_output("port out of range (1..=65535): $val"))
+                        return 2
+                    }
+                    return run_mcp_config("http://127.0.0.1:$parsed_u64/mcp")
+                }
+                if flag == "--url" {
+                    return run_mcp_config(val.to_owned())
+                }
+            }
+            std.sys.Stdio.eprintln("usage: ai_room --mcp-config [--port <PORT> | --url <loopback_url>]")
+            return 2
+        }
+        if cmd == "--call" {
+            let .Some(url) = args.get_view(1) else {
+                std.sys.Stdio.eprintln("missing <loopback_url> <tool_name> [json_args] for --call")
+                return 2
+            }
+            let .Some(tool_name) = args.get_view(2) else {
+                std.sys.Stdio.eprintln("missing <tool_name> [json_args] for --call")
+                return 2
+            }
+            if args.len() > 4 {
+                std.sys.Stdio.eprintln("usage: ai_room --call <loopback_url> <tool_name> [json_args]")
+                return 2
+            }
+            let url_owned = url.to_owned()
+            let tool_owned = tool_name.to_owned()
+            let args_owned = match args.get_view(3) {
+                .Some(raw) => raw.to_owned()
+                .None => "{}"
+            }
+            if (try validate_loopback_proxy_url(url_owned)) is .Err(e) {
+                std.sys.Stdio.eprintln(safe_cli_output("mcp-call rejected URL: $e"))
+                return 2
+            }
+            let token = match read_env_bearer_token() {
+                .Ok(t) => t
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln(safe_cli_output("mcp-call config error: $msg"))
+                    return 2
+                }
+            }
+            return run_mcp_call(url_owned, tool_owned, args_owned, token)
         }
         if cmd == "--tui" {
             let .Some(repo_path) = args.get_view(1) else {

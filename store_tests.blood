@@ -12,8 +12,8 @@ test "RoomStore disk persistence and migration idempotency survive close and reo
 
             assert store.path() == db_path
             let versions = store.schema_versions()?
-            assert versions.len() == 3
-            assert versions[0] == 1 && versions[1] == 2 && versions[2] == 3
+            assert versions.len() == 4
+            assert versions[0] == 1 && versions[1] == 2 && versions[2] == 3 && versions[3] == 4
 
             let room = store.create_room("room-1", "sample_repo", "/repo/sample")?
             assert room.id == "room-1"
@@ -84,8 +84,8 @@ test "RoomStore disk persistence and migration idempotency survive close and reo
             defer RoomStore.close(move store2)
 
             let versions2 = store2.schema_versions()?
-            assert versions2.len() == 3
-            assert versions2[0] == 1 && versions2[1] == 2 && versions2[2] == 3
+            assert versions2.len() == 4
+            assert versions2[0] == 1 && versions2[1] == 2 && versions2[2] == 3 && versions2[3] == 4
 
             let rooms = store2.list_rooms()?
             assert rooms.len() == 1
@@ -622,5 +622,193 @@ test "RoomStore syncs timestamps with std.sys.Clock.Fixed vs Live and never stal
         assert !sql_utc.is_empty()
         assert sql_utc != "2026-12-15 16:00:00"
         assert sql_utc != "1970-01-01 00:00:00"
+    }
+}
+
+test "RoomStore v4 room_messages persists across reopen, filters by cursor/recipient/@mention, rejects cross-room card_id, and releases card leases" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_v4_chat_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(tmp.path(), "v4_chat.db")
+
+        let m1_id: i64 = 0
+        let m2_id: i64 = 0
+        let m3_id: i64 = 0
+        {
+            let store = RoomStore.open(db_path)?
+            defer RoomStore.close(move store)
+
+            let _ = store.create_room("room-a", "Repo A", "/repo/a")?
+            let _ = store.create_room("room-b", "Repo B", "/repo/b")?
+            let _ = store.create_card(NewSolveCard {
+                id: "card-a1", room_id: "room-a", goal: "Chat card A",
+                base_commit_oid: "1111111111111111111111111111111111111111",
+            })?
+            let _ = store.create_card(NewSolveCard {
+                id: "card-a2", room_id: "room-a", goal: "Second card A",
+                base_commit_oid: "1111111111111111111111111111111111111111",
+            })?
+            let _ = store.create_card(NewSolveCard {
+                id: "card-b1", room_id: "room-b", goal: "Foreign room card B",
+                base_commit_oid: "2222222222222222222222222222222222222222",
+            })?
+
+            // Validation guards: empty author/body, NUL byte, invalid kind, >16 KiB body, cross-room card_id
+            assert (try store.post_message(NewRoomMessage {
+                room_id: "room-a", author_agent: "  ", body: "hello",
+            })) is .Err(.InvalidInput { .. })
+            assert (try store.post_message(NewRoomMessage {
+                room_id: "room-a", author_agent: "alice", body: "   ",
+            })) is .Err(.InvalidInput { .. })
+            assert (try store.post_message(NewRoomMessage {
+                room_id: "room-a", author_agent: "alice", body: "hi\0bad",
+            })) is .Err(.InvalidInput { .. })
+            assert (try store.post_message(NewRoomMessage {
+                room_id: "room-a", author_agent: "alice", kind: "evil", body: "hello",
+            })) is .Err(.InvalidInput { .. })
+
+            let huge = std.bytes.Bytes.with_capacity(MAX_ROOM_MESSAGE_BYTES + 8)
+            for _i in 0..(MAX_ROOM_MESSAGE_BYTES + 1) {
+                huge.push_byte('a')
+            }
+            assert (try store.post_message(NewRoomMessage {
+                room_id: "room-a", author_agent: "alice", body: std.bytes.Bytes.into_str_lossy(move huge),
+            })) is .Err(.InvalidInput { .. })
+
+            // Cross-room card_id MUST be rejected
+            assert (try store.post_message(NewRoomMessage {
+                room_id: "room-a", card_id: .Some("card-b1"), author_agent: "alice", body: "cross-room",
+            })) is .Err(.InvalidInput { .. })
+
+            // Exact mention tokenization checks (no email or prefix-substring false positives)
+            let ms = extract_mentions("cc user@agent-1.com, ping @agent-10 and (@agent-1). repeat @agent-1!")
+            assert ms.len() == 2 && ms[0] == "agent-10" && ms[1] == "agent-1"
+
+            let m1 = store.post_message(NewRoomMessage {
+                room_id: "room-a", card_id: .Some("card-a1"), author_agent: "orchestrator",
+                recipient_agent: .Some("agent-1"), kind: "handoff", body: "Please check src/budget.txt",
+            })?
+            let m2 = store.post_message(NewRoomMessage {
+                room_id: "room-a", card_id: .Some("card-a1"), author_agent: "agent-2",
+                recipient_agent: .None, kind: "review", body: "Notify @agent-10 and mail foo@agent-1.org",
+            })?
+            let m3 = store.post_message(NewRoomMessage {
+                room_id: "room-a", card_id: .None, author_agent: "agent-2",
+                recipient_agent: .None, kind: "chat", body: "Hey @agent-1, ready for review!",
+            })?
+            let _ = store.post_message(NewRoomMessage {
+                room_id: "room-b", card_id: .Some("card-b1"), author_agent: "other",
+                recipient_agent: .Some("agent-1"), kind: "system", body: "Other room msg",
+            })?
+            m1_id = m1.id
+            m2_id = m2.id
+            m3_id = m3.id
+            assert m1_id < m2_id && m2_id < m3_id
+
+            // Acquire leases for card-a1 and card-a2; release_leases_for_card must only drop card-a1
+            let _ = store.acquire_file_lease(LeaseRequest {
+                room_id: "room-a", path: "src/one.txt", holder_agent: "agent-1", card_id: "card-a1", ttl_ns: 60_000_000_000,
+            })?
+            let _ = store.acquire_file_lease(LeaseRequest {
+                room_id: "room-a", path: "src/two.txt", holder_agent: "agent-2", card_id: "card-a1", ttl_ns: 60_000_000_000,
+            })?
+            let _ = store.acquire_file_lease(LeaseRequest {
+                room_id: "room-a", path: "src/keep.txt", holder_agent: "agent-3", card_id: "card-a2", ttl_ns: 60_000_000_000,
+            })?
+
+            // Cross-room release_leases_for_card MUST fail cleanly without dropping anything
+            assert (try store.release_leases_for_card("room-a", "card-b1")) is .Err(.InvalidInput { .. })
+            assert store.list_active_leases("room-a")?.len() == 3
+
+            let dropped = store.release_leases_for_card("room-a", "card-a1")?
+            assert dropped == 2
+            let rem_leases = store.list_active_leases("room-a")?
+            assert rem_leases.len() == 1 && rem_leases[0].card_id == "card-a2"
+        }
+
+        // Reopen on Windows to verify durability and cursor / agent filtering
+        {
+            let store2 = RoomStore.open(db_path)?
+            defer RoomStore.close(move store2)
+
+            let all_a = store2.list_messages_since("room-a", 0, 50, .None, .None)?
+            assert all_a.len() == 3
+            assert all_a[0].id == m1_id && all_a[1].id == m2_id && all_a[2].id == m3_id
+
+            // Cursor after m1_id skips m1
+            let after_1 = store2.list_messages_since("room-a", m1_id, 50, .None, .None)?
+            assert after_1.len() == 2 && after_1[0].id == m2_id && after_1[1].id == m3_id
+
+            // Filter by card_id
+            let for_card = store2.list_messages_since("room-a", 0, 50, .Some("card-a1"), .None)?
+            assert for_card.len() == 2
+
+            // Filter only_for_agent="agent-1": matches m1 (recipient_agent) and m3 (exact @agent-1), NOT m2 (@agent-10 / email)
+            let for_a1 = store2.list_messages_since("room-a", 0, 50, .None, .Some("agent-1"))?
+            assert for_a1.len() == 2
+            assert for_a1[0].id == m1_id && for_a1[1].id == m3_id
+
+            // Filter only_for_agent="agent-10": matches only m2
+            let for_a10 = store2.list_messages_since("room-a", 0, 50, .None, .Some("agent-10"))?
+            assert for_a10.len() == 1 && for_a10[0].id == m2_id
+
+            // Limit=1 with only_for_agent respects cursor and does not skip matches behind non-matching rows
+            let limited_a1 = store2.list_messages_since("room-a", m1_id, 1, .None, .Some("agent-1"))?
+            assert limited_a1.len() == 1 && limited_a1[0].id == m3_id
+
+            // Oversized identifiers (> 128 bytes) are rejected cleanly
+            let long_id_buf = std.bytes.Bytes.with_capacity(MAX_IDENTIFIER_BYTES + 8)
+            for _i in 0..(MAX_IDENTIFIER_BYTES + 1) {
+                long_id_buf.push_byte('x')
+            }
+            let long_id = std.bytes.Bytes.into_str_lossy(move long_id_buf)
+            assert (try store2.post_message(NewRoomMessage {
+                room_id: "room-a", author_agent: long_id.clone(), body: "hi",
+            })) is .Err(.InvalidInput { .. })
+            assert (try store2.post_message(NewRoomMessage {
+                room_id: "room-a", author_agent: "alice", recipient_agent: .Some(long_id.clone()), body: "hi",
+            })) is .Err(.InvalidInput { .. })
+            assert (try store2.post_message(NewRoomMessage {
+                room_id: "room-a", card_id: .Some(long_id.clone()), author_agent: "alice", body: "hi",
+            })) is .Err(.InvalidInput { .. })
+
+            // Mention cap (> 64 unique handles) stays linear and only_for_agent still finds trailing @needle
+            let flood = std.bytes.Bytes.with_capacity(1_024)
+            for idx in 0..70u64 {
+                flood.push_str("@u")
+                flood.push_u64(idx)
+                flood.push_byte(' ')
+            }
+            flood.push_str("@needle")
+            let flood_body = std.bytes.Bytes.into_str_lossy(move flood)
+            assert extract_mentions(flood_body).len() == MAX_EXTRACTED_MENTIONS
+            let m_flood = store2.post_message(NewRoomMessage {
+                room_id: "room-a", author_agent: "bot", body: flood_body,
+            })?
+            let needle_hits = store2.list_messages_since("room-a", 0, 50, .None, .Some("needle"))?
+            assert needle_hits.len() == 1 && needle_hits[0].id == m_flood.id
+
+            // list_recent_messages returns newest N messages in ascending id order
+            let last_id: i64 = 0
+            for idx in 1..=15u64 {
+                let rec = store2.post_message(NewRoomMessage {
+                    room_id: "room-a", author_agent: "bot", body: "recent-$idx",
+                })?
+                last_id = rec.id
+            }
+            let recent5 = store2.list_recent_messages("room-a", 5)?
+            assert recent5.len() == 5
+            assert recent5[0].body == "recent-11"
+            assert recent5[4].body == "recent-15" && recent5[4].id == last_id
+            assert recent5[0].id < recent5[1].id && recent5[3].id < recent5[4].id
+
+            // cancel_card_atomic enforces cross-room ownership and commits card + state + leases + system message atomically
+            assert (try store2.cancel_card_atomic("room-a", "card-b1", r#"{"status":"cancelled"}"#, .Some("bad"))) is .Err(.InvalidInput { .. })
+            let (rel_n, sys_id) = store2.cancel_card_atomic("room-a", "card-a2", r#"{"status":"cancelled"}"#, .Some("atomic test"))?
+            assert rel_n == 1 && sys_id > last_id
+            assert store2.list_active_leases("room-a")?.is_empty()
+            let .Some(ca2) = store2.get_card("card-a2")? else { assert false; return }
+            assert ca2.status == "cancelled"
+        }
     }
 }

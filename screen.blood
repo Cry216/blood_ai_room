@@ -289,7 +289,7 @@ pub fn run_tui(repo_path: str) -> u8 needs {
         load_screen_state(repo_path)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("ai_room: failed to open repo '$repo_path': $e")
+            std.sys.Stdio.eprintln(safe_cli_output("ai_room: failed to open repo '$repo_path': $e"))
             return 1
         }
     }

@@ -14,9 +14,11 @@ namespace ai_room
 pub const DEFAULT_MCP_HTTP_PORT: u16 = 8300
 pub const MAX_AUTH_TOKEN_BYTES: u64 = 4_096
 pub const MAX_HTTP_SESSIONS: u64 = 128
+pub const MCP_TOKEN_PLACEHOLDER: str = "<set-AI_ROOM_TOKEN-env>"
 priv const MAX_SESSION_ID_BYTES: u64 = 128
 priv const MAX_PROXY_URL_BYTES: u64 = 2_048
 priv const PROXY_READ_CHUNK_BYTES: u64 = 65_536
+priv const MAX_TOOL_NAME_BYTES: u64 = 128
 
 priv const ROUTE_HEALTH: u32 = 1
 priv const ROUTE_MCP_POST: u32 = 2
@@ -625,11 +627,11 @@ pub fn serve_mcp_http_loopback(
         0
     } catch {
         std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("mcp-http serve failed: $path: $kind")
+            std.sys.Stdio.eprintln(safe_cli_output("mcp-http serve failed: $path: $kind"))
             1
         }
         e => {
-            std.sys.Stdio.eprintln("mcp-http route error: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("mcp-http route error: $e"))
             1
         }
     }
@@ -645,7 +647,7 @@ pub fn run_mcp_stdio_server(
         McpHub.open(db_path, repo_path)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("mcp-stdio open failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("mcp-stdio open failed: $e"))
             return 1
         }
     }
@@ -655,7 +657,7 @@ pub fn run_mcp_stdio_server(
         new_mcp_session(MAX_MCP_MESSAGE_BYTES)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("mcp-stdio session init failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("mcp-stdio session init failed: $e"))
             return 1
         }
     }
@@ -686,7 +688,7 @@ pub fn run_mcp_stdio_server(
         0
     } catch {
         mcp.stdio.Error { message, .. } => {
-            std.sys.Stdio.eprintln("mcp-stdio transport error: $message")
+            std.sys.Stdio.eprintln(safe_cli_output("mcp-stdio transport error: $message"))
             1
         }
     }
@@ -785,14 +787,14 @@ priv fn run_mcp_proxy_with_client(
     bearer_token: Option<std.Redacted<str>>,
 ) -> u8 needs { std.sys.Stdio, http.Client } {
     if (try validate_loopback_proxy_url(raw_url)) is .Err(e) {
-        std.sys.Stdio.eprintln("mcp-proxy invalid loopback URL: $e")
+        std.sys.Stdio.eprintln(safe_cli_output("mcp-proxy invalid loopback URL: $e"))
         return 2
     }
     let framer = try {
         mcp.LineFramer.new(MAX_MCP_MESSAGE_BYTES)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("mcp-proxy framer init failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("mcp-proxy framer init failed: $e"))
             return 1
         }
     }
@@ -815,7 +817,7 @@ priv fn run_mcp_proxy_with_client(
                         .Ok(true) => continue
                         .Ok(false) => return 0
                         .Err(msg) => {
-                            std.sys.Stdio.eprintln(msg)
+                            std.sys.Stdio.eprintln(safe_cli_output(msg))
                             return 1
                         }
                     }
@@ -841,7 +843,7 @@ priv fn run_mcp_proxy_with_client(
             std.sys.Stdio.read_in_max(mut read_buf, PROXY_READ_CHUNK_BYTES)?
         } catch {
             e => {
-                std.sys.Stdio.eprintln("mcp-proxy stdin read failed: $e")
+                std.sys.Stdio.eprintln(safe_cli_output("mcp-proxy stdin read failed: $e"))
                 return 1
             }
         }
@@ -851,7 +853,7 @@ priv fn run_mcp_proxy_with_client(
                     match proxy_forward_line(raw_url, line_buf.view_of(), bearer_token, mut session_id) {
                         .Ok(_) => return 0
                         .Err(msg) => {
-                            std.sys.Stdio.eprintln(msg)
+                            std.sys.Stdio.eprintln(safe_cli_output(msg))
                             return 1
                         }
                     }
@@ -870,6 +872,315 @@ priv fn pinned_loopback_proxy_url(parsed: http.Url) -> str {
     "http://127.0.0.1:${parsed.port}${parsed.target}"
 }
 
+/// Builds a copy-paste JSON configuration document for Streamable HTTP MCP, Stdio Proxy MCP,
+/// and Shell/CLI `--call` agents. Intentionally takes zero `std.sys.Env` capability so
+/// `AI_ROOM_TOKEN` can never be read or emitted.
+pub fn build_mcp_config_json(raw_url: str) -> Result<str, ProxyUrlError> {
+    let parsed = try {
+        validate_loopback_proxy_url(raw_url)?
+    } catch {
+        e => return .Err(e)
+    }
+    let endpoint = pinned_loopback_proxy_url(parsed)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("endpoint", endpoint)
+    w.field_str("token_env", "AI_ROOM_TOKEN")
+    w.field_str("token_placeholder", MCP_TOKEN_PLACEHOLDER)
+
+    w.key("streamable_http")
+    w.begin_object()
+    w.key("clients")
+    w.begin_array()
+    w.str("Antigravity")
+    w.str("Cursor")
+    w.str("Codex")
+    w.str("Claude Code")
+    w.str("Devin Local")
+    w.end_array()
+    w.key("mcpServers")
+    w.begin_object()
+    w.key("blood-ai-room")
+    w.begin_object()
+    w.field_str("url", endpoint)
+    w.key("headers")
+    w.begin_object()
+    w.field_str("Authorization", "Bearer $MCP_TOKEN_PLACEHOLDER")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    w.key("stdio_proxy")
+    w.begin_object()
+    w.key("clients")
+    w.begin_array()
+    w.str("stdio-only MCP clients")
+    w.end_array()
+    w.key("mcpServers")
+    w.begin_object()
+    w.key("blood-ai-room")
+    w.begin_object()
+    w.field_str("command", "ai_room")
+    w.key("args")
+    w.begin_array()
+    w.str("--mcp-proxy")
+    w.str(endpoint)
+    w.end_array()
+    w.key("env")
+    w.begin_object()
+    w.field_str("AI_ROOM_TOKEN", MCP_TOKEN_PLACEHOLDER)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    w.key("cli_bridge")
+    w.begin_object()
+    w.key("clients")
+    w.begin_array()
+    w.str("Capy AI")
+    w.str("DeepSeek")
+    w.str("Shell / CLI agents")
+    w.end_array()
+    w.field_str("example", "ai_room --call $endpoint room_messages '{\"after_id\":0}'")
+    w.field_str("post_example", "ai_room --call $endpoint room_post '{\"author\":\"cli-agent\",\"body\":\"@orchestrator ready\"}'")
+    w.end_object()
+
+    w.end_object()
+    let compact = std.json.Writer.finish(move w)
+    let pretty = (try std.json.format_pretty(compact)).ok() ?? compact
+    .Ok(pretty)
+}
+
+/// Validates `raw_url` as loopback and writes ready-to-paste MCP client JSON configs to stdout.
+pub fn run_mcp_config(raw_url: str) -> u8 needs { std.sys.Stdio } {
+    let rendered = match build_mcp_config_json(raw_url) {
+        .Ok(doc) => doc
+        .Err(e) => {
+            std.sys.Stdio.eprintln(safe_cli_output("mcp-config invalid loopback URL: $e"))
+            return 2
+        }
+    }
+    try {
+        std.sys.Stdio.write_out("${safe_cli_output(rendered)}\n")?
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln(safe_cli_output("mcp-config stdout write failed: $e"))
+            1
+        }
+    }
+}
+
+priv fn build_modern_tool_call_body(tool_name: str, args_raw: str) -> Result<str, str> {
+    if tool_name.trim().is_empty() || tool_name.len() > MAX_TOOL_NAME_BYTES || contains_nul(tool_name) {
+        return .Err("tool_name must be non-empty (<= $MAX_TOOL_NAME_BYTES bytes) without NUL bytes")
+    }
+    let name_bs: [u8] = tool_name
+    for b in name_bs {
+        if b <= ' ' || b >= 127u8 {
+            return .Err("tool_name must contain printable non-whitespace ASCII characters")
+        }
+    }
+    let parsed_args = try {
+        std.json.Value.parse(args_raw)?
+    } catch {
+        e => return .Err("invalid JSON arguments: $e")
+    }
+    if !parsed_args.is_object() {
+        return .Err("arguments JSON must be a JSON object")
+    }
+    let canonical_args = parsed_args.encode()
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_i64("id", 1)
+    w.field_str("method", "tools/call")
+    w.key("params")
+    w.begin_object()
+    w.field_str("name", tool_name)
+    if (try w.field_raw("arguments", canonical_args)) is .Err(e) {
+        return .Err("failed to serialize arguments JSON: $e")
+    }
+    w.key("_meta")
+    w.begin_object()
+    w.field_str("io.modelcontextprotocol/protocolVersion", "2026-07-28")
+    w.key("io.modelcontextprotocol/clientCapabilities")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    .Ok(std.json.Writer.finish(move w))
+}
+
+priv fn run_mcp_call_with_client(
+    raw_url: str,
+    tool_name: str,
+    args_json: str,
+    bearer_token: Option<std.Redacted<str>>,
+) -> u8 needs { std.sys.Stdio, http.Client } {
+    let parsed = try {
+        validate_loopback_proxy_url(raw_url)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln(safe_cli_output("mcp-call invalid loopback URL: $e"))
+            return 2
+        }
+    }
+    let body_str = match build_modern_tool_call_body(tool_name, args_json) {
+        .Ok(b) => b
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(safe_cli_output("mcp-call invalid arguments: $msg"))
+            return 2
+        }
+    }
+    if body_str.len() > MAX_MCP_MESSAGE_BYTES {
+        std.sys.Stdio.eprintln("mcp-call request body exceeds maximum size ($MAX_MCP_MESSAGE_BYTES bytes)")
+        return 2
+    }
+    let pinned_url = pinned_loopback_proxy_url(parsed)
+
+    let req = try {
+        let base = http.ClientRequest.post(pinned_url)
+            .with_header("Content-Type", "application/json")?
+            .with_header("Accept", "application/json")?
+            .with_text_body(body_str)
+            .with_max_response_bytes(MAX_MCP_MESSAGE_BYTES)
+            .with_timeout(http.ClientTimeout {
+                connect_ms: 5_000,
+                headers_ms: 30_000,
+                total_ms: 60_000,
+                idle_ms: 30_000,
+            })
+        match bearer_token {
+            .Some(secret) => {
+                let tok = std.Redacted.expose(secret).to_owned()
+                defer std.text.zeroize(mut tok)
+                base.with_bearer(tok)?
+            }
+            .None => base
+        }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln(safe_cli_output("mcp-call request build failed: $e"))
+            return 1
+        }
+    }
+
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        http.ClientError.Request { kind, .. } => {
+            std.sys.Stdio.eprintln(safe_cli_output("mcp-call request failed: $kind"))
+            return 1
+        }
+        http.ClientError.Response { status, kind, .. } => {
+            std.sys.Stdio.eprintln(safe_cli_output("mcp-call response error ($status): $kind"))
+            return 1
+        }
+    }
+
+    if resp.status >= 300 && resp.status < 400 {
+        std.sys.Stdio.eprintln("mcp-call refused HTTP redirect (${resp.status}); redirects are forbidden")
+        return 1
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        std.sys.Stdio.eprintln("mcp-call upstream HTTP error: status ${resp.status}")
+        return 1
+    }
+
+    let rpc = try {
+        jsonrpc.parse_response_bytes(resp.bytes())?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln(safe_cli_output("mcp-call invalid JSON-RPC response: $e"))
+            return 1
+        }
+    }
+    if rpc.is_err() {
+        let detail = match rpc.error() {
+            .Some(err) => "mcp-call JSON-RPC error (${err.code}): ${err.message}"
+            .None => "mcp-call JSON-RPC error"
+        }
+        std.sys.Stdio.eprintln(safe_cli_output(detail))
+        return 1
+    }
+
+    let res_val = try {
+        rpc.decode_result<std.json.Value>()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln(safe_cli_output("mcp-call failed to decode result: $e"))
+            return 1
+        }
+    }
+    let is_tool_err = res_val.get_view("isError") is .Some(v) && v.as_bool() == .Some(true)
+    let raw_out = if res_val.get_view("structuredContent") is .Some(sc) {
+        sc.encode()
+    } else if res_val.get_view("content") is .Some(content)
+        && content.at_view(0) is .Some(first)
+        && first.get_view("text") is .Some(tv)
+    {
+        tv.as_str() ?? res_val.encode()
+    } else {
+        res_val.encode()
+    }
+    let sanitized = safe_cli_output(raw_out)
+    if is_tool_err {
+        std.sys.Stdio.eprintln(sanitized)
+        return 1
+    }
+    try {
+        std.sys.Stdio.write_out("$sanitized\n")?
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln(safe_cli_output("mcp-call stdout write failed: $e"))
+            1
+        }
+    }
+}
+
+/// Invokes a single stateless `2026-07-28` MCP `tools/call` against a validated loopback URL
+/// using single-hop `http.ClientFetch` (zero redirect following) and prints sanitized stdout.
+/// Returns `0` on success, `1` on tool/transport error, `2` on invalid URL or JSON arguments.
+pub fn run_mcp_call(
+    raw_url: str,
+    tool_name: str,
+    args_json: str,
+    bearer_token: Option<std.Redacted<str>>,
+) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+} {
+    let parsed = try {
+        validate_loopback_proxy_url(raw_url)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln(safe_cli_output("mcp-call invalid loopback URL: $e"))
+            return 2
+        }
+    }
+    if build_modern_tool_call_body(tool_name, args_json) is .Err(msg) {
+        std.sys.Stdio.eprintln(safe_cli_output("mcp-call invalid arguments: $msg"))
+        return 2
+    }
+    let pinned_url = pinned_loopback_proxy_url(parsed)
+    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+        run_mcp_call_with_client(pinned_url, tool_name, args_json, bearer_token)
+    }
+}
+
 /// Runs the loopback `stdio -> HTTP` MCP proxy against `raw_url` (single-hop `ClientFetch`,
 /// zero redirect following, optional `Authorization: Bearer` token).
 pub fn run_mcp_proxy(
@@ -885,7 +1196,7 @@ pub fn run_mcp_proxy(
     std.sys.Dns,
 } {
     let parsed = try { validate_loopback_proxy_url(raw_url)? }
-    catch { e => { std.sys.Stdio.eprintln("mcp-proxy invalid loopback URL: $e"); return 2 } }
+    catch { e => { std.sys.Stdio.eprintln(safe_cli_output("mcp-proxy invalid loopback URL: $e")); return 2 } }
     // Never resolve localhost after validating it: pin the actual TCP destination to IPv4 loopback.
     let pinned_url = pinned_loopback_proxy_url(parsed)
     let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
