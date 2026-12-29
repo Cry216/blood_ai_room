@@ -12,9 +12,9 @@ namespace ai_room
 //   5. Modified file strictly outside `[start_line, end_line]` with verbatim quote still intact:
 //        - identical 1-based lines (`new_start == start_line && new_end == end_line`) -> `Fresh`
 //        - shifted 1-based lines (`new_start != start_line || new_end != end_line`) -> `Shifted`
-//   6. `refresh_card_staleness` marks the revision (`is_stale = 1`) and card (`status = "stale"`)
-//      atomically in `RoomStore` whenever any citation resolves to `Stale`. `Fresh` and `Shifted`
-//      citations keep `is_stale = 0` because the cited lines remain verbatim intact.
+//   6. `refresh_card_staleness` marks the revision and card stale when a cited line is stale,
+//      or when its enclosing symbol is mutated or removed despite intact cited text.
+//      Cosmetic shifts and intact symbols remain non-stale.
 
 @derive(Eq, Show)
 pub enum EvidenceError {
@@ -537,6 +537,47 @@ pub fn check_citation_staleness(
     out
 }
 
+/// Compares a citation's enclosing symbol across two immutable Git commit trees.
+pub struct SemanticCitationRequest {
+    pub repo_path: str
+    pub base_rev: str
+    pub head_rev: str
+    pub path: str
+    pub start_line: u64
+    pub end_line: u64
+    pub quote: str
+}
+
+pub fn check_citation_staleness_semantic(req: SemanticCitationRequest) -> SymbolStaleness needs { std.sys.Fs } fails { EvidenceError } {
+    let (repo, store) = open_git_store(req.repo_path)?
+    let (_, base_commit) = resolve_commit(repo, mut store, req.base_rev)?
+    let (_, head_commit) = resolve_commit(repo, mut store, req.head_rev)?
+    if req.start_line == 0 || req.start_line > req.end_line || req.path.is_empty() {
+        return .TextStale { reason: "invalid citation path or line range" }
+    }
+    let .Some(base_entry) = read_tree_file_entry(mut store, base_commit.tree, req.path)? else {
+        return .TextStale { reason: "cited file absent from base commit" }
+    }
+    let base_raw = read_blob_raw(mut store, base_entry.oid)?
+    let old_lines = match try decode_utf8_lines(base_raw.view_of(), req.path) {
+        .Ok(lines) => lines,
+        .Err(_) => return .TextStale { reason: "base file is binary or invalid UTF-8" },
+    }
+    let .Some(head_entry) = read_tree_file_entry(mut store, head_commit.tree, req.path)? else {
+        let old_symbol = resolve_enclosing_symbol(extract_symbols(req.path, old_lines.view_of()).view_of(), req.start_line, req.end_line)
+        return match old_symbol {
+            .Some(symbol) => .SymbolRemoved { old_symbol: symbol.name.clone(), reason: "cited file removed or no longer regular" },
+            .None => .TextStale { reason: "cited file removed or no longer regular" },
+        }
+    }
+    let head_raw = read_blob_raw(mut store, head_entry.oid)?
+    let new_lines = match try decode_utf8_lines(head_raw.view_of(), req.path) {
+        .Ok(lines) => lines,
+        .Err(_) => return .TextStale { reason: "current file is binary or invalid UTF-8" },
+    }
+    check_symbol_staleness(req.path, old_lines.view_of(), new_lines.view_of(), req.start_line, req.end_line, req.quote)
+}
+
 /// Evaluates the latest revision of `card_id` against the repository's current `HEAD`,
 /// atomically setting `revisions.is_stale = 1`, `stale_reason`, and `solve_cards.status = "stale"`
 /// in `store` whenever any citation has gone stale.
@@ -581,6 +622,24 @@ pub fn refresh_card_staleness(
     }
     let head_hex = head_oid.to_hex()
     let checks = check_citation_staleness(repo_path, rev.commit_oid, head_hex, citations.view_of())?
+    for i in 0..checks.len() {
+        let .Some(cite) = citations.get_view(i) else { continue }
+        if checks[i].status is .Fresh | .Shifted { .. } {
+            let semantic = check_citation_staleness_semantic(SemanticCitationRequest {
+                repo_path: repo_path.clone(), base_rev: rev.commit_oid.clone(), head_rev: head_hex.clone(),
+                path: cite.path.clone(), start_line: cite.start_line, end_line: cite.end_line, quote: cite.quote.clone(),
+            })?
+            match semantic {
+                .SymbolMutated { symbol, signature_changed, body_changed, .. } => {
+                    let changes = if signature_changed && body_changed { "signature and body changed" }
+                        else if signature_changed { "signature changed" } else { "body changed" }
+                    checks[i].status = .Stale { reason: "symbol mutated: $symbol ($changes)" }
+                }
+                .SymbolRemoved { old_symbol, .. } => checks[i].status = .Stale { reason: "symbol removed: $old_symbol" },
+                _ => (),
+            }
+        }
+    }
 
     let stale_parts: Vec<str> = []
     for chk in checks {

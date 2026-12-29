@@ -1,7 +1,7 @@
 namespace ai_room
 
 priv fn usage_text() -> str {
-    "Usage:\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]\n  ai_room --mcp-stdio <db_path> <repo_path>\n  ai_room --mcp-proxy <loopback_url>\n  ai_room --mcp-config [--port <PORT>] [--url <loopback_url>]\n  ai_room --call <loopback_url> <tool_name> [json_args]\n  ai_room --tui <repo_path> [--db <db_path>]\n  ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]\n  ai_room --help\n"
+    "Usage:\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --sim-seed <SEED> [--steps <N>]\n  ai_room --symbol-check <repo_path> <base_rev> <head_rev> <rel_path> <start_line> <end_line> [quote]\n  ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]\n  ai_room --mcp-stdio <db_path> <repo_path>\n  ai_room --mcp-proxy <loopback_url>\n  ai_room --mcp-config [--port <PORT>] [--url <loopback_url>]\n  ai_room --call <loopback_url> <tool_name> [json_args]\n  ai_room --tui <repo_path> [--db <db_path>]\n  ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]\n  ai_room --help\n"
 }
 
 priv fn print_usage() -> u8 needs { std.sys.Stdio } {
@@ -664,6 +664,28 @@ priv fn run_solve_check(mode_text: str, path: str) -> u8 needs { std.sys.Stdio }
     catch { e => { std.sys.Stdio.eprintln(safe_cli_output("stdout failed: $e")); 1 } }
 }
 
+priv fn run_sim_seed(seed: u64, steps: u64) -> u8 needs { std.sys.Stdio } {
+    let report = run_chaos_simulation(seed, steps)
+    let valid = report.violations.is_empty()
+    try {
+        std.sys.Stdio.write_out(safe_cli_output("${std.json.encode(report)}\n"))?
+        if valid { 0 } else { 1 }
+    } catch {
+        e => { std.sys.Stdio.eprintln(safe_cli_output("stdout failed: $e")); 1 }
+    }
+}
+
+priv fn run_symbol_check(req: SemanticCitationRequest) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let result = try { check_citation_staleness_semantic(req)? }
+    catch { e => { std.sys.Stdio.eprintln(safe_cli_output("symbol check failed: $e")); return 1 } }
+    try {
+        std.sys.Stdio.write_out(safe_cli_output("${std.json.encode(symbol_check_out(result))}\n"))?
+        0
+    } catch {
+        e => { std.sys.Stdio.eprintln(safe_cli_output("stdout failed: $e")); 1 }
+    }
+}
+
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
@@ -681,6 +703,54 @@ pub fn main() -> u8 {
         let cmd = args[0]
         if cmd == "--help" || cmd == "-h" {
             return print_usage()
+        }
+        if cmd == "--sim-seed" {
+            if args.len() != 2 && (args.len() != 4 || args[2] != "--steps") {
+                std.sys.Stdio.eprintln("usage: ai_room --sim-seed <SEED> [--steps <N>]")
+                return 2
+            }
+            let parsed_seed: Option<u64> = try std.num.parse_u64(args[1])
+            let .Some(seed) = parsed_seed else {
+                std.sys.Stdio.eprintln("invalid simulation seed")
+                return 2
+            }
+            let steps: u64 = if args.len() == 4 {
+                let parsed_steps: Option<u64> = try std.num.parse_u64(args[3])
+                let .Some(n) = parsed_steps else {
+                    std.sys.Stdio.eprintln("invalid simulation steps")
+                    return 2
+                }
+                n
+            } else { 120 }
+            if steps == 0 || steps > 10_000 {
+                std.sys.Stdio.eprintln("simulation steps must be 1..=10000")
+                return 2
+            }
+            return run_sim_seed(seed, steps)
+        }
+        if cmd == "--symbol-check" {
+            if args.len() != 7 && args.len() != 8 {
+                std.sys.Stdio.eprintln("usage: ai_room --symbol-check <repo_path> <base_rev> <head_rev> <rel_path> <start_line> <end_line> [quote]")
+                return 2
+            }
+            let start: Option<u64> = try std.num.parse_u64(args[5])
+            let end: Option<u64> = try std.num.parse_u64(args[6])
+            let (.Some(start_line), .Some(end_line)) = (start, end) else {
+                std.sys.Stdio.eprintln("invalid symbol citation lines")
+                return 2
+            }
+            let scope: Vec<str> = [args[4].clone()]
+            if start_line == 0 || end_line < start_line || (try validate_solve_scope(scope.view_of())) is .Err(_)
+                || args[2].trim().is_empty() || args[3].trim().is_empty()
+                || args[2].len() > 256 || args[3].len() > 256 || args[2].contains("\0") || args[3].contains("\0") {
+                std.sys.Stdio.eprintln("invalid symbol citation range, path or revision")
+                return 2
+            }
+            return run_symbol_check(SemanticCitationRequest {
+                repo_path: args[1].clone(), base_rev: args[2].clone(), head_rev: args[3].clone(),
+                path: args[4].clone(), start_line, end_line,
+                quote: if args.len() == 8 { args[7].clone() } else { "" },
+            })
         }
         if cmd == "--inspect" {
             let .Some(repo_path) = args.get_view(1) else {

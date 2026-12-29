@@ -149,6 +149,24 @@ priv struct EvidenceDiffArgs {
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct EvidenceSymbolCheckArgs {
+    pub base_rev: str
+    pub head_rev: str
+    pub path: str
+    pub start_line: u64
+    pub end_line: u64
+    pub quote: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RoomSimulateArgs {
+    pub seed: u64
+    pub steps: Option<u64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct LeaseAcquireArgs {
     pub card_id: str
     pub path: str
@@ -449,7 +467,7 @@ priv fn state_tool_annotations(title: str) -> mcp.Tool.Annotations {
     }
 }
 
-/// Builds the validated MCP tool catalog for Blood AI Room (17 tools with strict JSON Schemas).
+/// Builds the validated MCP tool catalog for Blood AI Room (19 tools with strict JSON Schemas).
 pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     let empty_obj_schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#
 
@@ -471,6 +489,8 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
 
     let evidence_diff_schema = r#"{"type":"object","properties":{"base_rev":{"type":"string","minLength":1},"head_rev":{"type":"string","minLength":1}},"required":["base_rev","head_rev"],"additionalProperties":false}"#
 
+    let evidence_symbol_schema = r#"{"type":"object","properties":{"base_rev":{"type":"string","minLength":1,"maxLength":256},"head_rev":{"type":"string","minLength":1,"maxLength":256},"path":{"type":"string","minLength":1},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"quote":{"type":"string"}},"required":["base_rev","head_rev","path","start_line","end_line"],"additionalProperties":false}"#
+    let room_simulate_schema = r#"{"type":"object","properties":{"seed":{"type":"integer","minimum":0},"steps":{"type":"integer","minimum":0}},"required":["seed"],"additionalProperties":false}"#
     let lease_acquire_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"path":{"type":"string","minLength":1},"agent":{"type":"string","minLength":1},"ttl_ms":{"type":"integer","minimum":1,"maximum":3600000}},"required":["card_id","path","agent"],"additionalProperties":false}"#
 
     let lease_release_schema = r#"{"type":"object","properties":{"path":{"type":"string","minLength":1},"agent":{"type":"string","minLength":1}},"required":["path","agent"],"additionalProperties":false}"#
@@ -506,6 +526,10 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
             .with_annotations(read_only_annotations("Read Evidence Lines")),
         mcp.Tool.new("evidence_diff", "Compute a read-only Git commit diff between base_rev and head_rev.", mcp.Schema.parse(evidence_diff_schema)?)
             .with_annotations(read_only_annotations("Diff Commits")),
+        mcp.Tool.new("evidence_symbol_check", "Check semantic staleness of a cited symbol across Git revisions.", mcp.Schema.parse(evidence_symbol_schema)?)
+            .with_annotations(read_only_annotations("Check Symbol Citation")),
+        mcp.Tool.new("room_simulate", "Run a seeded read-only multi-agent chaos simulation.", mcp.Schema.parse(room_simulate_schema)?)
+            .with_annotations(read_only_annotations("Simulate Room")),
         mcp.Tool.new("lease_acquire", "Acquire an exclusive TTL-bounded file lease in the room.", mcp.Schema.parse(lease_acquire_schema)?)
             .with_annotations(state_tool_annotations("Acquire File Lease")),
         mcp.Tool.new("lease_release", "Release a file lease held by the calling agent.", mcp.Schema.parse(lease_release_schema)?)
@@ -1778,6 +1802,34 @@ priv fn tool_evidence_diff(hub: McpHub, args: EvidenceDiffArgs) -> mcp.Tool.Resu
     })
 }
 
+priv fn tool_evidence_symbol_check(hub: McpHub, args: EvidenceSymbolCheckArgs) -> mcp.Tool.Result needs { std.sys.Fs } {
+    if args.base_rev.trim().is_empty() || args.head_rev.trim().is_empty()
+        || args.base_rev.len() > MAX_REVSPEC_BYTES || args.head_rev.len() > MAX_REVSPEC_BYTES
+        || contains_nul(args.base_rev) || contains_nul(args.head_rev) {
+        return tool_domain_error("InvalidRevision", "revision spec must be non-empty, <= 256 bytes, and contain no NUL")
+    }
+    let scope: Vec<str> = [args.path.clone()]
+    if (try validate_solve_scope(scope.view_of())) is .Err(_) {
+        return tool_domain_error("InvalidPath", "path must be a relative file path without traversal or NUL")
+    }
+    if args.start_line == 0 || args.end_line < args.start_line {
+        return tool_domain_error("InvalidRange", "citation range must be 1-based and ordered")
+    }
+    let result = try { check_citation_staleness_semantic(SemanticCitationRequest {
+        repo_path: hub.repo_path.clone(), base_rev: args.base_rev.clone(), head_rev: args.head_rev.clone(),
+        path: args.path.clone(), start_line: args.start_line, end_line: args.end_line, quote: args.quote.clone() ?? "",
+    })? } catch { e => return map_evidence_error(e) }
+    structured_ok(symbol_check_out(result))
+}
+
+priv fn tool_room_simulate(args: RoomSimulateArgs) -> mcp.Tool.Result {
+    let steps = args.steps ?? 120
+    if steps == 0 || steps > 2_000 {
+        return tool_domain_error("InvalidSteps", "steps must be 1..=2000")
+    }
+    structured_ok(run_chaos_simulation(args.seed, steps))
+}
+
 priv fn tool_lease_acquire(mut hub: McpHub, args: LeaseAcquireArgs) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
     let scope_check: Vec<str> = [args.path.clone()]
     if (try validate_solve_scope(scope_check.view_of())) is .Err(e) {
@@ -2089,6 +2141,18 @@ pub fn McpHub.dispatch_tool_call(
         "evidence_diff" => {
             match try call.decode<EvidenceDiffArgs>() {
                 .Ok(args) => { let _ = session.reply_tool(id, tool_evidence_diff(hub, args)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "evidence_symbol_check" => {
+            match try call.decode<EvidenceSymbolCheckArgs>() {
+                .Ok(args) => { let _ = session.reply_tool(id, tool_evidence_symbol_check(hub, args)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "room_simulate" => {
+            match try call.decode<RoomSimulateArgs>() {
+                .Ok(args) => { let _ = session.reply_tool(id, tool_room_simulate(args)) }
                 .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
             }
         }
