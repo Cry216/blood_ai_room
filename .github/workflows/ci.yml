@@ -13,7 +13,7 @@ env:
   BLOOD_VERSION: "0.0.25"
 
 jobs:
-  check-test-build:
+  ubuntu-x86_64:
     name: Blood 0.0.25 (Ubuntu x86-64)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -49,6 +49,110 @@ jobs:
 
       - name: Build & smoke-test binary
         run: |
+          set -euo pipefail
           blood build ai_room.main -o ./ai_room
           ./ai_room --help
           ./ai_room --inspect . package.blood
+          ./ai_room --mcp-config --port 8765
+          rc=0
+          ./ai_room --call http://example.com/mcp room_status "{}" || rc=$?
+          if [ "$rc" -ne 2 ]; then
+            echo "Expected exit code 2 for non-loopback --call, got ${rc}" >&2
+            exit 1
+          fi
+
+  windows-x86_64:
+    name: Blood 0.0.25 (Windows x86-64)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure LLVM toolchain (clang, lld-link, LLVM-C.dll)
+        run: |
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          function Test-ToolAvailable([string]$Name) {
+            if (Test-Path (Join-Path $llvmBin $Name)) { return $true }
+            foreach ($dir in ($env:PATH -split ';')) {
+              if ($dir -and (Test-Path (Join-Path $dir $Name))) { return $true }
+            }
+            return $false
+          }
+          $required = @("clang.exe", "lld-link.exe", "LLVM-C.dll")
+          $missing = $required | Where-Object { -not (Test-ToolAvailable $_) }
+          if ($missing.Count -gt 0) {
+            Write-Host "Missing LLVM components ($($missing -join ', ')); installing LLVM via Chocolatey..."
+            choco install llvm --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          foreach ($item in $required) {
+            if (-not (Test-ToolAvailable $item)) {
+              throw "Required LLVM component not found after setup: $item"
+            }
+          }
+          if (Test-Path $llvmBin) {
+            $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
+      - name: Install pinned Blood 0.0.25 (SHA-256 verified)
+        run: |
+          $ver = $env:BLOOD_VERSION
+          $tmp = Join-Path $env:RUNNER_TEMP "blood-install.ps1"
+          Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/anomalyco/blood/v$ver/tools/install/install.ps1" -OutFile $tmp
+          pwsh -File $tmp -Version $ver -NoPathUpdate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify toolchain
+        run: |
+          clang --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Fetch locked dependencies
+        run: |
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check (frozen, all errors)
+        run: |
+          blood --frozen check --all-errors
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Lint
+        run: |
+          blood lint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test
+        run: |
+          blood test --show-output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build & smoke-test binary
+        run: |
+          blood build ai_room.main -o .\ai_room.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          .\ai_room.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          .\ai_room.exe --inspect . package.blood
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          .\ai_room.exe --mcp-config --port 8765
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          .\ai_room.exe --call http://example.com/mcp room_status "{}"
+          $rc = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+          if ($rc -ne 2) {
+            throw "Expected exit code 2 for non-loopback --call, got $rc"
+          }
