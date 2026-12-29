@@ -12,8 +12,8 @@ test "RoomStore disk persistence and migration idempotency survive close and reo
 
             assert store.path() == db_path
             let versions = store.schema_versions()?
-            assert versions.len() == 4
-            assert versions[0] == 1 && versions[1] == 2 && versions[2] == 3 && versions[3] == 4
+            assert versions.len() == 5
+            assert versions[0] == 1 && versions[1] == 2 && versions[2] == 3 && versions[3] == 4 && versions[4] == 5
 
             let room = store.create_room("room-1", "sample_repo", "/repo/sample")?
             assert room.id == "room-1"
@@ -84,8 +84,8 @@ test "RoomStore disk persistence and migration idempotency survive close and reo
             defer RoomStore.close(move store2)
 
             let versions2 = store2.schema_versions()?
-            assert versions2.len() == 4
-            assert versions2[0] == 1 && versions2[1] == 2 && versions2[2] == 3 && versions2[3] == 4
+            assert versions2.len() == 5
+            assert versions2[0] == 1 && versions2[1] == 2 && versions2[2] == 3 && versions2[3] == 4 && versions2[4] == 5
 
             let rooms = store2.list_rooms()?
             assert rooms.len() == 1
@@ -810,5 +810,97 @@ test "RoomStore v4 room_messages persists across reopen, filters by cursor/recip
             let .Some(ca2) = store2.get_card("card-a2")? else { assert false; return }
             assert ca2.status == "cancelled"
         }
+    }
+}
+
+test "v5 worktrees and test receipts persist, isolate rooms and cascade" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_v5_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "v5.db")
+        {
+            let store = RoomStore.open(path)?
+            defer RoomStore.close(move store)
+            let _a = store.create_room("a", "a", "repo-a")?
+            let _b = store.create_room("b", "b", "repo-b")?
+            for (id, room) in [("a1", "a"), ("a2", "a"), ("b1", "b")] {
+                let _ = store.create_card(NewSolveCard {
+                    id: id.clone(), room_id: room.clone(), goal: "test", base_commit_oid: "head",
+                })?
+            }
+            let wt = upsert_card_worktree(mut store, UpsertCardWorktree {
+                card_id: "a1", branch: "ai-room/shared", worktree_path: "tree-a", base_commit_oid: "head",
+            })?
+            assert wt.status == "active" && wt.created_at_ns > 0
+            assert (try upsert_card_worktree(mut store, UpsertCardWorktree {
+                card_id: "a2", branch: "ai-room/shared", worktree_path: "tree-2", base_commit_oid: "head",
+            })) is .Err(.Conflict { .. })
+            update_card_worktree_status(mut store, "a1", "cleaned")?
+            let reused = upsert_card_worktree(mut store, UpsertCardWorktree {
+                card_id: "a2", branch: "ai-room/shared", worktree_path: "tree-2", base_commit_oid: "head",
+            })?
+            assert reused.status == "active"
+            let updated = upsert_card_worktree(mut store, UpsertCardWorktree {
+                card_id: "a1", branch: "ai-room/other", worktree_path: "tree-a2", base_commit_oid: "new",
+            })?
+            assert updated.created_at_ns == wt.created_at_ns && updated.worktree_path == "tree-a2"
+            let _ = upsert_card_worktree(mut store, UpsertCardWorktree {
+                card_id: "b1", branch: "ai-room/b", worktree_path: "tree-b", base_commit_oid: "head",
+            })?
+            assert list_card_worktrees_for_room(mut store, "a")?.len() == 2
+            assert list_card_worktrees_for_room(mut store, "b")?.len() == 1
+            assert list_card_worktrees_for_room(mut store, "missing")?.is_empty()
+            let first = record_card_test_run(mut store, NewCardTestRun {
+                card_id: "a1", commit_oid: "head", passed: false, exit_code: 1,
+                duration_ms: 12, output_hash: "hash1", stdout_tail: "out", stderr_tail: "err",
+            })?
+            let last = record_card_test_run(mut store, NewCardTestRun {
+                card_id: "a1", commit_oid: "new", passed: true, exit_code: 0,
+                duration_ms: 13, output_hash: "hash2", stdout_tail: "ok", stderr_tail: "",
+            })?
+            assert last.id > first.id
+            assert get_latest_card_test_run(mut store, "a1")? == .Some(last.clone())
+            let runs = list_card_test_runs(mut store, "a1", 1)?
+            assert runs.len() == 1 && runs[0].id == last.id
+            assert list_card_test_runs(mut store, "a1", 0)?.is_empty()
+            assert list_card_test_runs(mut store, "a2", 100)?.is_empty()
+        }
+        {
+            let store = RoomStore.open(path)?
+            defer RoomStore.close(move store)
+            assert get_card_worktree(mut store, "a1")? != .None
+            assert get_latest_card_test_run(mut store, "a1")? != .None
+            let _ = exec_stmt(mut store.db, "DELETE FROM solve_cards WHERE id = ?1",
+                [bsqlite.OwnedVal.text("a1")], "delete test card")?
+            assert get_card_worktree(mut store, "a1")? == .None
+            assert get_latest_card_test_run(mut store, "a1")? == .None
+            assert list_card_worktrees_for_room(mut store, "a")?.len() == 1
+        }
+    }
+}
+
+test "v5 rejects invalid worktree and receipt inputs without writes" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer RoomStore.close(move store)
+        let _ = store.create_room("room", "room", "repo")?
+        let _ = store.create_card(NewSolveCard { id: "card", room_id: "room", goal: "test", base_commit_oid: "head" })?
+        let req = UpsertCardWorktree { card_id: "card", branch: "branch", worktree_path: "path", base_commit_oid: "head" }
+        assert (try upsert_card_worktree(mut store, UpsertCardWorktree { card_id: "missing", ..req.clone() })) is .Err(.NotFound { .. })
+        assert (try upsert_card_worktree(mut store, UpsertCardWorktree { branch: "", ..req.clone() })) is .Err(.InvalidInput { .. })
+        assert (try upsert_card_worktree(mut store, UpsertCardWorktree { worktree_path: "bad\u{0}path", ..req.clone() })) is .Err(.InvalidInput { .. })
+        assert (try upsert_card_worktree(mut store, UpsertCardWorktree { status: "invalid", ..req.clone() })) is .Err(.InvalidInput { .. })
+        assert (try update_card_worktree_status(mut store, "missing", "active")) is .Err(.NotFound { .. })
+        assert (try update_card_worktree_status(mut store, "card", "invalid")) is .Err(.InvalidInput { .. })
+        let run = NewCardTestRun { card_id: "card", commit_oid: "head", passed: true,
+            exit_code: 0, duration_ms: 1, output_hash: "hash", stdout_tail: "", stderr_tail: "" }
+        assert (try record_card_test_run(mut store, NewCardTestRun { card_id: "missing", ..run.clone() })) is .Err(.NotFound { .. })
+        assert (try record_card_test_run(mut store, NewCardTestRun { commit_oid: "", ..run.clone() })) is .Err(.InvalidInput { .. })
+        assert (try record_card_test_run(mut store, NewCardTestRun { output_hash: "x\u{0}", ..run.clone() })) is .Err(.InvalidInput { .. })
+        assert (try record_card_test_run(mut store, NewCardTestRun { stdout_tail: "bad\u{0}", ..run.clone() })) is .Err(.InvalidInput { .. })
+        assert (try record_card_test_run(mut store, NewCardTestRun { stdout_tail: "x".repeat(4097), ..run.clone() })) is .Err(.InvalidInput { .. })
+        assert (try record_card_test_run(mut store, NewCardTestRun { stderr_tail: "x".repeat(4097), ..run.clone() })) is .Err(.InvalidInput { .. })
+        assert (try record_card_test_run(mut store, NewCardTestRun { duration_ms: 9_223_372_036_854_775_808, ..run.clone() })) is .Err(.InvalidInput { .. })
+        assert get_latest_card_test_run(mut store, "card")? == .None
     }
 }

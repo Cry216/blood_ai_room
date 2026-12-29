@@ -265,6 +265,16 @@ priv fn build_migrations() -> Vec<SchemaMigration> {
                 "CREATE INDEX IF NOT EXISTS idx_room_messages_room_id ON room_messages(room_id, id)",
             ],
         },
+        SchemaMigration {
+            version: 5,
+            name: "0005_worktrees_and_test_runs",
+            stmts: [
+                "CREATE TABLE IF NOT EXISTS card_worktrees (card_id TEXT PRIMARY KEY REFERENCES solve_cards(id) ON DELETE CASCADE, branch TEXT NOT NULL, worktree_path TEXT NOT NULL, base_commit_oid TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('active', 'merged', 'cleaned')), created_at_ns INTEGER NOT NULL, updated_at_ns INTEGER NOT NULL)",
+                "CREATE INDEX IF NOT EXISTS idx_card_worktrees_status ON card_worktrees(status)",
+                "CREATE TABLE IF NOT EXISTS card_test_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, card_id TEXT NOT NULL REFERENCES solve_cards(id) ON DELETE CASCADE, commit_oid TEXT NOT NULL, passed INTEGER NOT NULL CHECK (passed IN (0, 1)), exit_code INTEGER NOT NULL, duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0), output_hash TEXT NOT NULL, stdout_tail TEXT NOT NULL, stderr_tail TEXT NOT NULL, created_at_ns INTEGER NOT NULL)",
+                "CREATE INDEX IF NOT EXISTS idx_card_test_runs_card ON card_test_runs(card_id, id)",
+            ],
+        },
     ]
 }
 
@@ -2268,4 +2278,235 @@ pub fn RoomStore.list_recent_messages(
         out.push(decode_room_message_row(rows[idx].view_of())?)
     }
     out
+}
+
+@derive(Eq, Show)
+priv struct UpsertCardWorktree {
+    card_id: str
+    branch: str
+    worktree_path: str
+    base_commit_oid: str
+    status: str = "active"
+}
+
+@derive(Eq, Show)
+priv struct CardWorktreeRecord {
+    card_id: str
+    branch: str
+    worktree_path: str
+    base_commit_oid: str
+    status: str
+    created_at_ns: i64
+    updated_at_ns: i64
+}
+
+@derive(Eq, Show)
+priv struct NewCardTestRun {
+    card_id: str
+    commit_oid: str
+    passed: bool
+    exit_code: i32
+    duration_ms: u64
+    output_hash: str
+    stdout_tail: str
+    stderr_tail: str
+}
+
+@derive(Eq, Show)
+priv struct CardTestRunRecord {
+    id: i64
+    card_id: str
+    commit_oid: str
+    passed: bool
+    exit_code: i32
+    duration_ms: u64
+    output_hash: str
+    stdout_tail: str
+    stderr_tail: str
+    created_at_ns: i64
+}
+
+priv fn validate_worktree_field(value: str) fails { StoreError } {
+    if value.trim().is_empty() || has_nul_byte(value) {
+        fail StoreError.InvalidInput { detail: "worktree field must be non-empty without NUL bytes" }
+    }
+}
+
+priv fn validate_worktree_status(status: str) fails { StoreError } {
+    if status != "active" && status != "merged" && status != "cleaned" {
+        fail StoreError.InvalidInput { detail: "invalid worktree status" }
+    }
+}
+
+priv fn decode_card_worktree(row: [bsqlite.OwnedVal]) -> CardWorktreeRecord fails { StoreError } {
+    CardWorktreeRecord {
+        card_id: cell_str(row, 0, "card_worktrees")?,
+        branch: cell_str(row, 1, "card_worktrees")?,
+        worktree_path: cell_str(row, 2, "card_worktrees")?,
+        base_commit_oid: cell_str(row, 3, "card_worktrees")?,
+        status: cell_str(row, 4, "card_worktrees")?,
+        created_at_ns: cell_i64(row, 5, "card_worktrees")?,
+        updated_at_ns: cell_i64(row, 6, "card_worktrees")?,
+    }
+}
+
+priv fn decode_card_test_run(row: [bsqlite.OwnedVal]) -> CardTestRunRecord fails { StoreError } {
+    CardTestRunRecord {
+        id: cell_i64(row, 0, "card_test_runs")?,
+        card_id: cell_str(row, 1, "card_test_runs")?,
+        commit_oid: cell_str(row, 2, "card_test_runs")?,
+        passed: cell_bool(row, 3, "card_test_runs")?,
+        exit_code: cell_i64(row, 4, "card_test_runs")?.to_i32(),
+        duration_ms: cell_u64(row, 5, "card_test_runs")?,
+        output_hash: cell_str(row, 6, "card_test_runs")?,
+        stdout_tail: cell_str(row, 7, "card_test_runs")?,
+        stderr_tail: cell_str(row, 8, "card_test_runs")?,
+        created_at_ns: cell_i64(row, 9, "card_test_runs")?,
+    }
+}
+
+priv fn get_card_worktree(mut store: RoomStore, card_id: str) -> Option<CardWorktreeRecord>
+    needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_rows(mut store.db,
+        "SELECT card_id, branch, worktree_path, base_commit_oid, status, created_at_ns, updated_at_ns FROM card_worktrees WHERE card_id = ?1",
+        [bsqlite.OwnedVal.text(card_id)], "get_card_worktree")?
+    let .Some(row) = rows.get_view(0) else { return .None }
+    .Some(decode_card_worktree(row.view_of())?)
+}
+
+priv fn list_card_worktrees_for_room(mut store: RoomStore, room_id: str) -> Vec<CardWorktreeRecord>
+    needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_rows(mut store.db,
+        "SELECT w.card_id, w.branch, w.worktree_path, w.base_commit_oid, w.status, w.created_at_ns, w.updated_at_ns FROM card_worktrees w JOIN solve_cards c ON c.id = w.card_id WHERE c.room_id = ?1 ORDER BY w.created_at_ns ASC, w.card_id ASC",
+        [bsqlite.OwnedVal.text(room_id)], "list_card_worktrees_for_room")?
+    let out: Vec<CardWorktreeRecord> = []
+    for row in rows { out.push(decode_card_worktree(row.view_of())?) }
+    out
+}
+
+priv fn upsert_card_worktree(mut store: RoomStore, req: UpsertCardWorktree) -> CardWorktreeRecord
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    validate_worktree_field(req.card_id)?
+    validate_worktree_field(req.branch)?
+    validate_worktree_field(req.worktree_path)?
+    validate_worktree_field(req.base_commit_oid)?
+    validate_worktree_status(req.status)?
+    let now_ns = sync_clock(mut store.db)
+    run_tx(mut store.db, "upsert_card_worktree") { mut tx =>
+        try {
+            let card = query_rows(mut tx, "SELECT id FROM solve_cards WHERE id = ?1",
+                [bsqlite.OwnedVal.text(req.card_id)], "upsert_card_worktree card")?
+            if card.is_empty() { fail StoreError.NotFound { entity: "solve_card", id: req.card_id.clone() } }
+            if req.status == "active" {
+                let occupied = query_rows(mut tx,
+                    "SELECT card_id FROM card_worktrees WHERE branch = ?1 AND status = 'active' AND card_id != ?2 LIMIT 1",
+                    [bsqlite.OwnedVal.text(req.branch), bsqlite.OwnedVal.text(req.card_id)], "upsert_card_worktree branch")?
+                if !occupied.is_empty() { fail StoreError.Conflict { detail: "active worktree branch is already in use" } }
+            }
+            let _ = exec_stmt(mut tx,
+                "INSERT INTO card_worktrees(card_id, branch, worktree_path, base_commit_oid, status, created_at_ns, updated_at_ns) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) ON CONFLICT(card_id) DO UPDATE SET branch = excluded.branch, worktree_path = excluded.worktree_path, base_commit_oid = excluded.base_commit_oid, status = excluded.status, updated_at_ns = excluded.updated_at_ns",
+                [bsqlite.OwnedVal.text(req.card_id), bsqlite.OwnedVal.text(req.branch),
+                 bsqlite.OwnedVal.text(req.worktree_path), bsqlite.OwnedVal.text(req.base_commit_oid),
+                 bsqlite.OwnedVal.text(req.status), bsqlite.OwnedVal.Int(now_ns)], "upsert_card_worktree")?
+        }
+    }?
+    let .Some(record) = get_card_worktree(mut store, req.card_id)? else {
+        fail StoreError.Internal { detail: "worktree missing after upsert" }
+    }
+    record
+}
+
+priv fn update_card_worktree_status(mut store: RoomStore, card_id: str, status: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    validate_worktree_field(card_id)?
+    validate_worktree_status(status)?
+    let now_ns = sync_clock(mut store.db)
+    let changed = exec_stmt(mut store.db,
+        "UPDATE card_worktrees SET status = ?1, updated_at_ns = ?2 WHERE card_id = ?3",
+        [bsqlite.OwnedVal.text(status), bsqlite.OwnedVal.Int(now_ns), bsqlite.OwnedVal.text(card_id)],
+        "update_card_worktree_status")?
+    if changed == 0 { fail StoreError.NotFound { entity: "card_worktree", id: card_id.clone() } }
+}
+
+priv fn record_card_test_run(mut store: RoomStore, run: NewCardTestRun) -> CardTestRunRecord
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    validate_worktree_field(run.card_id)?
+    validate_worktree_field(run.commit_oid)?
+    validate_worktree_field(run.output_hash)?
+    if has_nul_byte(run.stdout_tail) || has_nul_byte(run.stderr_tail)
+        || run.stdout_tail.len() > 4_096 || run.stderr_tail.len() > 4_096
+        || run.duration_ms > 9_223_372_036_854_775_807 {
+        fail StoreError.InvalidInput { detail: "invalid test output tails or duration" }
+    }
+    let now_ns = sync_clock(mut store.db)
+    let id = run_tx(mut store.db, "record_card_test_run") { mut tx =>
+        try {
+            let card = query_rows(mut tx, "SELECT id FROM solve_cards WHERE id = ?1",
+                [bsqlite.OwnedVal.text(run.card_id)], "record_card_test_run card")?
+            if card.is_empty() { fail StoreError.NotFound { entity: "solve_card", id: run.card_id.clone() } }
+            let _ = exec_stmt(mut tx,
+                "INSERT INTO card_test_runs(card_id, commit_oid, passed, exit_code, duration_ms, output_hash, stdout_tail, stderr_tail, created_at_ns) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                [bsqlite.OwnedVal.text(run.card_id), bsqlite.OwnedVal.text(run.commit_oid),
+                 bsqlite.OwnedVal.Int(if run.passed { 1 } else { 0 }), bsqlite.OwnedVal.Int(run.exit_code.to_i64()),
+                 bsqlite.OwnedVal.Int(run.duration_ms.to_i64()), bsqlite.OwnedVal.text(run.output_hash),
+                 bsqlite.OwnedVal.text(run.stdout_tail), bsqlite.OwnedVal.text(run.stderr_tail),
+                 bsqlite.OwnedVal.Int(now_ns)], "record_card_test_run")?
+            tx.last_insert_rowid()
+        }
+    }?
+    let rows = query_rows(mut store.db,
+        "SELECT id, card_id, commit_oid, passed, exit_code, duration_ms, output_hash, stdout_tail, stderr_tail, created_at_ns FROM card_test_runs WHERE id = ?1",
+        [bsqlite.OwnedVal.Int(id)], "record_card_test_run read")?
+    let .Some(row) = rows.get_view(0) else { fail StoreError.Internal { detail: "test run missing after insert" } }
+    decode_card_test_run(row.view_of())?
+}
+
+priv fn get_latest_card_test_run(mut store: RoomStore, card_id: str) -> Option<CardTestRunRecord>
+    needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_rows(mut store.db,
+        "SELECT id, card_id, commit_oid, passed, exit_code, duration_ms, output_hash, stdout_tail, stderr_tail, created_at_ns FROM card_test_runs WHERE card_id = ?1 ORDER BY id DESC LIMIT 1",
+        [bsqlite.OwnedVal.text(card_id)], "get_latest_card_test_run")?
+    let .Some(row) = rows.get_view(0) else { return .None }
+    .Some(decode_card_test_run(row.view_of())?)
+}
+
+priv fn list_card_test_runs(mut store: RoomStore, card_id: str, limit: u64) -> Vec<CardTestRunRecord>
+    needs { std.sys.Fs } fails { StoreError } {
+    if limit == 0 { return [] }
+    let capped = if limit > MAX_HISTORY_LIMIT { MAX_HISTORY_LIMIT } else { limit }
+    let rows = query_rows(mut store.db,
+        "SELECT id, card_id, commit_oid, passed, exit_code, duration_ms, output_hash, stdout_tail, stderr_tail, created_at_ns FROM card_test_runs WHERE card_id = ?1 ORDER BY id DESC LIMIT ?2",
+        [bsqlite.OwnedVal.text(card_id), bsqlite.OwnedVal.Int(capped.to_i64())], "list_card_test_runs")?
+    let out: Vec<CardTestRunRecord> = []
+    for row in rows { out.push(decode_card_test_run(row.view_of())?) }
+    out
+}
+
+priv fn RoomStore.upsert_card_worktree(mut store: RoomStore, req: UpsertCardWorktree) -> CardWorktreeRecord
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    upsert_card_worktree(mut store, req)?
+}
+priv fn RoomStore.get_card_worktree(mut store: RoomStore, card_id: str) -> Option<CardWorktreeRecord>
+    needs { std.sys.Fs } fails { StoreError } {
+    get_card_worktree(mut store, card_id)?
+}
+priv fn RoomStore.list_card_worktrees_for_room(mut store: RoomStore, room_id: str) -> Vec<CardWorktreeRecord>
+    needs { std.sys.Fs } fails { StoreError } {
+    list_card_worktrees_for_room(mut store, room_id)?
+}
+priv fn RoomStore.update_card_worktree_status(mut store: RoomStore, card_id: str, status: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    update_card_worktree_status(mut store, card_id, status)?
+}
+priv fn RoomStore.record_card_test_run(mut store: RoomStore, run: NewCardTestRun) -> CardTestRunRecord
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    record_card_test_run(mut store, run)?
+}
+priv fn RoomStore.get_latest_card_test_run(mut store: RoomStore, card_id: str) -> Option<CardTestRunRecord>
+    needs { std.sys.Fs } fails { StoreError } {
+    get_latest_card_test_run(mut store, card_id)?
+}
+priv fn RoomStore.list_card_test_runs(mut store: RoomStore, card_id: str, limit: u64) -> Vec<CardTestRunRecord>
+    needs { std.sys.Fs } fails { StoreError } {
+    list_card_test_runs(mut store, card_id, limit)?
 }

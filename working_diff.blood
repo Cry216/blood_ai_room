@@ -21,7 +21,7 @@ priv struct WorkingTreeDiff {
 priv const WORKING_DIFF_FILE_LIMIT: u64 = 1_048_576
 priv const WORKING_DIFF_PATCH_LIMIT: u64 = 262_144
 
-priv fn working_diff_file(repo: git.Repo, path: str) -> Vec<u8> needs { std.sys.Fs } fails { EvidenceError } {
+priv fn working_diff_file(repo: git.Repo, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { EvidenceError } {
     let abs = std.path.join(repo.root, path)
     let fd = try { std.sys.Fs.open(abs, .ReadNonBlockNoFollow)? } catch {
         std.sys.IoError { path: io_path, kind } => fail EvidenceError.Repo(RepoError.IoFailure { detail: "$io_path: $kind" })
@@ -30,9 +30,10 @@ priv fn working_diff_file(repo: git.Repo, path: str) -> Vec<u8> needs { std.sys.
     let info = try { std.sys.Fs.stat_fd(fd)? } catch {
         std.sys.IoError { path: io_path, kind } => fail EvidenceError.Repo(RepoError.IoFailure { detail: "$io_path: $kind" })
     }
-    if info.kind != .File || info.len > WORKING_DIFF_FILE_LIMIT {
+    if info.kind != .File {
         fail EvidenceError.Repo(RepoError.NotAFile { path: path.clone() })
     }
+    if info.len > WORKING_DIFF_FILE_LIMIT { return .None }
     let bytes = std.bytes.Bytes.new()
     while bytes.len() <= WORKING_DIFF_FILE_LIMIT {
         let read = try { std.sys.Fs.read_some_max(fd, mut bytes, WORKING_DIFF_FILE_LIMIT + 1 - bytes.len())? } catch {
@@ -40,10 +41,8 @@ priv fn working_diff_file(repo: git.Repo, path: str) -> Vec<u8> needs { std.sys.
         }
         if read == 0 { break }
     }
-    if bytes.len() > WORKING_DIFF_FILE_LIMIT {
-        fail EvidenceError.Repo(RepoError.NotAFile { path: path.clone() })
-    }
-    std.bytes.Bytes.into_vec(move bytes)
+    if bytes.len() > WORKING_DIFF_FILE_LIMIT { return .None }
+    .Some(std.bytes.Bytes.into_vec(move bytes))
 }
 
 priv fn working_diff_display_path(path: str) -> str {
@@ -69,22 +68,28 @@ priv fn working_diff_entries(
     for fd in raw {
         if section == "staged" { result.staged_count += 1 } else { result.unstaged_count += 1 }
         if result.truncated { continue }
-        let old_bytes = read_optional_blob(mut store, fd.old_oid, fd.old_mode)?
-        let new_bytes = if section == "unstaged" && is_regular_file_mode(fd.new_mode) {
+        let safe_path = working_diff_display_path(fd.path)
+        let unstaged_bytes: Option<Vec<u8>> = if section == "unstaged" && is_regular_file_mode(fd.new_mode) {
             working_diff_file(repo, fd.path)?
         } else {
-            read_optional_blob(mut store, fd.new_oid, fd.new_mode)?
+            .Some(read_optional_blob(mut store, fd.new_oid, fd.new_mode)?)
         }
-        let safe_path = working_diff_display_path(fd.path)
-        let is_binary = is_blob_binary_or_bad_utf8(old_bytes.view_of())
-            || is_blob_binary_or_bad_utf8(new_bytes.view_of())
-        let patch = if is_binary {
-            "diff --git a/${safe_path} b/${safe_path}\nBinary files differ\n"
-        } else {
-            std.bytes.Bytes.into_str_lossy(git.diff.format_file_patch(
-                safe_path, fd.old_mode, fd.new_mode, fd.old_oid, fd.new_oid,
-                old_bytes.view_of(), new_bytes.view_of(), 3,
-            ))
+        let (is_binary, patch) = match unstaged_bytes {
+            .None => (true, "diff --git a/${safe_path} b/${safe_path}\nFile exceeds 1 MiB working-tree diff limit\n")
+            .Some(new_bytes) => {
+                let old_bytes = read_optional_blob(mut store, fd.old_oid, fd.old_mode)?
+                let binary = is_blob_binary_or_bad_utf8(old_bytes.view_of())
+                    || is_blob_binary_or_bad_utf8(new_bytes.view_of())
+                let formatted = if binary {
+                    "diff --git a/${safe_path} b/${safe_path}\nBinary files differ\n"
+                } else {
+                    std.bytes.Bytes.into_str_lossy(git.diff.format_file_patch(
+                        safe_path, fd.old_mode, fd.new_mode, fd.old_oid, fd.new_oid,
+                        old_bytes.view_of(), new_bytes.view_of(), 3,
+                    ))
+                }
+                (binary, formatted)
+            }
         }
         if patch.len() > WORKING_DIFF_PATCH_LIMIT - patch_bytes {
             result.truncated = true
