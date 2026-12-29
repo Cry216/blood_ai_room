@@ -26,17 +26,18 @@ function Step([string]$Label, [string]$Tool, [object]$Arguments) {
 }
 
 $files = (Invoke-Room evidence_list @{}).files
+$occupied = @((Invoke-Room room_status @{}).active_leases | ForEach-Object { $_.path })
 $path = $null
 $line = $null
 foreach ($candidate in $files) {
     # The hub rejects these paths in solve scopes, even if Git tracks them.
-    if ($candidate -match '[\\*?:]' -or $candidate -match '[\x00-\x1f]') { continue }
+    if ($candidate -match '[\\*?:]' -or $candidate -match '[\x00-\x1f]' -or $occupied -contains $candidate) { continue }
     try {
         $read = Invoke-Room evidence_read @{ path = $candidate; start_line = 1; end_line = 1 }
         if ($read.total_lines -gt 0) { $path = $candidate; $line = $read.content; break }
     } catch { continue } # Binary, invalid UTF-8 or unreadable; try another tracked file.
 }
-if (-not $path) { throw 'No nonempty HEAD-tracked UTF-8 text file with a valid scope path; cannot make a verified citation.' }
+if (-not $path) { throw 'No unleased nonempty HEAD-tracked UTF-8 text file with a valid scope path; try again when a lease expires.' }
 # The empty quote is a valid HEAD-verified line citation for complex first lines.
 $quote = ''
 if ($line -match '^\s*1 \| ([A-Za-z0-9_]+)') { $quote = $Matches[1] }

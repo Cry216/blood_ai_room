@@ -28,6 +28,10 @@ if ! files=$(call evidence_list '{}'); then
     echo 'Cannot list HEAD files; start ai_room --web on a Git repository first.' >&2
     exit 1
 fi
+if ! status=$(call room_status '{}'); then
+    echo 'Cannot inspect existing room leases; check the server and token.' >&2
+    exit 1
+fi
 paths=$(printf '%s\n' "$files" | awk '
     match($0, /"files"[[:space:]]*:[[:space:]]*\[/) {
         rest = substr($0, RSTART + RLENGTH)
@@ -55,6 +59,9 @@ IFS='
 '
 set -f
 for candidate in $paths; do
+    if printf '%s\n' "$status" | grep -Fq "\"path\":$candidate"; then
+        continue
+    fi
     if read_result=$(call evidence_read "{\"path\":$candidate,\"start_line\":1,\"end_line\":1}" 2>/dev/null); then
         if ! printf '%s\n' "$read_result" | grep -q '"total_lines":0'; then
             path_json=$candidate
@@ -65,7 +72,7 @@ done
 set +f
 IFS=$old_ifs
 if [ -z "$path_json" ]; then
-    echo 'No nonempty HEAD-tracked UTF-8 text file with a valid scope path; cannot make a verified citation.' >&2
+    echo 'No unleased nonempty HEAD-tracked UTF-8 text file with a valid scope path; try again when a lease expires.' >&2
     exit 1
 fi
 # A plain first-line word is verbatim; empty quotes still verify HEAD path and

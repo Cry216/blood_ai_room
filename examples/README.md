@@ -11,4 +11,4 @@ Open **http://127.0.0.1:8300/** before running terminal 2. Watch the chat, accep
 
 Pass the binary path and MCP URL as the first two arguments, or set `AI_ROOM_BIN` and `AI_ROOM_URL`. For a different port, start the server with `--port 8398`, then use `./examples/live_demo.sh ./ai_room http://127.0.0.1:8398/mcp` or `.\examples\live_demo.ps1 .\ai_room.exe http://127.0.0.1:8398/mcp`. If the server uses `AI_ROOM_TOKEN`, export/set the same environment variable in terminal 2; the scripts inherit it. Append `--fast` (shell) or `-Fast` (PowerShell) to omit the brief animation pauses.
 
-The scripts skip unreadable/binary/empty tracked files and fail with a clear message when no file can supply a valid line-1 citation. They stop on the first MCP error (for example, a wrong token or an existing conflicting lease); use a fresh room database if you want to reset the demo.
+The scripts skip leased/unreadable/binary/empty tracked files and fail with a clear message when no file can supply a valid line-1 citation. They stop on the first MCP error (for example, a wrong token or a race with another lease holder); use a fresh room database if you want to reset the demo.
