@@ -48,7 +48,7 @@ flowchart LR
 
 ### 1. Get the Binary
 
-**Option A — Download a prebuilt release binary** from [GitHub Releases](https://github.com/Cry216/blood_ai_room/releases):
+**Option A — Download a prebuilt release binary** from [GitHub Releases](https://github.com/Cry216/blood_ai_room/releases) (compiled with `BLOOD_CPU=generic` for broad x86-64 compatibility without requiring AVX2):
 - Linux x86-64: `ai_room-<tag>-linux-x86_64.tar.gz`
 - Windows x86-64: `ai_room-<tag>-windows-x86_64.zip`
 
@@ -60,8 +60,10 @@ Verify your download against `SHA256SUMS.txt` from the same release before runni
 <summary>Linux (Clang 16+)</summary>
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o /tmp/blood-install.sh
-sh /tmp/blood-install.sh --version 0.0.25
+tmp="$(mktemp -d)"
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o "${tmp}/install.sh"
+sh "${tmp}/install.sh" --version 0.0.25
+rm -rf "${tmp}"
 export PATH="$HOME/.blood/bin:$PATH"
 
 git clone https://github.com/Cry216/blood_ai_room.git

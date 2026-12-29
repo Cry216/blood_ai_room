@@ -7,8 +7,10 @@ Thank you for contributing to **Blood AI Room**. Keep changes focused, verifiabl
 - **Pinned Blood toolchain (`0.0.25`):** Declared in `package.blood` (`toolchain: "0.0.25"`) and BLAKE3-locked in `package.lock`. **Do not silently upgrade the Blood toolchain version** in unrelated PRs.
   - **Linux / macOS (SHA-256 verified):**
     ```sh
-    curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o /tmp/blood-install.sh
-    sh /tmp/blood-install.sh --version 0.0.25
+    tmp="$(mktemp -d)"
+    curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o "${tmp}/install.sh"
+    sh "${tmp}/install.sh" --version 0.0.25
+    rm -rf "${tmp}"
     export PATH="$HOME/.blood/bin:$PATH"
     blood --version
     ```

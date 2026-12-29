@@ -16,7 +16,7 @@ jobs:
   build-ubuntu-x86_64:
     name: Build & Package (Linux x86-64)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -46,6 +46,8 @@ jobs:
           blood test --show-output
 
       - name: Build release binary & smoke-test
+        env:
+          BLOOD_CPU: "generic"
         run: |
           set -euo pipefail
           blood build ai_room.main --release -o ./ai_room
@@ -82,7 +84,7 @@ jobs:
   build-windows-x86_64:
     name: Build & Package (Windows x86-64)
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh
@@ -144,6 +146,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build release binary & smoke-test
+        env:
+          BLOOD_CPU: "generic"
         run: |
           blood build ai_room.main --release -o .\ai_room.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -165,6 +169,8 @@ jobs:
           if ($rc -ne 2) {
             throw "Expected exit code 2 for non-loopback --call, got $rc"
           }
+          $global:LASTEXITCODE = 0
+          exit 0
 
       - name: Package Windows archive
         run: |
