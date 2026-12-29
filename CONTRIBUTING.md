@@ -23,6 +23,7 @@ Thank you for contributing to **Blood AI Room**. Keep changes focused, verifiabl
     ```
 - **Native compiler & linker:**
   - **Linux:** Clang 16+ (`clang --version`).
+  - **macOS (Apple Silicon / arm64, macOS 15+):** Xcode Command Line Tools (`clang --version`).
   - **Windows:** Clang 16+, `lld-link.exe`, `LLVM-C.dll` (LLVM), MSVC Build Tools (C++ workload), and Windows 10/11 SDK.
 - **Locked dependencies:** Run `blood pkg fetch` once after cloning to populate the local cache from `package.lock`.
 
@@ -48,12 +49,14 @@ blood build ai_room.main -o .\ai_room.exe
 All four commands must exit `0`:
 - `blood --frozen check --all-errors` must succeed against the locked dependency graph.
 - `blood lint` must report **`0 lint findings`**.
-- `blood test --show-output` must pass with **`0` failed, skipped, or refused tests** (currently **`93/93` passing**, including formal `pkg/verify` safety, liveness, conformance, and linearizability proofs, deterministic chaos simulation, symbol-anchor tests, MCP & Web UI security tests, and headless TUI tests).
-- Sanity-check the built binary with the same 4 CLI smoke tests enforced in CI:
+- `blood test --show-output` must pass with **`0` failed, skipped, or refused tests** (currently **`112/112` passing**, including formal `pkg/verify` safety, liveness, real-engine conformance across all 4 `/solve` modes, TTL lease linearizability, 7 shrinking PBT security fuzz suites, deterministic chaos simulation, symbol-anchor tests, all 21 MCP tools + Prompts + Resources, Web UI security tests, and headless TUI Plan A/B tests).
+- Sanity-check the built binary with CLI smoke tests:
   ```sh
+  ./ai_room --version
   ./ai_room --help
   ./ai_room --inspect . package.blood
   ./ai_room --mcp-config --port 8765
+  ./ai_room --unknown-flag                                   # must exit with code 2
   ./ai_room --call http://example.com/mcp room_status "{}"  # must exit with code 2
   ```
 
@@ -82,5 +85,5 @@ Every change must preserve the invariants listed here and in [AGENTS.md](AGENTS.
 
 1. Branch from `main` using a descriptive branch name (e.g., `fix/...` or `feat/...`).
 2. Keep PRs tightly scoped and document any protocol, CLI, or schema impact accurately.
-3. Run the full local verification gate above and confirm both the **Ubuntu x86-64** and **Windows x86-64** CI checks pass on your PR.
+3. Run the full local verification gate above and confirm the **Ubuntu x86-64**, **Windows x86-64**, and **macOS arm64** CI checks pass on your PR.
 4. Do not push directly to `main`.

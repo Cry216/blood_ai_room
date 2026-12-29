@@ -135,7 +135,7 @@ test "HTTP-MCP loopback security fence: health, 401 auth, 403 Host/Origin, 413 b
                 let tl1 = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_rpc_req("11", "tools/list", "{}"), secret, sid1, "")?)?
                 assert tl1.status == 200
                 let tl1_val = mcp_test_result_val(jsonrpc.parse_response_bytes(tl1.bytes())?)?
-                assert tl1_val.get_view("tools") is .Some(ts) && ts.len() == 19
+                assert tl1_val.get_view("tools") is .Some(ts) && ts.len() == 21
 
                 let mk_card = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_legacy_tool_call("12", "solve_create", r#"{"card_id":"c-shared","goal":"Shared lease test","mode":"normal","scope":["src/budget.txt"]}"#), secret, sid1, "")?)?
                 assert mk_card.status == 200
@@ -665,10 +665,13 @@ test "mcp-config outputs valid copy-paste JSON, rejects non-loopback URLs, and n
 
         let parsed = std.json.Value.parse(out)?
         assert parsed.is_object()
+        assert !out.contains("\"clients\"")
         assert parsed.get_view("endpoint") is .Some(ep) && ep.as_str() == .Some("http://127.0.0.1:8765/mcp")
-        assert parsed.get_view("streamable_http") is .Some(sh) && sh.is_object()
-        assert parsed.get_view("stdio_proxy") is .Some(sp) && sp.is_object()
+        assert parsed.get_view("streamable_http") is .Some(sh) && sh.is_object() && sh.get_view("mcpServers") is .Some(_)
+        assert parsed.get_view("stdio_proxy") is .Some(sp) && sp.is_object() && sp.get_view("mcpServers") is .Some(_)
         assert parsed.get_view("cli_bridge") is .Some(cb) && cb.is_object()
+        assert parsed.get_view("claude_code") is .Some(_)
+        assert parsed.get_view("codex_toml") is .Some(_)
 
         // Non-loopback URL MUST be rejected with exit code 2
         std.sys.Stdio.Capture.clear_stdout()
@@ -918,5 +921,101 @@ test "mcp-call refuses 302 redirects without Authorization leak and sanitizes AN
             a.load(std.sync.Ordering.Acquire)
         })
         assert !leaked
+    }
+}
+
+test "mcp-stdio handles prompts/list, prompts/get, resources/list, resources/read and start CLI helpers resolve external temp DB" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_stdio_surface_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_dir = create_sample_fixture_repo(tmp.path())?
+        let db_path = std.path.join(tmp.path(), "stdio.db")
+
+        let input = "${mcp_test_init_msg("1", "2025-11-25")}\n${mcp_test_initialized_note()}\n${mcp_test_rpc_req("2", "prompts/list", "{}")}\n${mcp_test_rpc_req("3", "prompts/get", r#"{"name":"solve-worker","arguments":{"card_id":"c-stdio"}}"#)}\n${mcp_test_rpc_req("4", "resources/list", "{}")}\n${mcp_test_rpc_req("5", "resources/read", r#"{"uri":"airoom://room/workflow"}"#)}\n${mcp_test_rpc_req("6", "resources/read", r#"{"uri":"airoom://room/unknown"}"#)}\n"
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(input)
+            assert run_mcp_stdio_server(db_path, repo_dir) == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let lines = std.text.lines(out.trim())
+            assert lines.len() == 6
+            assert lines[0].contains("solve_submit") && lines[0].contains("HEAD")
+            assert lines[1].contains("solve-worker") && lines[1].contains("solve-arbiter")
+            assert lines[2].contains("c-stdio")
+            assert lines[3].contains("airoom://room/status") && lines[3].contains("airoom://room/workflow")
+            assert lines[4].contains("text/markdown") && lines[4].contains("/solve")
+            assert lines[5].contains("-32002")
+        }
+
+        // Start CLI helpers: parse flags and resolve deterministic external DB path outside repo
+        let .Ok(s_def) = parse_start_cli_args(["start"], 1) else { assert false; return }
+        assert s_def.repo_path == "." && s_def.port == DEFAULT_MCP_HTTP_PORT && !s_def.use_tui
+        let .Ok(s_custom) = parse_start_cli_args(["start", "/my/repo", "--port", "9100", "--tui"], 1) else { assert false; return }
+        assert s_custom.repo_path == "/my/repo" && s_custom.port == 9100 && s_custom.use_tui
+        assert parse_start_cli_args(["start", "--bogus"], 1) is .Err(_)
+
+        assert sanitize_repo_slug("My Repo!! / 2026") == "my_repo_2026"
+        assert sanitize_repo_slug("///") == "repo"
+
+        provide { std.sys.Env.Test } {
+            let fake_tmp = std.path.join(tmp.path(), "env_temp")
+            std.sys.Env.Test.set("TEMP", fake_tmp)
+            let .Ok(p1) = compute_start_db_path("sample_repo", repo_dir) else { assert false; return }
+            let .Ok(p2) = compute_start_db_path("sample_repo", "$repo_dir/") else { assert false; return }
+            assert p1 == p2
+            assert p1.contains("blood_ai_room") && p1.contains("sample_repo_") && p1.ends_with(".db")
+            assert !p1.starts_with(repo_dir)
+        }
+    }
+}
+
+test "HTTP-MCP enforces auth and serves prompts/resources in 2026-07-28 stateless mode with SEP-2164 unknown URI translation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_http_pr_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_dir = create_sample_fixture_repo(tmp.path())?
+        let db_path = std.path.join(tmp.path(), "http_pr.db")
+        let secret = "pr-bearer-token-42"
+
+        let state = open_mcp_http_state(db_path, repo_dir)?
+        let cfg = McpHttpConfig { bearer_token: .Some(std.Redacted.new<str>(secret.clone())) }
+        provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+            // Unauthenticated prompts/list and resources/read must fail 401
+            let unauth_p = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_modern_req("1", "prompts/list", ""), "", "", "")?)?
+            assert unauth_p.status == 401
+            let unauth_r = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_modern_req("2", "resources/read", r#""uri":"airoom://room/status""#), "", "", "")?)?
+            assert unauth_r.status == 401
+
+            // Authenticated 2026-07-28 server/discover carries instructions
+            let disc = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_modern_req("3", "server/discover", ""), secret, "", "")?)?
+            assert disc.status == 200
+            let disc_val = mcp_test_result_val(jsonrpc.parse_response_bytes(disc.bytes())?)?
+            assert disc_val.get_view("instructions") is .Some(iv) && (iv.as_str() ?? "").contains("solve_submit")
+
+            // Authenticated 2026-07-28 prompts/list & prompts/get
+            let pl = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_modern_req("4", "prompts/list", ""), secret, "", "")?)?
+            assert pl.status == 200
+            let pl_val = mcp_test_result_val(jsonrpc.parse_response_bytes(pl.bytes())?)?
+            assert pl_val.get_view("prompts") is .Some(ps) && ps.len() == 4
+
+            let pg = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_modern_req("5", "prompts/get", r#""name":"solve-reviewer","arguments":{"card_id":"c-99"}"#), secret, "", "")?)?
+            assert pg.status == 200
+            assert pg.text()?.contains("c-99") && pg.text()?.contains("evidence_diff")
+
+            // Authenticated 2026-07-28 resources/list & resources/read + unknown URI (-32602 per SEP-2164)
+            let rl = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_modern_req("6", "resources/list", ""), secret, "", "")?)?
+            assert rl.status == 200
+            let rl_val = mcp_test_result_val(jsonrpc.parse_response_bytes(rl.bytes())?)?
+            assert rl_val.get_view("resources") is .Some(rs) && rs.len() == 2
+
+            let rr = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_modern_req("7", "resources/read", r#""uri":"airoom://room/status""#), secret, "", "")?)?
+            assert rr.status == 200 && rr.text()?.contains("sample_repo")
+
+            let missing = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_modern_req("8", "resources/read", r#""uri":"airoom://room/nope""#), secret, "", "")?)?
+            assert missing.status == 200
+            let miss_rpc = jsonrpc.parse_response_bytes(missing.bytes())?
+            assert miss_rpc.is_err()
+            assert miss_rpc.error() is .Some(err) && err.code == jsonrpc.ERR_INVALID_PARAMS
+            assert missing.text()?.contains("airoom://room/nope")
+        }
     }
 }

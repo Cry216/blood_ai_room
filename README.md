@@ -1,64 +1,305 @@
 # Blood AI Room
 
 [![CI](https://github.com/Cry216/blood_ai_room/actions/workflows/ci.yml/badge.svg)](https://github.com/Cry216/blood_ai_room/actions/workflows/ci.yml)
-[![Blood Toolchain](https://img.shields.io/badge/blood-0.0.25-8b0000)](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
-[![Tests](https://img.shields.io/badge/tests-93%2F93%20passing-brightgreen)](#verification--formal-proofs)
+[![Release](https://img.shields.io/github/v/release/Cry216/blood_ai_room)](https://github.com/Cry216/blood_ai_room/releases)
+[![Tests](https://img.shields.io/badge/tests-112%2F112%20passing-brightgreen)](#under-the-hood-formal-verification--tests)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**A single-binary, formally verified, evidence-first `/solve`, Room Chat, and loopback MCP orchestration hub written in native [Blood](https://github.com/anomalyco/blood) (`0.0.25`).**
+**A local coordination room for running multiple AI coding agents (Claude Code, Cursor, Antigravity, Codex, DeepSeek, or shell scripts) on the same Git repository — packed into one single native binary with a built-in dark-mode Web UI and terminal TUI.**
 
-Connect heterogeneous coding agents (**Antigravity, Claude Code, Cursor, Codex, Devin, Capy AI, DeepSeek, or shell scripts**) to one shared local repository room with verified 1-based `HEAD` line citations, exclusive TTL file leases, hard budget caps, FTS5 decision history, `@mention` room chat, a **built-in dark-mode Web UI (`http://127.0.0.1:<port>/`)**, and a live 5-tab native TUI — zero Python/Node runtime required.
+No Python, no Node.js, no Docker, no cloud account. Download one ~5 MB executable, point it at your repo, open `http://127.0.0.1:8300/`, and connect your agents over standard MCP.
 
-> **Pre-alpha notice:** Blood `0.x` and Windows support are experimental. Blood AI Room is **loopback-only (`127.0.0.1`)** and inspects local Git repositories **read-only** (no remote `git clone`/`fetch`, no public-internet TLS). On Windows, `pkg/bsqlite` enforces exclusive `LockFileEx` locking, so one process owns the SQLite database while all additional agents connect over loopback HTTP, `--mcp-proxy`, or `--call`.
+![Blood AI Room Web UI — /solve board, verified citations, leases, budget, and live @mention chat](docs/web-ui.png)
 
 ---
 
-## Architecture
+## Why Use This Instead of Two Separate Agent Tabs?
 
-```mermaid
-flowchart LR
-    subgraph Agents["Heterogeneous AI Agents"]
-        HTTP["Antigravity / Claude Code / Cursor / Codex / Devin Local\n(Streamable HTTP MCP)"]
-        STDIO["Stdio-only MCP Clients\n(ai_room --mcp-proxy)"]
-        CLI["Capy AI / DeepSeek / Shell Scripts\n(ai_room --call)"]
-    end
+When you run two AI tools on the same repo side by side, four things go wrong fast:
 
-    subgraph Hub["Single-Owner Process: ai_room --hub-tui (127.0.0.1)"]
-        API["Loopback HTTP-MCP + Built-in Web UI\n(GET /, /api/*, POST /mcp, Bearer Auth,\nHost/Origin Guard, 19 Tools)"]
-        CORE["/solve Engine + Lease & Budget Guard\n(Verified via pkg/verify)"]
-        DB["RoomStore SQLite + FTS5\n(pkg/bsqlite, Migrations v1-v4)"]
-        GIT["Read-Only Git, Diff & Symbol Engine\n(pkg/git + pkg/diff + pkg/syntax)"]
-        TUI["Live 5-Tab Native TUI\n(pkg/tui + pkg/syntax + pkg/md)"]
-    end
+- **Agents overwrite each other's files** -> Tasks declare a strict **1–4 file scope** and cooperative **file leases** (`lease_acquire`) so agents claim files before editing.
+- **Agents hallucinate line numbers or review outdated code** -> Every submitted revision requires **verbatim code citations verified against your local Git `HEAD`**. If a new commit edits the cited lines or mutates the enclosing function/symbol, the card is automatically flagged **`stale`** and blocked from acceptance.
+- **One agent rubber-stamps its own work** -> The room enforces **no self-review** (`reviewer != author`) and supports **blind planning** (two agents write independent plans without copying each other, and you approve the better hash with one click).
+- **Decisions vanish across chats and IDEs** -> Every task, review, citation, and room chat message is stored locally in embedded SQLite with instant **full-text search (FTS5)**.
 
-    HTTP -->|"POST /mcp (127.0.0.1)"| API
-    STDIO -->|"Single-hop loopback HTTP"| API
-    CLI -->|"Stateless 2026-07-28 tools/call"| API
-    API --> CORE
-    CORE --> DB
-    CORE --> GIT
-    API -.->|"WakeChannel refresh"| TUI
-    TUI <--> DB
-    TUI --> GIT
+> **How it works:** Blood AI Room is a **local MCP server (`127.0.0.1`) + visual board**, not an agent spawner. Your existing agents (Claude Code, Cursor, Antigravity, Codex, DeepSeek) connect to it as MCP clients and share one source of truth. Code inspection is strictly **read-only against local Git `HEAD`** (commit edits before submitting a revision).
+
+---
+
+## Quickstart (60 Seconds)
+
+### 1. Download the Binary
+
+Grab the latest archive from **[GitHub Releases](https://github.com/Cry216/blood_ai_room/releases)**:
+- **Windows (x86-64):** `ai_room-v*-windows-x86_64.zip` -> unpack `ai_room.exe`
+- **Linux (x86-64):** `ai_room-v*-linux-x86_64.tar.gz` -> unpack `ai_room`
+- **macOS (Apple Silicon / arm64, macOS 15+):** `ai_room-v*-macos-arm64.tar.gz` -> unpack `ai_room`
+
+### 2. Start a Room for Your Git Repo
+
+Run **one word** inside any Git repository with at least one commit — Blood AI Room automatically places its SQLite database outside your repository (`<TEMP>/blood_ai_room/<repo>_<hash>.db`) so `git status` stays clean:
+
+**Windows (PowerShell):**
+```powershell
+.\ai_room.exe
+```
+
+**Linux / macOS:**
+```sh
+./ai_room
+```
+
+Or target any repo path, custom port, or combined **5-tab TUI + Web UI + MCP** mode:
+```sh
+./ai_room start /path/to/your/repo --port 8300
+./ai_room start /path/to/your/repo --port 8300 --tui
+```
+
+Prefer an explicit SQLite file path? `--web` and `--hub-tui` continue to work identically:
+```sh
+./ai_room --web /tmp/my-room.db /path/to/your/repo --port 8300
+./ai_room --hub-tui /tmp/my-room.db /path/to/your/repo --port 8300
+```
+
+### 3. Open the Built-in Web UI (or Run the 5-Second Live Demo)
+
+Open **`http://127.0.0.1:8300/`** in your browser.
+
+No login or token is required on `127.0.0.1` by default (optional `AI_ROOM_TOKEN` setup is in [Security & Limits](#security--honest-limits)).
+
+Want to see two agents collaborate live right away without connecting API keys? Open a second terminal in the unpacked release directory (or cloned repo) and run the zero-dependency demo ([examples/README.md](examples/README.md); pass the binary path or set `AI_ROOM_BIN` if `ai_room` is elsewhere):
+```sh
+./examples/live_demo.sh         # Linux / macOS
+.\examples\live_demo.ps1        # Windows PowerShell 5.1 / 7+
 ```
 
 ---
 
-## 30-Second Quickstart
+## Connect Your Agents
 
-### 1. Get the Binary
+Point two or more agents at `http://127.0.0.1:8300/mcp` (or click **`Copy MCP Config`** in the Web UI for ready-to-paste tabs for **Claude Code**, **Cursor / HTTP**, **Codex (TOML)**, **Stdio Proxy**, and **CLI `--call`**):
 
-**Option A — Download a prebuilt release binary** from [GitHub Releases](https://github.com/Cry216/blood_ai_room/releases) (compiled with `BLOOD_CPU=generic` for broad x86-64 compatibility without requiring AVX2):
-- Linux x86-64: `ai_room-<tag>-linux-x86_64.tar.gz`
-- Windows x86-64: `ai_room-<tag>-windows-x86_64.zip`
+### Claude Code
+```sh
+claude mcp add --transport http blood-ai-room http://127.0.0.1:8300/mcp
+```
 
-Verify your download against `SHA256SUMS.txt` from the same release before running.
+### Antigravity (`agy`)
+```sh
+agy mcp add --type http blood-ai-room http://127.0.0.1:8300/mcp
+```
 
-**Option B — Build from source** with pinned Blood `0.0.25`:
+### Cursor (`.cursor/mcp.json`) or Any Streamable HTTP MCP Client
+```json
+{
+  "mcpServers": {
+    "blood-ai-room": {
+      "url": "http://127.0.0.1:8300/mcp"
+    }
+  }
+}
+```
+
+### Codex (`~/.codex/config.toml`)
+```toml
+[mcp_servers.blood_ai_room]
+url = "http://127.0.0.1:8300/mcp"
+```
+
+### Stdio-Only MCP Clients (Via Built-in Proxy)
+Use the **full path** to your unpacked `ai_room` binary so multiple clients share the single running hub cleanly:
+```json
+{
+  "mcpServers": {
+    "blood-ai-room": {
+      "command": "/full/path/to/ai_room",
+      "args": ["--mcp-proxy", "http://127.0.0.1:8300/mcp"]
+    }
+  }
+}
+```
+
+### Shell / CLI Agents Without Native MCP (DeepSeek, Capy AI, Scripts)
+Pipe JSON via stdin (`-`) so spaces, quotes, and Unicode work cleanly on both Linux and Windows PowerShell:
+```sh
+echo '{"author":"deepseek","body":"@orchestrator ready to pick up tasks"}' | ./ai_room --call http://127.0.0.1:8300/mcp room_post -
+./ai_room --call http://127.0.0.1:8300/mcp room_status
+```
+
+---
+
+## Example Walkthrough: Agent A Codes, Agent B Reviews
+
+1. **Create a task in the Web UI (`http://127.0.0.1:8300/`):**
+   Click **`+ New /solve`**, set ID `fix-parser`, goal `"Guard empty input in parser"`, mode **`normal`**, and pick 1–4 files in scope.
+2. **Tell Agent A (e.g., Claude Code or Antigravity):**
+   > Check `room_status` in MCP `blood-ai-room` and take card `fix-parser`. Acquire a lease on the target file (`lease_acquire`), make the fix, commit it to Git, submit it with `solve_submit` including exact `HEAD` line citations, release your lease (`lease_release`), and notify `@reviewer` via `room_post`.
+3. **Tell Agent B (e.g., Cursor or a second chat):**
+   > Check `room_status` and `room_messages` in `blood-ai-room`. Inspect the diff with `evidence_diff`, verify the cited lines, and finish the review with `solve_review` (accept or request rework).
+4. **Automatic staleness protection:**
+   If another commit lands and alters the cited lines or enclosing function before review finishes, `solve_review` automatically rejects acceptance and marks the card **`stale`**.
+5. **Searchable decision memory:**
+   Switch to **History Search** in the Web UI (or tab `4:History` in TUI) anytime to search past goals, summaries, and citations.
+
+### Task Modes (`/solve`)
+
+| Mode | When to use it | Flow |
+|---|---|---|
+| `normal` | Everyday feature or bugfix | Author submits with verified citations -> independent reviewer accepts or requests rework (optional arbiter on `dispute: true`). |
+| `blind` | High-risk changes where you want two independent designs | Two agents submit separate plans (`solve_plan`) -> **you approve Plan A or Plan B** in the Web UI or TUI -> author implements & submits -> reviewer verifies. |
+| `exact_solo` | Strict machine-checked tasks | Single agent submits with exact pass/output-hash tracking (stops on repeated identical failure hash or turn limit). |
+| `debate` | Architecture or design trade-offs | Two debate rounds (`solve_debate`, optional `HEAD`-verified citations, posted to room chat) -> moderator finalizes via `solve_synthesize` (checking staleness on accept). |
+
+---
+
+## Built-in Web UI & 5-Tab TUI
+
+- **Web UI (`http://127.0.0.1:<port>/`):** 100% offline single-file dark-mode app (zero external CDNs). Three columns: `/solve` board + budget/leases on the left; Card Details / Code & Diff (with clickable citation jumps) / History FTS5 search / Chaos Simulator in the center; live `@mention` Room Chat on the right.
+- **Native 5-Tab TUI (`--hub-tui` or `--tui <repo> --db <db>`):** Framed panels, theme-colored syntax & diff highlighting, clickable tabs & file list, arrow keys (`↑`/`↓`/`←`/`→`), `PageUp`/`PageDown`, and live instant refresh whenever an agent calls MCP or you click in the Web UI.
+
+![Blood AI Room Native 5-Tab TUI](docs/tui.png)
 
 <details>
-<summary>Linux (Clang 16+)</summary>
+<summary>TUI Tabs & Keyboard Shortcuts</summary>
 
+| Tab | What's inside | Keys |
+|---|---|---|
+| `1:/solve` | Task cards, Markdown summary, citation status, Approve / Check Stale / Cancel | `n` new card, `x` cancel, `g` jump to citation |
+| `2:Evidence` | Clickable `HEAD` files with colored syntax highlighting + commit diff | `↑`/`↓` or `j`/`k` files, `PgUp`/`PgDn` scroll, `v` toggle diff |
+| `3:Leases & Budget` | Active file leases + Calls / Tokens / Cost progress bars | `PgUp`/`PgDn` scroll |
+| `4:History` | Full-text FTS5 search over past decisions | `/` search, `↑`/`↓` select |
+| `5:Chat` | Live room feed (`[#id] author -> @recipient: message`) | `m` compose message |
+
+Global keys: `1`–`5` or `←`/`→` or mouse click switch tabs · `r` refresh · `q` quit cleanly.
+
+</details>
+
+<details>
+<summary>All 21 MCP Tools + 4 Prompts & 2 Resources</summary>
+
+| Category | Tool | What it does |
+|---|---|---|
+| **Room & Chat** | `room_status` | Repo `HEAD`, active `/solve` cards, leases, and budget totals |
+| | `room_post` | Post `chat` / `handoff` / `review` / `system` message with `@mention` extraction |
+| | `room_messages` | Cursor-based chat feed (`after_id`, `limit`, `card_id`, `only_for_agent`) |
+| | `room_simulate` | Run a read-only deterministic chaos simulation (`seed`, `steps` `1..=2000`) |
+| **`/solve`** | `solve_create` | Create a task card (`normal`, `blind`, `exact_solo`, `debate`) with 1–4 file scope |
+| | `solve_plan` | Submit an independent `blind` plan (`hash`, `edge_cases`) |
+| | `solve_approve` | Approve one `blind` plan hash |
+| | `solve_submit` | Submit revision with `HEAD`-verified 1-based line citations |
+| | `solve_review` | Begin review, accept (after line + symbol staleness check), or reject |
+| | `solve_dispute` | Escalate to an independent arbiter with a falsifiable `discriminating_test` |
+| | `solve_arbitrate` | Record independent arbiter verdict |
+| | `solve_debate` | Record a structured `debate` round (up to 2) with optional `HEAD`-verified citations |
+| | `solve_synthesize` | Finalize a `debate` card after 2 rounds (`accept: true|false`, staleness-checked on accept) |
+| | `solve_cancel` | Cancel a non-terminal card, release its leases, and post a notice |
+| **Evidence** | `evidence_list` | List tracked files at local `HEAD` |
+| | `evidence_read` | Read bounded 1-based lines from a `HEAD` file (`<= 64 KiB`, `<= 2,000` lines) |
+| | `evidence_diff` | Compute read-only Git commit diff (`<= 256 KiB`) |
+| | `evidence_symbol_check` | Check whether a cited function/class/struct shifted vs mutated across commits |
+| **Leases & Budget** | `lease_acquire` | Claim an exclusive TTL file lease (`1 ms .. 1 h`, default `5 min`) |
+| | `lease_release` | Release an active lease |
+| | `budget_status` | Read room/card budget usage and remaining policy headroom |
+
+**Built-in MCP Prompts (`prompts/list`, `prompts/get` with optional `card_id`):**
+- `solve-worker` — worker loop (`room_status` -> `lease_acquire` -> local `git commit` -> `solve_submit` -> `lease_release` -> `room_post`)
+- `solve-reviewer` — independent review (`evidence_diff`, citation verification, `solve_review`)
+- `solve-blind-planner` — isolated `blind` planning (`solve_plan` + `edge_cases`)
+- `solve-arbiter` — objective dispute resolution via `discriminating_test` (`solve_arbitrate`)
+
+**Built-in MCP Resources (`resources/list`, `resources/read`):**
+- `airoom://room/status` (`application/json`) — live room status JSON snapshot
+- `airoom://room/workflow` (`text/markdown`) — `/solve` protocol & citation cheat sheet
+
+Every MCP `initialize` / `server/discover` response also carries concise server `instructions` describing the workflow, `HEAD` commit rule, and no-self-review invariants.
+
+</details>
+
+<details>
+<summary>Complete CLI Reference (20 Commands & Flags)</summary>
+
+```text
+ai_room [start [repo_path]] [--port <PORT>] [--tui]                        Zero-friction start (defaults to `.`, port 8300, temp DB outside repo)
+ai_room --version | -V                                                     Print version banner (`blood-ai-room 0.4.0 (blood 0.0.25)`)
+ai_room --web <db_path> <repo_path> [--port <PORT>]                        Start loopback Web UI + MCP hub (default port 8300)
+ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]                    Start 5-tab TUI + Web UI + MCP hub in one process
+ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]                   Same headless HTTP-MCP + Web UI hub as --web
+ai_room --mcp-stdio <db_path> <repo_path>                                  Standalone single-owner stdio MCP server
+ai_room --mcp-proxy <loopback_url>                                         Stdio-to-HTTP loopback proxy for additional MCP clients
+ai_room --mcp-config [--port <PORT> | --url <loopback_url>]                Print ready JSON config snippets (never prints secrets)
+ai_room --call <loopback_url> <tool_name> [json_args | - | --stdin | --file <path>]  One-shot MCP tool call from shell/scripts
+ai_room --tui <repo_path> [--db <db_path>]                                 Read-only Git viewer or offline DB TUI
+ai_room --inspect <repo_path> [file_path]                                  Read-only HEAD tree & numbered file inspection
+ai_room --diff <repo_path> <base_rev> <head_rev>                           Read-only commit diff
+ai_room --symbol-check <repo> <base> <head> <path> <start> <end> [quote]   Check structural symbol staleness across commits
+ai_room --history <db_path> <query>                                        Search FTS5 decision history
+ai_room --record <db_path> <repo_path> <card_id> <goal>                    Record a HEAD revision & citation snapshot
+ai_room --check-stale <db_path> <repo_path> <card_id>                      Check latest card citations against HEAD
+ai_room --status <db_path>                                                 Show DB schema version, rooms, cards, leases, budget
+ai_room --solve-check <mode> <relative-path>                               Validate /solve mode and relative file scope
+ai_room --sim-seed <SEED> [--steps <N>]                                    Run deterministic multi-agent chaos simulation
+ai_room --help                                                             Show usage
+```
+
+</details>
+
+---
+
+## Under the Hood: Formal Verification & Tests
+
+Blood AI Room is written in pure **[Blood](https://github.com/anomalyco/blood) (`0.0.25`)** — a systems language with compiler-enforced capability sandboxing and a built-in formal model checker (`pkg/verify`).
+
+```mermaid
+flowchart LR
+    subgraph Clients["Your Existing AI Agents"]
+        MCP["Claude Code / Cursor / Antigravity / Codex\n(HTTP MCP or --mcp-proxy)"]
+        CLI["DeepSeek / Capy AI / Scripts\n(ai_room --call ... -)"]
+        WEB["Browser\n(http://127.0.0.1:8300/)"]
+    end
+
+    subgraph Binary["Single Native Binary: ai_room (127.0.0.1)"]
+        HTTP["Loopback Server\n(MCP 2025-11-25 & 2026-07-28 + Web UI)"]
+        ENGINE["/solve State Machine + Leases + Budget"]
+        DB["Embedded SQLite + FTS5"]
+        GIT["Read-Only Git + Diff + Symbol Checker"]
+        TUI["Optional 5-Tab Live TUI"]
+    end
+
+    MCP --> HTTP
+    CLI --> HTTP
+    WEB --> HTTP
+    HTTP --> ENGINE
+    ENGINE --> DB
+    ENGINE --> GIT
+    HTTP -.-> TUI
+    TUI <--> DB
+```
+
+Every commit is verified across **Ubuntu x86-64**, **Windows x86-64**, and **macOS arm64** CI (**`112/112` tests passing, `0` lint findings**):
+- **Exhaustive Multi-Mode `/solve` Proofs (`pkg/verify`):** Real-engine conformance (`verify.conform`), temporal liveness (`verify.liveness`, zero deadlocks), safety invariants (no stale acceptance, no self-review, no unauthorized arbitration, no budget bypass), and red-green mutant witnesses `PROVED` across **all 4 modes** (`normal` `112` states / `259` edges, plus `blind`, `debate`, and `exact_solo` in `solve_extended_verify_tests.blood`).
+- **Shrinking Property-Based Security Fuzzing (`pbt_fuzz_tests.blood`):** 6 deterministic `verify.property` security suites (`250` shrinking trials each) + 1 fail-closed `verify.check` negative witness verifying zero runtime traps and security invariants across FTS5 sanitization, loopback `Host`/`Origin`/URL guards, terminal escape stripping, `@mention` parsing, 6-language symbol anchors, and `/solve` scope validation.
+- **Concurrent TTL Lease Linearizability & Chaos Simulation:** `verify.linearizable` proof (double-grant mutant rejected) + 50-seed x 120-step deterministic chaos sweep across all 4 modes with zero invariant violations.
+- **Structural Symbol-Aware Staleness:** 6-language lexer-backed anchor engine (Blood, Rust, Python, TypeScript/JS, C, SQL) separating harmless line shifts (`CosmeticShift`) from enclosing function/signature edits (`SymbolMutated`).
+
+---
+
+## Security & Honest Limits
+
+- **Optional local Bearer auth (`AI_ROOM_TOKEN`) & configurable budgets:** Set `AI_ROOM_TOKEN="your-secret"` before starting to require `Authorization: Bearer <token>` on `/mcp` and `/api/*` (constant-time `std.Redacted` comparison; the Web UI prompts for the token in `sessionStorage` and clears all DOM data on lock). Optionally tune room ceilings via `AI_ROOM_MAX_CALLS` (`1..=10000`, default `64`) and `AI_ROOM_MAX_COST_MICRO_USD` (`1..=1000000000`, default `5000000`; invalid values fail closed with exit `2`).
+- **Loopback-only hardening:** Binds strictly to `127.0.0.1` with DNS-rebinding `Host`/`Origin` checks, strict CSP (`default-src 'none'`, zero external CDNs), XSS-safe `textContent` rendering, single-hop `--mcp-proxy`/`--call` (refuses non-loopback hosts and `3xx` redirects), zero subprocess execution (`std.sys.Process`) in `ai_room.*`, and terminal escape sanitization.
+- **Honest limitations:**
+  - **Pre-alpha toolchain:** Blood `0.0.25` and Windows support are experimental. Do not expose `ai_room` directly to the public internet.
+  - **Single database owner on Windows:** Keep one `--web` / `--hub-tui` process owning a given `.db` file; connect all additional agents through HTTP MCP, `--mcp-proxy`, or `--call` rather than launching a second process on the same `.db`.
+  - **Cooperative guardrails:** File leases are advisory (agents cooperate by calling `lease_acquire`), budget token/cost counters rely on values agents report in `solve_submit`, and Git inspection is local read-only (use your normal `git` CLI for `clone`/`fetch`/`push`).
+
+---
+
+## Build from Source
+
+<details>
+<summary>Linux / macOS & Windows build instructions (pinned Blood 0.0.25)</summary>
+
+**Linux / macOS (Clang 16+):**
 ```sh
 tmp="$(mktemp -d)"
 curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o "${tmp}/install.sh"
@@ -69,14 +310,11 @@ export PATH="$HOME/.blood/bin:$PATH"
 git clone https://github.com/Cry216/blood_ai_room.git
 cd blood_ai_room
 blood pkg fetch
+blood --frozen check --all-errors && blood lint && blood test --show-output
 blood build ai_room.main --release -o ./ai_room
 ```
 
-</details>
-
-<details>
-<summary>Windows x86-64 (Clang 16+, lld-link, MSVC Build Tools, Windows SDK)</summary>
-
+**Windows x86-64 (Clang 16+, `lld-link`, MSVC Build Tools, Windows SDK):**
 ```powershell
 Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.ps1" -OutFile "$env:TEMP\blood-install.ps1"
 pwsh -File "$env:TEMP\blood-install.ps1" -Version 0.0.25
@@ -85,220 +323,19 @@ $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:PATH"
 git clone https://github.com/Cry216/blood_ai_room.git
 cd blood_ai_room
 blood pkg fetch
+blood --frozen check --all-errors; blood lint; blood test --show-output
 blood build ai_room.main --release -o .\ai_room.exe
 ```
 
 </details>
 
-### 2. Start the Single-Owner Hub + Live 5-Tab TUI
-
-Use an **absolute `db_path`** and pick an explicit loopback port (default is `8300`; `--port 0` binds an ephemeral port and shows the assigned port in the TUI header `HUB LIVE 127.0.0.1:<port>`).
-
-**Linux:**
-```sh
-export AI_ROOM_TOKEN="replace-with-a-random-local-secret"
-./ai_room --hub-tui "$PWD/room.db" /path/to/your/git-repo --port 8765
-```
-
-**Windows (PowerShell):**
-```powershell
-$env:AI_ROOM_TOKEN = "replace-with-a-random-local-secret"
-.\ai_room.exe --hub-tui "$PWD\room.db" C:\path\to\your\git-repo --port 8765
-```
-
-- When `AI_ROOM_TOKEN` is set, all `/mcp` and `/api/*` requests require `Authorization: Bearer <token>` (compared in constant time via `std.Redacted<str>`). The TUI header displays only `auth=bearer` or `auth=none`, never the token value; opening `http://127.0.0.1:8765/` prompts for the token in browser `sessionStorage` without leaking any repo or DB data before unlock.
-- Without `AI_ROOM_TOKEN`, the hub and Web UI run unauthenticated **on `127.0.0.1` loopback only**.
-- For browser-only operation without the terminal TUI, run `--web <db_path> <repo_path> [--port <PORT>]` (alias for `--mcp-http`) and open **`http://127.0.0.1:8765/`**.
-
-### 3. Generate Ready-to-Paste Agent Configs
-
-```sh
-./ai_room --mcp-config --port 8765
-```
-
-`--mcp-config` takes zero environment-variable capabilities (`std.sys.Env`), so it **never reads or prints `AI_ROOM_TOKEN`** — it emits the placeholder `<set-AI_ROOM_TOKEN-env>` for you to substitute in your client configuration.
-
----
-
-## Connect Any AI Agent
-
-### 1. Streamable HTTP MCP (Antigravity, Claude Code, Cursor, Codex, Devin Local)
-
-Dual-era MCP support (`2025-11-25` and `2026-07-28`) over `POST /mcp`, `DELETE /mcp`, and `GET /health`:
-
-```json
-{
-  "mcpServers": {
-    "blood-ai-room": {
-      "url": "http://127.0.0.1:8765/mcp",
-      "headers": {
-        "Authorization": "Bearer <set-AI_ROOM_TOKEN-env>"
-      }
-    }
-  }
-}
-```
-
-### 2. Stdio Proxy MCP (Stdio-Only MCP Clients)
-
-Instead of opening competing SQLite connections (which fails on Windows `LockFileEx`), point every stdio MCP client at `--mcp-proxy` against the running hub:
-
-```json
-{
-  "mcpServers": {
-    "blood-ai-room": {
-      "command": "ai_room",
-      "args": [
-        "--mcp-proxy",
-        "http://127.0.0.1:8765/mcp"
-      ],
-      "env": {
-        "AI_ROOM_TOKEN": "<set-AI_ROOM_TOKEN-env>"
-      }
-    }
-  }
-}
-```
-
-### 3. Universal CLI Bridge (`--call`) for Capy AI, DeepSeek, or Shell Agents
-
-Any agent with shell access can participate in `/solve` workflows, evidence queries, and room chat using stateless `2026-07-28` MCP tool calls:
-
-```sh
-# Inspect room state, cards, active leases, and budget ledger
-./ai_room --call http://127.0.0.1:8765/mcp room_status '{}'
-
-# Post a coordinated handoff message with @mention routing
-./ai_room --call http://127.0.0.1:8765/mcp room_post '{"author":"deepseek","body":"@orchestrator verified citation bounds"}'
-
-# Poll room chat after cursor ID
-./ai_room --call http://127.0.0.1:8765/mcp room_messages '{"after_id":0,"limit":50}'
-
-# Open a scoped /solve card (1..4 relative paths) — pass `-` to read JSON safely from stdin (recommended on Windows PowerShell 5.1)
-'{"card_id":"card-1","goal":"Audit parser bounds","mode":"normal","scope":["package.blood"]}' | ./ai_room --call http://127.0.0.1:8765/mcp solve_create -
-
-# Or read JSON payload from a file (`--file <path>`, UTF-8 BOM stripped automatically)
-./ai_room --call http://127.0.0.1:8765/mcp solve_create --file ./args.json
-```
-
-`--call` pins the TCP destination to `127.0.0.1`, refuses non-loopback hosts (exiting with code `2`), refuses `3xx` redirects, supports `-` / `--stdin` and `--file <json_path>` (avoiding Windows PowerShell 5.1 argument splitting on spaces/Unicode), sanitizes output bytes, and returns `0` on success or `1` on tool/transport error.
-
----
-
-## 19 MCP Tools
-
-Every tool enforces strict `@std.Json(deny_unknown_fields)` schemas. Protocol/schema errors return JSON-RPC errors; domain rule violations (`SelfReview`, `RevisionStale`, `LeaseConflict`, `InvalidScope`, `Budget`, `PlanNotApproved`, `InvalidArbiter`, `InvalidCitation`) return MCP `isError: true` with structured JSON payloads.
-
-| Category | Tool | Purpose |
-|---|---|---|
-| **Room & Chat** | `room_status` | Room summary, active `/solve` cards, active leases, budget ledger, and `HEAD` commit |
-| | `room_post` | Post `chat`, `handoff`, `review`, or `system` message with automatic `@mention` extraction |
-| | `room_messages` | Cursor-paginated room chat feed (`after_id`, `limit`, `card_id`, `only_for_agent`) |
-| | `room_simulate` | Run a read-only seeded deterministic multi-agent chaos simulation (`seed`, `steps` `1..=2000`) |
-| **`/solve` Workflow** | `solve_create` | Create a `/solve` card (`normal`, `exact_solo`, `blind`, `debate`) with validated 1..4 file scope |
-| | `solve_plan` | Submit an independent `blind`-mode plan (`hash` + `edge_cases`) |
-| | `solve_approve` | Explicitly approve one `blind`-mode plan by `plan_hash` |
-| | `solve_submit` | Submit a revision with `HEAD`-verified 1-based code citations and budget accounting |
-| | `solve_review` | Begin review, accept (after line + semantic symbol staleness check), or reject a submitted revision |
-| | `solve_dispute` | Escalate a disputed `normal`/`blind` card to an independent arbiter with a `discriminating_test` |
-| | `solve_arbitrate` | Record an independent arbiter verdict (verifying line + semantic staleness before accept) |
-| | `solve_cancel` | Cancel a non-terminal card, release its active file leases, and post a system notice |
-| **Read-Only Evidence** | `evidence_list` | List tracked files at local `HEAD` |
-| | `evidence_read` | Read a bounded 1-based line range from a `HEAD` UTF-8 file (`<= 64 KiB`, `<= 2,000` lines) |
-| | `evidence_diff` | Compute a read-only Git commit diff between `base_rev` and `head_rev` (`<= 256 KiB`) |
-| | `evidence_symbol_check` | Check structural symbol-anchor staleness (`ExactFresh`, `CosmeticShift`, `SymbolMutated`, `SymbolRemoved`) across revisions |
-| **Leases & Budget** | `lease_acquire` | Acquire an exclusive TTL-bounded file lease (`1 ms .. 1 h`, default `30 s`) |
-| | `lease_release` | Release an active file lease held by the calling agent |
-| | `budget_status` | Inspect room/card `BudgetLedger` usage and remaining `BudgetPolicy` headroom |
-
----
-
-## Built-in Web UI & 5-Tab Native Orchestrator TUI
-
-Start with `--hub-tui <db_path> <repo_path> [--port <PORT>]` (live MCP + 5-tab TUI + built-in Web UI at `http://127.0.0.1:<port>/`), `--web <db_path> <repo_path> [--port <PORT>]` (Web UI + MCP without terminal TUI), or `--tui <repo_path> --db <db_path>` (local DB TUI).
-
-- **Built-in Web UI (`http://127.0.0.1:<port>/`):** 100% offline self-contained dark-mode SPA embedded directly inside the `ai_room` binary (zero external CDNs, strict CSP `default-src 'none'`, `X-Frame-Options: DENY`, XSS-safe `textContent` rendering). Features a 3-column workspace (`/solve` board + create modal + budget/lease gauges, Card Details / Code & Diff with citation jump / History FTS5 search / Chaos Simulator, live `@mention` Room Chat, and 1-click Copy MCP Config). Mutations in the browser stay synchronized with `McpHub` and wake the live TUI immediately.
-- **Native 5-Tab TUI:** Framed panels with full theme colors (`pkg/syntax` tones, card status badges, chat roles & `@mention` highlights), clickable mouse tabs and file lists, arrow-key navigation, and framed input composers with visible cursor indicators.
-
-| Tab | View | Actions |
-|---|---|---|
-| `1:/solve` | Framed card list with colored statuses, goal/scope, Markdown summary, citation freshness & onboarding hint | `n` create card, `x` cancel card (confirm + release leases), `g` jump to first citation, buttons for `Approve Plan`, `Check Stale`, `Cancel Card`, `Jump Citation` |
-| `2:Evidence` | Clickable tracked file list + theme-colored syntax highlighting at `HEAD` with 1-based lines & citation highlight markers | `↑`/`↓` or `j`/`k` or click file, `PageUp`/`PageDown` or `d`/`u` scroll, `v` toggle colored commit diff |
-| `3:Leases & Budget` | Active TTL file leases (`Path`, `Holder`, `Card`) + 3 labeled budget progress gauges (`Calls`, `Tokens`, `Cost`) | `PageUp`/`PageDown` or `d`/`u` page scroll |
-| `4:History` | Framed FTS5 search input + full-text decision results & Markdown summaries | `/` or click search input, `↑`/`↓` or `j`/`k` select hit |
-| `5:Chat` | Color-coded live room chat & handoff feed (`[#id] author -> @recipient (kind): body`) | `m` or click compose as `orchestrator` with `@mention` routing, `↑`/`↓` & `PageUp`/`PageDown` scroll |
-
-**Global keys:** `1`–`5` or `←`/`→` or mouse click switch tabs · `↑`/`↓` or `j`/`k` navigate · `PageUp`/`PageDown` or `d`/`u` scroll · `/` history search · `r` refresh · `q` quit (stops HTTP server cleanly, checkpoints WAL, releases SQLite owner).
-
----
-
-## Complete CLI Reference
-
-```text
-ai_room --inspect <repo_path> [file_path]                  Read-only HEAD tree/file inspection & citation demo
-ai_room --diff <repo_path> <base_rev> <head_rev>           Read-only commit diff
-ai_room --history <db_path> <query>                        FTS5 decision history search
-ai_room --record <db_path> <repo_path> <card_id> <goal>    Record a HEAD revision & verified citation snapshot
-ai_room --check-stale <db_path> <repo_path> <card_id>      Verify latest card citations against HEAD
-ai_room --status <db_path>                                 Inspect RoomStore schema, rooms, cards, leases, budget
-ai_room --solve-check <mode> <relative-path>               Validate /solve mode and relative file scope
-ai_room --sim-seed <SEED> [--steps <N>]                    Run deterministic multi-agent chaos simulation (1..=10000 steps)
-ai_room --symbol-check <repo> <base> <head> <path> <start> <end> [quote]  Check semantic symbol staleness across commits
-ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]   Headless loopback HTTP-MCP + Web UI hub (default port 8300)
-ai_room --web <db_path> <repo_path> [--port <PORT>]        Alias for --mcp-http (prints Web UI: http://127.0.0.1:<port>/)
-ai_room --mcp-stdio <db_path> <repo_path>                  Standalone single-owner stdio MCP server
-ai_room --mcp-proxy <loopback_url>                         Loopback stdio-to-HTTP proxy for existing hub
-ai_room --mcp-config [--port <PORT>] [--url <loopback_url>] Print ready-to-paste client configs (no token leak)
-ai_room --call <loopback_url> <tool_name> [json_args | - | --stdin | --file <path>]  One-shot stateless 2026-07-28 MCP tool call
-ai_room --tui <repo_path> [--db <db_path>]                 Read-only Git viewer or local Orchestrator TUI
-ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]    Single-owner 5-tab TUI + HTTP-MCP + built-in Web UI hub
-ai_room --help                                             Show CLI usage
-```
-
----
-
-## Verification & Formal Proofs
-
-Run the full verification gate locally (enforced on both **Ubuntu x86-64** and **Windows x86-64** in CI):
-
-```sh
-blood --frozen check --all-errors
-blood lint
-blood test --show-output
-blood build ai_room.main -o ./ai_room
-```
-
-Verified suite status (**`93/93` tests passing, `0` lint findings**):
-- **Exhaustive `/solve` Protocol Verification (`solve_verify_tests.blood`, `pkg/verify`):**
-  - Normal protocol safety (`solve-safety` folded & `solve-exact` exact): **`112` states, `259` edges, depth `12`** — `PROVED` (no stale acceptance, no self-review, no unauthorized arbitration, no budget bypass).
-  - Temporal liveness (`solve-live`): **`112` states, `259` edges, depth `11`** — `PROVED` (every path reaches a terminal state; zero deadlocks or unbounded dispute loops).
-  - Real-engine conformance (`solve-conform`): **`112` states, `259` edges, depth `11`** — `PROVED` (`SolveCard.apply` conforms to `ProtocolModel`).
-  - Negative mutant controls: injected `stale_bug` and `review_bug` mutants are rejected with counterexample traces.
-  - Blind, Debate, and Exclusive-Lease safety (`solve-auxiliary-safety`): **`54` states, `110` edges, depth `7`** — `PROVED`.
-- **Linearizability, Deterministic Chaos Simulation & Statechart (`sim.blood`, `sim_tests.blood`):**
-  - Concurrent TTL file-lease linearizability proved via `verify.linearizable` (double-grant mutant rejected).
-  - 50-seed x 120-step deterministic chaos sweep across all 4 `/solve` modes (`normal`, `exact_solo`, `blind`, `debate`) with lease conflicts, expirations, `HEAD` drifts, agent crashes, disputes, and budget halts — reproducible SHA-256 trace hashes and zero invariant violations.
-  - `SimHost` + `Tasks.Deterministic` virtual-agent isolation and verified Mermaid `stateDiagram-v2` statechart emission.
-- **Structural Symbol-Anchor Staleness (`symbol_anchor.blood`, `evidence.blood`):**
-  - Lexer-backed symbol extraction and `SymbolStaleness` classification (`ExactFresh`, `CosmeticShift`, `SymbolMutated`, `SymbolRemoved`, `TextStale`) across Blood, Rust, Python, TypeScript/JavaScript, C, and SQL — wired into `refresh_card_staleness`, `--check-stale`, `--symbol-check`, and MCP `evidence_symbol_check` / `solve_review` / `solve_arbitrate`.
-- **Storage, Evidence, MCP Security & Headless TUI Tests:**
-  - Embedded SQLite migrations `v1`–`v4` (SHA-256 verified), WAL checkpointing, FTS5 hostile-query safety, `@mention` chat routing, constant-time Bearer auth, DNS-rebinding `Host`/`Origin` rejection, redirect refusal, and headless `tui.TestApp` regression tests.
-
----
-
-## Security Model & Honest Limits
-
-- **Loopback-only transport:** The HTTP server binds strictly to `127.0.0.1` (zero `0.0.0.0` / `ANY_ADDR`, zero `std.sys.Process`, zero direct `pkg/tls` in `ai_room.*`). Do **not** expose the hub directly to the public internet or route production API keys through Blood's unaudited pre-alpha `pkg/tls`; use an audited local TLS reverse proxy if remote tunneling is ever required.
-- **Read-only local Git only:** `pkg/git` reads local commits, trees, blobs, and diffs read-only and never executes repository code. Remote Git operations (`git clone`, `fetch`, `pull`, `push`) are intentionally outside Blood AI Room and remain in your external `git` CLI.
-- **Single-owner SQLite on Windows:** Never open two processes against the same `.db` file (Windows `pkg/bsqlite` holds an exclusive `LockFileEx` lock). Run one `--hub-tui` or `--mcp-http` owner and connect every additional client via Streamable HTTP, `--mcp-proxy`, or `--call`.
-- **Semantic staleness & deterministic simulation:** Live citation staleness (`evidence.blood`, `--check-stale`, `--symbol-check`, and MCP `evidence_symbol_check`/`solve_review`/`solve_arbitrate`) combines line-hunk diff with structural lexer-backed symbol mutation checks (`SymbolMutated`/`SymbolRemoved` mark cards stale while `CosmeticShift` stays fresh). Deterministic seeded multi-agent chaos simulation is exposed via `--sim-seed` and MCP `room_simulate`. Formal `pkg/verify` model checking remains test-only inside `blood test`.
-- **Terminal safety:** All untrusted strings from Git repos, SQLite, MCP payloads, and CLI inputs pass through `sanitize_terminal_label`, `safe_cli_output`, or `v.text_untrusted` before reaching terminal surfaces.
-
 ---
 
 ## Documentation & License
 
-- [CONTRIBUTING.md](CONTRIBUTING.md) — toolchain setup, mandatory verification gate, and repository invariants
-- [AGENTS.md](AGENTS.md) — Blood `0.0.25` coding-agent guide and syntax rules
-- [ROADMAP.md](ROADMAP.md) — architecture and staged delivery history
+- [examples/README.md](examples/README.md) — 5-second zero-dependency live multi-agent demo (`live_demo.sh` / `live_demo.ps1`)
+- [SECURITY.md](SECURITY.md) — threat model, supported versions, and private vulnerability reporting
+- [CONTRIBUTING.md](CONTRIBUTING.md) — toolchain setup, verification gate, and invariants
+- [AGENTS.md](AGENTS.md) — Blood `0.0.25` guide for coding agents contributing to this repo
+- [ROADMAP.md](ROADMAP.md) — delivered milestones and upcoming work
 - [LICENSE](LICENSE) — MIT License (`Copyright (c) 2026 Cry216`)

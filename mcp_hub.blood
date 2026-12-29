@@ -13,18 +13,27 @@ namespace ai_room
 //   - Protocol / JSON schema errors return standard JSON-RPC errors (`-32602`, `-32700`, etc.).
 
 pub const MCP_SERVER_NAME: str = "blood-ai-room"
-pub const MCP_SERVER_VERSION: str = "0.1.0"
+pub const MCP_SERVER_VERSION: str = "0.4.0"
 pub const MAX_MCP_MESSAGE_BYTES: u64 = 1_048_576
 pub const MAX_EVIDENCE_READ_BYTES: u64 = 65_536
 pub const MAX_EVIDENCE_READ_LINES: u64 = 2_000
 pub const MAX_EVIDENCE_DIFF_BYTES: u64 = 262_144
+pub const DEFAULT_LEASE_TTL_MS: i64 = 300_000
 priv const MAX_LEASE_TTL_MS: i64 = 3_600_000
-priv const DEFAULT_LEASE_TTL_MS: i64 = 30_000
+priv const MIN_ENV_MAX_CALLS: u64 = 1
+priv const MAX_ENV_MAX_CALLS: u64 = 10_000
+priv const MIN_ENV_MAX_COST_MICRO_USD: u64 = 1
+priv const MAX_ENV_MAX_COST_MICRO_USD: u64 = 1_000_000_000
 priv const MAX_REVSPEC_BYTES: u64 = 256
 priv const MAX_TRACKED_CARDS: u64 = 4_096
 priv const DEFAULT_ROOM_MESSAGES_LIMIT: u64 = 50
 priv const MAX_ROOM_MESSAGES_LIMIT: u64 = 200
 priv const MAX_CANCEL_REASON_BYTES: u64 = 4_096
+priv const MAX_DEBATE_TEXT_BYTES: u64 = MAX_ROOM_MESSAGE_BYTES - 256
+
+priv const MCP_SERVER_INSTRUCTIONS: str = "Blood AI Room — evidence-first multi-agent Git coordination hub.\nWorkflow: room_status -> lease_acquire -> edit & git commit to local HEAD -> solve_submit (with 1-based HEAD citations) -> lease_release -> room_post.\nCitations are strictly verified against local Git HEAD; always commit changes locally before calling solve_submit.\nNo self-review: reviewer must differ from author, and arbiter must differ from both author and reviewer.\nSupported /solve modes: normal, blind (2x solve_plan -> solve_approve -> submit), exact_solo, debate (2x solve_debate -> solve_synthesize).\nBuilt-in MCP prompts: solve-worker, solve-reviewer, solve-blind-planner, solve-arbiter. Resources: airoom://room/status, airoom://room/workflow."
+
+priv const WORKFLOW_CHEATSHEET_MD: str = "# Blood AI Room `/solve` Protocol\n\n## Core Execution Loop\n1. Inspect active cards, leases, budget, and `HEAD` via `room_status` (or `airoom://room/status`).\n2. Claim exclusive file leases on the card's 1-4 scoped paths with `lease_acquire` (default TTL 5 min).\n3. Make code edits locally and **`git commit` to local `HEAD` before calling `solve_submit`**.\n4. Read exact 1-based lines with `evidence_read` and submit with verbatim `HEAD` citations via `solve_submit`.\n5. Release leases via `lease_release` and notify peers via `room_post` with `@mentions`.\n\n## Task Modes\n- `normal`: author calls `solve_submit` -> independent reviewer (`reviewer != author`) verifies `evidence_diff` and calls `solve_review` (optional `solve_dispute` + `solve_arbitrate`).\n- `blind`: two distinct agents call `solve_plan` with `hash` and `edge_cases` -> human/orchestrator calls `solve_approve` -> author implements with matching `plan_hash` -> reviewer checks `edge_cases_checked: true`.\n- `exact_solo`: single-agent machine-checked submission (`exact_pass`, `output_hash`).\n- `debate`: two rounds of `solve_debate` (optional `HEAD`-verified citations) -> moderator calls `solve_synthesize`.\n\n## Evidence & Staleness Rules\n- Every citation must match verbatim lines at local Git `HEAD` (`start_line >= 1`, `end_line >= start_line`).\n- If a subsequent commit alters cited lines or mutates the enclosing symbol, acceptance is blocked and the card is marked `stale`.\n- Built-in MCP prompts: `solve-worker`, `solve-reviewer`, `solve-blind-planner`, `solve-arbiter`.\n"
 
 @derive(Eq, Show)
 pub enum McpHubError {
@@ -44,6 +53,65 @@ pub fn default_mcp_budget_policy() -> BudgetPolicy {
         max_total_tokens: 1_250_000,
         max_cost_micro_usd: 5_000_000,
     }
+}
+
+priv fn parse_env_u64_in_range(
+    name: str,
+    min_val: u64,
+    max_val: u64,
+    default_val: u64,
+) -> Result<u64, str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .None => .Ok(default_val)
+        .Some(raw) => {
+            let bs: [u8] = raw
+            if bs.is_empty() || bs.len() > 20 {
+                return .Err("$name must be an integer between $min_val and $max_val")
+            }
+            for b in bs {
+                if b < '0' || b > '9' {
+                    return .Err("$name must be an integer between $min_val and $max_val")
+                }
+            }
+            let parsed = try {
+                std.num.parse_u64(raw)?
+            } catch {
+                _ => return .Err("$name must be an integer between $min_val and $max_val")
+            }
+            if parsed < min_val || parsed > max_val {
+                return .Err("$name out of range ($min_val..=$max_val): $parsed")
+            }
+            .Ok(parsed)
+        }
+    }
+}
+
+/// Reads optional `AI_ROOM_MAX_CALLS` (`1..=10_000`, default `64`) and
+/// `AI_ROOM_MAX_COST_MICRO_USD` (`1..=1_000_000_000`, default `5_000_000`) from `std.sys.Env`.
+/// Fails closed if either environment variable is set to an empty or invalid value.
+pub fn read_env_budget_policy() -> Result<BudgetPolicy, str> needs { std.sys.Env } {
+    let policy = default_mcp_budget_policy()
+    let max_calls = match parse_env_u64_in_range(
+        "AI_ROOM_MAX_CALLS",
+        MIN_ENV_MAX_CALLS,
+        MAX_ENV_MAX_CALLS,
+        policy.max_calls,
+    ) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(msg)
+    }
+    let max_cost = match parse_env_u64_in_range(
+        "AI_ROOM_MAX_COST_MICRO_USD",
+        MIN_ENV_MAX_COST_MICRO_USD,
+        MAX_ENV_MAX_COST_MICRO_USD,
+        policy.max_cost_micro_usd,
+    ) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(msg)
+    }
+    policy.max_calls = max_calls
+    policy.max_cost_micro_usd = max_cost
+    .Ok(policy)
 }
 
 /// Transport-agnostic MCP hub owning the single-owner `RoomStore` handle and live `/solve` cards.
@@ -211,6 +279,24 @@ priv struct RoomMessagesArgs {
 priv struct SolveCancelArgs {
     pub card_id: str
     pub reason: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SolveDebateArgs {
+    pub card_id: str
+    pub speaker: str
+    pub position: str
+    pub citations: Option<Vec<CodeCitation>> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SolveSynthesizeArgs {
+    pub card_id: str
+    pub moderator: str
+    pub accept: bool
+    pub summary: str
 }
 
 // ---------------------------------------------------------------------------
@@ -443,6 +529,25 @@ priv struct SolveCancelOut {
     pub system_message_id: i64
 }
 
+@derive(std.Json)
+priv struct SolveDebateOut {
+    pub card_id: str
+    pub speaker: str
+    pub status: str
+    pub debate_rounds: u8
+    pub verified_citations: u64
+    pub message_id: i64
+}
+
+@derive(std.Json)
+priv struct SolveSynthesizeOut {
+    pub card_id: str
+    pub moderator: str
+    pub status: str
+    pub accepted: bool
+    pub message_id: i64
+}
+
 // ---------------------------------------------------------------------------
 // Catalog & Session Builders (Dual-Era `2025-11-25` + `2026-07-28`)
 // ---------------------------------------------------------------------------
@@ -467,7 +572,8 @@ priv fn state_tool_annotations(title: str) -> mcp.Tool.Annotations {
     }
 }
 
-/// Builds the validated MCP tool catalog for Blood AI Room (19 tools with strict JSON Schemas).
+/// Builds the validated MCP tool catalog for Blood AI Room (21 tools with strict JSON Schemas,
+/// plus dynamic prompts and resources).
 pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     let empty_obj_schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#
 
@@ -503,6 +609,10 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
 
     let solve_cancel_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"reason":{"type":"string"}},"required":["card_id"],"additionalProperties":false}"#
 
+    let solve_debate_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"speaker":{"type":"string","minLength":1},"position":{"type":"string","minLength":1},"citations":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string","minLength":1},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"quote":{"type":"string"}},"required":["path","start_line","end_line","quote"],"additionalProperties":false}}},"required":["card_id","speaker","position"],"additionalProperties":false}"#
+
+    let solve_synthesize_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"moderator":{"type":"string","minLength":1},"accept":{"type":"boolean"},"summary":{"type":"string","minLength":1}},"required":["card_id","moderator","accept","summary"],"additionalProperties":false}"#
+
     let tools: Vec<mcp.Tool> = [
         mcp.Tool.new("room_status", "Inspect room status, active /solve cards, active leases, budget ledger, and HEAD commit.", mcp.Schema.parse(empty_obj_schema)?)
             .with_annotations(read_only_annotations("Room Status")),
@@ -530,7 +640,7 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
             .with_annotations(read_only_annotations("Check Symbol Citation")),
         mcp.Tool.new("room_simulate", "Run a seeded read-only multi-agent chaos simulation.", mcp.Schema.parse(room_simulate_schema)?)
             .with_annotations(read_only_annotations("Simulate Room")),
-        mcp.Tool.new("lease_acquire", "Acquire an exclusive TTL-bounded file lease in the room.", mcp.Schema.parse(lease_acquire_schema)?)
+        mcp.Tool.new("lease_acquire", "Acquire an exclusive TTL-bounded file lease in the room (default 5 min).", mcp.Schema.parse(lease_acquire_schema)?)
             .with_annotations(state_tool_annotations("Acquire File Lease")),
         mcp.Tool.new("lease_release", "Release a file lease held by the calling agent.", mcp.Schema.parse(lease_release_schema)?)
             .with_annotations(state_tool_annotations("Release File Lease")),
@@ -542,9 +652,17 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
             .with_annotations(read_only_annotations("Read Room Messages")),
         mcp.Tool.new("solve_cancel", "Cancel a non-terminal /solve card, release its active file leases, and log a system notice.", mcp.Schema.parse(solve_cancel_schema)?)
             .with_annotations(state_tool_annotations("Cancel Solve Card")),
+        mcp.Tool.new("solve_debate", "Record one structured debate round (up to 2) on a debate-mode /solve card with optional HEAD-verified citations.", mcp.Schema.parse(solve_debate_schema)?)
+            .with_annotations(state_tool_annotations("Debate Round")),
+        mcp.Tool.new("solve_synthesize", "Synthesize and accept or reject a debate-mode /solve card after 2 debate rounds (verifying staleness on accept if citations exist).", mcp.Schema.parse(solve_synthesize_schema)?)
+            .with_annotations(state_tool_annotations("Synthesize Debate")),
     ]
 
-    mcp.Catalog.new(tools: move tools)?
+    mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: move tools,
+        resources: .Dynamic,
+        prompts: .Dynamic,
+    })?
 }
 
 /// Constructs a fresh dual-era (`2025-11-25` + `2026-07-28`) `mcp.Session` for Blood AI Room.
@@ -556,7 +674,7 @@ pub fn new_mcp_session(max_message_bytes: u64 = MAX_MCP_MESSAGE_BYTES) -> mcp.Se
             version: MCP_SERVER_VERSION,
             title: .Some("Blood AI Room MCP Hub"),
         },
-        instructions: .Some("Evidence-first /solve and read-only Git MCP hub. Cite exact 1-based HEAD line ranges."),
+        instructions: .Some(MCP_SERVER_INSTRUCTIONS),
         max_message_bytes,
         max_in_flight: 32,
         tool_changes: .Fixed,
@@ -778,12 +896,14 @@ priv fn open_mcp_hub_with_policy(
     }
 }
 
-/// Opens a single-owner `McpHub` bound to `db_path` and `repo_path` with the default budget policy.
+/// Opens a single-owner `McpHub` bound to `db_path` and `repo_path` with `policy` (defaulting
+/// to `default_mcp_budget_policy()`).
 pub fn McpHub.open(
     db_path: str,
     repo_path: str,
+    policy: BudgetPolicy = default_mcp_budget_policy(),
 ) -> McpHub needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { McpHubError } {
-    open_mcp_hub_with_policy(db_path, repo_path, default_mcp_budget_policy())?
+    open_mcp_hub_with_policy(db_path, repo_path, policy)?
 }
 
 /// Deterministically closes the underlying single-owner `RoomStore` (checkpointing WAL and
@@ -956,26 +1076,26 @@ priv fn sync_card_status(mut store: RoomStore, card_id: str, card: SolveCard) ne
 // Individual Tool Implementations
 // ---------------------------------------------------------------------------
 
-priv fn tool_room_status(mut hub: McpHub) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+priv fn build_room_status_out(mut hub: McpHub) -> Result<RoomStatusOut, mcp.Tool.Result> needs { std.sys.Fs, std.sys.Clock } {
     let (snap, _, _) = try {
         open_repo_bundle(hub.repo_path)?
     } catch {
-        e => return map_repo_error(e)
+        e => return .Err(map_repo_error(e))
     }
     let card_recs = try {
         hub.store.list_cards_for_room(hub.room_id)?
     } catch {
-        e => return map_store_error(e)
+        e => return .Err(map_store_error(e))
     }
     let leases = try {
         hub.store.list_active_leases(hub.room_id)?
     } catch {
-        e => return map_store_error(e)
+        e => return .Err(map_store_error(e))
     }
     let ledger = try {
         hub.store.get_room_budget_ledger(hub.room_id)?
     } catch {
-        e => return map_store_error(e)
+        e => return .Err(map_store_error(e))
     }
 
     let cards_out: Vec<CardSummaryOut> = Vec.with_capacity(card_recs.len())
@@ -1004,7 +1124,7 @@ priv fn tool_room_status(mut hub: McpHub) -> mcp.Tool.Result needs { std.sys.Fs,
         })
     }
 
-    structured_ok(RoomStatusOut {
+    .Ok(RoomStatusOut {
         room_id: hub.room_id.clone(),
         repo_name: snap.name,
         branch: snap.branch,
@@ -1014,6 +1134,13 @@ priv fn tool_room_status(mut hub: McpHub) -> mcp.Tool.Result needs { std.sys.Fs,
         active_leases: move leases_out,
         budget: ledger_to_out(ledger),
     })
+}
+
+priv fn tool_room_status(mut hub: McpHub) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    match build_room_status_out(mut hub) {
+        .Ok(out) => structured_ok(out)
+        .Err(tool_err) => tool_err
+    }
 }
 
 priv fn tool_solve_create(
@@ -2056,6 +2183,418 @@ priv fn tool_solve_cancel(mut hub: McpHub, args: SolveCancelArgs) -> mcp.Tool.Re
     })
 }
 
+priv fn tool_solve_debate(mut hub: McpHub, args: SolveDebateArgs) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    if args.card_id.trim().is_empty() || args.card_id.len() > MAX_IDENTIFIER_BYTES || contains_nul(args.card_id) {
+        return tool_domain_error("InvalidInput", "card_id must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes")
+    }
+    if args.speaker.trim().is_empty() || args.speaker.len() > MAX_IDENTIFIER_BYTES || contains_nul(args.speaker) {
+        return tool_domain_error("InvalidInput", "speaker must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes")
+    }
+    if args.position.trim().is_empty() || args.position.len() > MAX_DEBATE_TEXT_BYTES || contains_nul(args.position) {
+        return tool_domain_error("InvalidInput", "position must be non-empty (<= $MAX_DEBATE_TEXT_BYTES bytes) without NUL bytes")
+    }
+    let .Some(card) = hub.cards.get_cloned_str(args.card_id) else {
+        return tool_domain_error("NotFound", "solve_card '${args.card_id}' not found")
+    }
+    let ledger = try {
+        hub.store.get_room_budget_ledger(hub.room_id)?
+    } catch {
+        e => return map_store_error(e)
+    }
+
+    let next_card = card.clone()
+    let apply_res = try next_card.apply(.DebateRound, hub.policy, mut ledger)
+    if apply_res is .Err(e) {
+        return map_solve_error(e)
+    }
+
+    let verified_count: u64 = 0
+    if args.citations is .Some(cites) && !cites.is_empty() {
+        let (snap, git_store, tree_oid) = try {
+            open_repo_bundle(hub.repo_path)?
+        } catch {
+            e => return map_repo_error(e)
+        }
+        let loaded_files = load_cited_files_at_head(snap, mut git_store, tree_oid, cites.view_of())
+        let reply = ModelReply {
+            model: "debate",
+            summary: args.position.clone(),
+            citations: cites.clone(),
+            usage: TokenUsage { input_tokens: 0, output_tokens: 0, cost_micro_usd: 0 },
+        }
+        if (try verify_citations(reply, loaded_files)) is .Err(pe) {
+            return map_provider_error(pe)
+        }
+        let new_cites: Vec<NewCitation> = Vec.with_capacity(cites.len())
+        for c in cites {
+            new_cites.push(NewCitation {
+                path: c.path.clone(),
+                start_line: c.start_line,
+                end_line: c.end_line,
+                quote: c.quote.clone(),
+                verified: true,
+                blob_oid: lookup_loaded_blob_oid(loaded_files.view_of(), c.path),
+            })
+        }
+        let _ = try {
+            hub.store.record_revision_with_evidence(
+                NewRevision {
+                    card_id: args.card_id.clone(),
+                    commit_oid: snap.commit_oid.clone(),
+                    author_agent: args.speaker.clone(),
+                    summary: args.position.clone(),
+                },
+                new_cites.view_of(),
+                .None,
+            )?
+        } catch {
+            e => return map_store_error(e)
+        }
+        verified_count = new_cites.len()
+    }
+
+    try {
+        sync_card_status(mut hub.store, args.card_id, next_card)?
+    } catch {
+        e => return map_store_error(e)
+    }
+    let rounds = next_card.debate_rounds
+    let status_str = next_card.status.as_str()
+    hub.cards.insert(args.card_id.clone(), move next_card)
+
+    let mentions = extract_mentions(args.position)
+    let recipient: Option<str> = if mentions.get_view(0) is .Some(first) {
+        .Some(first.to_owned())
+    } else {
+        .None
+    }
+    let msg = try {
+        hub.store.post_message(NewRoomMessage {
+            room_id: hub.room_id.clone(),
+            card_id: .Some(args.card_id.clone()),
+            author_agent: args.speaker.clone(),
+            recipient_agent: recipient,
+            kind: "review",
+            body: "[Debate round $rounds/2] ${args.position}",
+        })?
+    } catch {
+        e => return map_store_error(e)
+    }
+
+    structured_ok(SolveDebateOut {
+        card_id: args.card_id.clone(),
+        speaker: args.speaker.clone(),
+        status: status_str,
+        debate_rounds: rounds,
+        verified_citations: verified_count,
+        message_id: msg.id,
+    })
+}
+
+priv fn tool_solve_synthesize(mut hub: McpHub, args: SolveSynthesizeArgs) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    if args.card_id.trim().is_empty() || args.card_id.len() > MAX_IDENTIFIER_BYTES || contains_nul(args.card_id) {
+        return tool_domain_error("InvalidInput", "card_id must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes")
+    }
+    if args.moderator.trim().is_empty() || args.moderator.len() > MAX_IDENTIFIER_BYTES || contains_nul(args.moderator) {
+        return tool_domain_error("InvalidInput", "moderator must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes")
+    }
+    if args.summary.trim().is_empty() || args.summary.len() > MAX_DEBATE_TEXT_BYTES || contains_nul(args.summary) {
+        return tool_domain_error("InvalidInput", "summary must be non-empty (<= $MAX_DEBATE_TEXT_BYTES bytes) without NUL bytes")
+    }
+    let .Some(card) = hub.cards.get_cloned_str(args.card_id) else {
+        return tool_domain_error("NotFound", "solve_card '${args.card_id}' not found")
+    }
+    if solve_terminal(card.status) {
+        return map_solve_error(.TerminalState)
+    }
+    if card.mode != .Debate || card.status != .InReview || card.debate_rounds != 2 {
+        return map_solve_error(.InvalidTransition)
+    }
+
+    let ledger = try {
+        hub.store.get_room_budget_ledger(hub.room_id)?
+    } catch {
+        e => return map_store_error(e)
+    }
+
+    if args.accept {
+        let latest_rev = try {
+            hub.store.get_latest_revision(args.card_id)?
+        } catch {
+            e => return map_store_error(e)
+        }
+        if latest_rev is .Some(_) {
+            let acc_res = try solve_store_synthesize_accept(
+                mut hub.store,
+                hub.repo_path,
+                args.card_id,
+                mut card,
+                args.moderator,
+                hub.policy,
+                mut ledger,
+            )
+            if acc_res is .Err(e) {
+                if card.status == .StaleBlocked {
+                    if (try persist_card_state(mut hub.store, args.card_id, card)) is .Err(se) {
+                        return map_store_error(se)
+                    }
+                    hub.cards.insert(args.card_id.clone(), move card)
+                }
+                return map_solve_error(e)
+            }
+            try {
+                persist_card_state(mut hub.store, args.card_id, card)?
+            } catch {
+                e => return map_store_error(e)
+            }
+        } else {
+            let acc_res = try card.apply(
+                .Synthesize { moderator: args.moderator.clone(), accept: true },
+                hub.policy,
+                mut ledger,
+            )
+            if acc_res is .Err(e) {
+                return map_solve_error(e)
+            }
+            try {
+                sync_card_status(mut hub.store, args.card_id, card)?
+            } catch {
+                e => return map_store_error(e)
+            }
+        }
+    } else {
+        let rej_res = try card.apply(
+            .Synthesize { moderator: args.moderator.clone(), accept: false },
+            hub.policy,
+            mut ledger,
+        )
+        if rej_res is .Err(e) {
+            return map_solve_error(e)
+        }
+        try {
+            sync_card_status(mut hub.store, args.card_id, card)?
+        } catch {
+            e => return map_store_error(e)
+        }
+    }
+
+    let status_str = card.status.as_str()
+    hub.cards.insert(args.card_id.clone(), move card)
+
+    let mentions = extract_mentions(args.summary)
+    let recipient: Option<str> = if mentions.get_view(0) is .Some(first) {
+        .Some(first.to_owned())
+    } else {
+        .None
+    }
+    let msg = try {
+        hub.store.post_message(NewRoomMessage {
+            room_id: hub.room_id.clone(),
+            card_id: .Some(args.card_id.clone()),
+            author_agent: args.moderator.clone(),
+            recipient_agent: recipient,
+            kind: "review",
+            body: "[Synthesis $status_str] ${args.summary}",
+        })?
+    } catch {
+        e => return map_store_error(e)
+    }
+
+    structured_ok(SolveSynthesizeOut {
+        card_id: args.card_id.clone(),
+        moderator: args.moderator.clone(),
+        status: status_str,
+        accepted: args.accept,
+        message_id: msg.id,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// MCP Prompts & Resources (`prompts/list`, `prompts/get`, `resources/list`, `resources/read`)
+// ---------------------------------------------------------------------------
+
+priv fn build_mcp_prompts() -> Vec<mcp.Prompt> {
+    let card_arg = mcp.Prompt.Argument {
+        name: "card_id",
+        description: .Some("Optional /solve card ID to target"),
+        required: .Some(false),
+    }
+    [
+        mcp.Prompt {
+            name: "solve-worker",
+            title: .Some("Solve Worker"),
+            description: .Some("Implement a /solve card: acquire file leases, commit edits to local HEAD, submit with verified HEAD citations, release leases, and notify the room."),
+            arguments: [card_arg.clone()],
+        },
+        mcp.Prompt {
+            name: "solve-reviewer",
+            title: .Some("Solve Reviewer"),
+            description: .Some("Independently review a submitted /solve card via evidence_diff, verify HEAD citations, and complete solve_review."),
+            arguments: [card_arg.clone()],
+        },
+        mcp.Prompt {
+            name: "solve-blind-planner",
+            title: .Some("Blind Planner"),
+            description: .Some("Write an independent blind-mode plan via solve_plan with explicit edge_cases without looking at peer plans."),
+            arguments: [card_arg.clone()],
+        },
+        mcp.Prompt {
+            name: "solve-arbiter",
+            title: .Some("Dispute Arbiter"),
+            description: .Some("Resolve a disputed /solve card strictly by evaluating its falsifiable discriminating_test and calling solve_arbitrate."),
+            arguments: [card_arg],
+        },
+    ]
+}
+
+priv fn build_mcp_resources() -> Vec<mcp.Resource> {
+    [
+        mcp.Resource {
+            uri: "airoom://room/status",
+            name: "room-status",
+            title: .Some("Room Status Snapshot"),
+            description: .Some("Live JSON snapshot of repository HEAD, active /solve cards, active file leases, and room budget ledger."),
+            mime_type: .Some("application/json"),
+        },
+        mcp.Resource {
+            uri: "airoom://room/workflow",
+            name: "room-workflow",
+            title: .Some("Blood AI Room /solve Workflow"),
+            description: .Some("Concise Markdown cheat sheet for the /solve protocol, task modes, leases, and HEAD citation rules."),
+            mime_type: .Some("text/markdown"),
+        },
+    ]
+}
+
+priv fn extract_prompt_card_id(arguments: [(str, str)]) -> Result<Option<str>, str> {
+    let found: Option<str> = .None
+    for pair in arguments {
+        if pair.0 == "card_id" {
+            let trimmed = pair.1.trim()
+            if contains_nul(pair.1) || trimmed.len() > MAX_IDENTIFIER_BYTES {
+                return .Err("card_id must be <= $MAX_IDENTIFIER_BYTES bytes without NUL bytes")
+            }
+            let bs: [u8] = trimmed
+            for b in bs {
+                if b < 32u8 || b == 127u8 || b == '`' {
+                    return .Err("card_id must not contain control characters or backticks")
+                }
+            }
+            if !trimmed.is_empty() {
+                found = .Some(trimmed)
+            }
+        }
+    }
+    .Ok(found)
+}
+
+priv fn handle_list_prompts(mut session: mcp.Session, req: mcp.ListRequest) {
+    if req.cursor is .Some(c) && !c.is_empty() {
+        let _ = session.reply_error(req.id, jsonrpc.RpcError.invalid_params("invalid pagination cursor"))
+        return
+    }
+    let _ = session.reply_prompts(req.id, mcp.Page<mcp.Prompt> {
+        items: build_mcp_prompts(),
+        next_cursor: .None,
+    })
+}
+
+priv fn handle_get_prompt(mut session: mcp.Session, req: mcp.Prompt.Get) {
+    let card_id_opt = match extract_prompt_card_id(req.arguments.view_of()) {
+        .Ok(v) => v
+        .Err(msg) => {
+            let _ = session.reply_error(req.id, jsonrpc.RpcError.invalid_params(msg))
+            return
+        }
+    }
+    let target_clause = match card_id_opt {
+        .Some(cid) => "Target /solve card: `$cid`."
+        .None => "First inspect `room_status` and pick the relevant active `/solve` card."
+    }
+
+    let (desc, text) = match req.name {
+        "solve-worker" => (
+            "Worker role instructions for implementing and submitting a /solve card.",
+            "You are the implementation worker in Blood AI Room. $target_clause\n1. Call `room_status` to confirm the card scope (1-4 files), mode, and `HEAD` commit.\n2. Call `lease_acquire` on every file you plan to edit.\n3. Implement the fix cleanly within scope and run tests.\n4. Run `git commit` locally so your changes are present in local Git `HEAD` (citations are strictly verified against `HEAD`).\n5. Inspect exact 1-based lines via `evidence_read` and call `solve_submit` with verbatim `HEAD` citations.\n6. Call `lease_release` on your files and post a handoff note to `@reviewer` via `room_post`.",
+        )
+        "solve-reviewer" => (
+            "Independent reviewer role instructions for verifying a submitted /solve revision.",
+            "You are the independent reviewer in Blood AI Room (`reviewer != author`). $target_clause\n1. Call `room_status` and `room_messages` to inspect the submitted card and handoff context.\n2. Run `evidence_diff` between `base_commit_oid` and `HEAD`, and inspect cited lines with `evidence_read` and `evidence_symbol_check`.\n3. Verify that all citations are accurate at `HEAD` and that edge cases are covered (for `blind` mode, check both plans' edge cases and pass `edge_cases_checked: true`).\n4. Complete the review with `solve_review` (`accept: true` or `accept: false`) and post concise feedback via `room_post`.",
+        )
+        "solve-blind-planner" => (
+            "Independent planner role instructions for blind-mode planning.",
+            "You are an independent planner in Blood AI Room `blind` mode. $target_clause\n1. Read the card goal and inspect only the scoped repository files via `evidence_read` — do NOT peek at or copy any peer agent's plan.\n2. Design a minimal, testable solution and list concrete failure modes and boundary conditions in `edge_cases`.\n3. Submit your plan via `solve_plan` with a unique `hash` and non-empty `edge_cases`, then wait for explicit `solve_approve` before implementing.",
+        )
+        "solve-arbiter" => (
+            "Independent arbiter role instructions for resolving a disputed /solve card.",
+            "You are the independent arbiter in Blood AI Room (`arbiter != author` and `arbiter != reviewer`). $target_clause\n1. Confirm the card is in `in_arbitration` and read its falsifiable `discriminating_test`.\n2. Inspect the diff (`evidence_diff`) and cited lines (`evidence_read`) objectively against the `discriminating_test`.\n3. Record your binding verdict with `solve_arbitrate` (`accept: true` or `accept: false`) and post the rationale via `room_post`.",
+        )
+        other => {
+            let _ = session.reply_error(req.id, jsonrpc.RpcError.invalid_params("unknown prompt: $other"))
+            return
+        }
+    }
+
+    let _ = session.reply_prompt(req.id, mcp.Prompt.Result {
+        description: .Some(desc),
+        messages: [
+            mcp.Prompt.Message {
+                role: .User,
+                content: .Text { text },
+            },
+        ],
+    })
+}
+
+priv fn handle_list_resources(mut session: mcp.Session, req: mcp.ListRequest) {
+    if req.cursor is .Some(c) && !c.is_empty() {
+        let _ = session.reply_error(req.id, jsonrpc.RpcError.invalid_params("invalid pagination cursor"))
+        return
+    }
+    let _ = session.reply_resources(req.id, mcp.Page<mcp.Resource> {
+        items: build_mcp_resources(),
+        next_cursor: .None,
+    })
+}
+
+priv fn handle_read_resource(
+    mut hub: McpHub,
+    mut session: mcp.Session,
+    req: mcp.Resource.Read,
+) needs { std.sys.Fs, std.sys.Clock } {
+    match req.uri {
+        "airoom://room/status" => {
+            match build_room_status_out(mut hub) {
+                .Ok(out) => {
+                    let body = std.json.encode(out)
+                    let _ = session.reply_resource_contents(req.id, [
+                        mcp.Resource.Contents.Text {
+                            uri: "airoom://room/status",
+                            mime_type: .Some("application/json"),
+                            text: body,
+                        },
+                    ])
+                }
+                .Err(_) => {
+                    let _ = session.reply_error(req.id, jsonrpc.RpcError.internal_error("failed to read room status"))
+                }
+            }
+        }
+        "airoom://room/workflow" => {
+            let _ = session.reply_resource_contents(req.id, [
+                mcp.Resource.Contents.Text {
+                    uri: "airoom://room/workflow",
+                    mime_type: .Some("text/markdown"),
+                    text: WORKFLOW_CHEATSHEET_MD,
+                },
+            ])
+        }
+        other => {
+            let _ = session.reply_error(req.id, mcp.resource_not_found(other))
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Unified Tool & Message Dispatch
 // ---------------------------------------------------------------------------
@@ -2192,36 +2731,50 @@ pub fn McpHub.dispatch_tool_call(
                 .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
             }
         }
+        "solve_debate" => {
+            match try call.decode<SolveDebateArgs>() {
+                .Ok(args) => { let _ = session.reply_tool(id, tool_solve_debate(mut hub, args)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "solve_synthesize" => {
+            match try call.decode<SolveSynthesizeArgs>() {
+                .Ok(args) => { let _ = session.reply_tool(id, tool_solve_synthesize(mut hub, args)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
         other => {
             let _ = session.reply_error(id, jsonrpc.RpcError.invalid_params("unknown tool: $other"))
         }
     }
 }
 
+/// Dispatches any application-level `mcp.Event` (tools, prompts, resources) uniformly across
+/// HTTP and stdio transports.
+pub fn McpHub.dispatch_event(
+    mut hub: McpHub,
+    mut session: mcp.Session,
+    move event: mcp.Event,
+) needs { std.sys.Fs, std.sys.Clock } {
+    match move event {
+        .CallTool(call) => hub.dispatch_tool_call(mut session, call)
+        .ListResources(req) => handle_list_resources(mut session, req)
+        .ReadResource(req) => handle_read_resource(mut hub, mut session, req)
+        .ListPrompts(req) => handle_list_prompts(mut session, req)
+        .GetPrompt(req) => handle_get_prompt(mut session, req)
+        .Initialized { .. } | .Cancelled { .. } | .LogLevelChanged { .. } => ()
+    }
+}
+
 /// Transport-agnostic MCP dispatch: feeds one raw JSON-RPC message into `session`, executes any
-/// yielded tool call against `hub`, and drains all outbound frames in FIFO order.
+/// yielded event against `hub`, and drains all outbound frames in FIFO order.
 pub fn McpHub.handle_message(
     mut hub: McpHub,
     mut session: mcp.Session,
     raw_bytes: [u8],
 ) -> Vec<mcp.Outbound> needs { std.sys.Fs, std.sys.Clock } {
     if session.feed(raw_bytes) is .Some(event) {
-        match move event {
-            .CallTool(call) => hub.dispatch_tool_call(mut session, call)
-            .ListResources(req) => {
-                let _ = session.reply_error(req.id, jsonrpc.RpcError.method_not_found_name("resources/list"))
-            }
-            .ReadResource(req) => {
-                let _ = session.reply_error(req.id, jsonrpc.RpcError.method_not_found_name("resources/read"))
-            }
-            .ListPrompts(req) => {
-                let _ = session.reply_error(req.id, jsonrpc.RpcError.method_not_found_name("prompts/list"))
-            }
-            .GetPrompt(req) => {
-                let _ = session.reply_error(req.id, jsonrpc.RpcError.method_not_found_name("prompts/get"))
-            }
-            .Initialized { .. } | .Cancelled { .. } | .LogLevelChanged { .. } => ()
-        }
+        hub.dispatch_event(mut session, move event)
     }
     session.take_outbound()
 }

@@ -10,4 +10,4 @@
 - [ ] `blood build ai_room.main -o ./ai_room` succeeds (or the Windows `.exe` equivalent).
 - [ ] `ai_room.*` introduces no `std.sys.Process`, `0.0.0.0` binds, `pkg/tls`, or `unsafe`.
 - [ ] Files are UTF-8 without BOM, LF-only, with no unintended control bytes.
-- [ ] Ubuntu and Windows CI checks pass before merging.
+- [ ] Ubuntu, Windows, and macOS arm64 CI checks pass before merging.

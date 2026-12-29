@@ -1,7 +1,21 @@
 namespace ai_room
 
+priv const CLI_VERSION_TEXT: str = "blood-ai-room 0.4.0 (blood 0.0.25)\n"
+
 priv fn usage_text() -> str {
-    "Usage:\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --sim-seed <SEED> [--steps <N>]\n  ai_room --symbol-check <repo_path> <base_rev> <head_rev> <rel_path> <start_line> <end_line> [quote]\n  ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]\n  ai_room --web <db_path> <repo_path> [--port <PORT>]\n  ai_room --mcp-stdio <db_path> <repo_path>\n  ai_room --mcp-proxy <loopback_url>\n  ai_room --mcp-config [--port <PORT>] [--url <loopback_url>]\n  ai_room --call <loopback_url> <tool_name> [json_args | - | --stdin | --file <json_path>]\n  ai_room --tui <repo_path> [--db <db_path>]\n  ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]\n  ai_room --help\n"
+    "Usage:\n  ai_room [start [repo_path]] [--port <PORT>] [--tui]\n  ai_room --version | -V\n  ai_room --web <db_path> <repo_path> [--port <PORT>]\n  ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]\n  ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]\n  ai_room --mcp-stdio <db_path> <repo_path>\n  ai_room --mcp-proxy <loopback_url>\n  ai_room --mcp-config [--port <PORT> | --url <loopback_url>]\n  ai_room --call <loopback_url> <tool_name> [json_args | - | --stdin | --file <json_path>]\n  ai_room --tui <repo_path> [--db <db_path>]\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --sim-seed <SEED> [--steps <N>]\n  ai_room --symbol-check <repo_path> <base_rev> <head_rev> <rel_path> <start_line> <end_line> [quote]\n  ai_room --help\n"
+}
+
+priv fn print_version() -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(CLI_VERSION_TEXT)?
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln(safe_cli_output("stdout write failed: $e"))
+            1
+        }
+    }
 }
 
 priv fn print_usage() -> u8 needs { std.sys.Stdio } {
@@ -806,6 +820,178 @@ priv fn parse_mcp_http_cli_args(
     })
 }
 
+priv struct StartCliArgs {
+    pub repo_path: str
+    pub port: u16
+    pub use_tui: bool
+}
+
+priv fn sanitize_repo_slug(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(48)
+    let bs: [u8] = name
+    let last_underscore = true
+    for b in bs {
+        if out.len() >= 48 {
+            break
+        }
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if ok {
+            let lower = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            if lower == '_' {
+                if !last_underscore {
+                    out.push_byte('_')
+                    last_underscore = true
+                }
+            } else {
+                out.push_byte(lower)
+                last_underscore = false
+            }
+        } else if !last_underscore {
+            out.push_byte('_')
+            last_underscore = true
+        }
+    }
+    let raw = std.bytes.Bytes.into_str_lossy(move out)
+    let end = raw.len()
+    let raw_bs: [u8] = raw
+    while end > 0 && raw_bs[end - 1] == '_' {
+        end -= 1
+    }
+    if end == 0 {
+        return "repo"
+    }
+    let trimmed: view str = raw[0..end]
+    trimmed.to_owned()
+}
+
+priv fn resolve_temp_dir_from_env() -> str needs { std.sys.Env } {
+    for key in ["TEMP", "TMP", "TMPDIR"] {
+        if std.sys.Env.var(key) is .Some(val) {
+            if !val.trim().is_empty() && !contains_nul(val) {
+                return val
+            }
+        }
+    }
+    "/tmp"
+}
+
+priv fn compute_start_db_path(repo_name: str, repo_root: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let temp_dir = resolve_temp_dir_from_env()
+    let db_dir = std.path.join(temp_dir, "blood_ai_room")
+    try {
+        std.sys.Fs.make_dir_all(db_dir)?
+    } catch {
+        e => return .Err("failed to create room DB directory '$db_dir': $e")
+    }
+    let slug = sanitize_repo_slug(repo_name)
+    let norm_end = repo_root.len()
+    let root_bs: [u8] = repo_root
+    while norm_end > 1 && (root_bs[norm_end - 1] == '/' || root_bs[norm_end - 1] == '\\') {
+        norm_end -= 1
+    }
+    let norm_root: view str = repo_root[0..norm_end]
+    let full_hex = std.enc.hex_32(std.crypto.sha256(norm_root))
+    let short_hash: view str = full_hex[0..12]
+    .Ok(std.path.join(db_dir, "${slug}_${short_hash}.db"))
+}
+
+priv fn parse_start_cli_args(args: Vec<str>, start_idx: u64) -> Result<StartCliArgs, str> {
+    let repo_path = "."
+    let port: u16 = DEFAULT_MCP_HTTP_PORT
+    let use_tui = false
+    let seen_repo = false
+    let i = start_idx
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--tui" {
+            use_tui = true
+            i += 1
+        } else if arg == "--port" {
+            if i + 1 >= args.len() {
+                return .Err("missing <PORT> after --port")
+            }
+            let port_str = args[i + 1]
+            let parsed_u64 = try {
+                std.num.parse_u64(port_str)?
+            } catch {
+                _ => return .Err("invalid port for start: $port_str")
+            }
+            if parsed_u64 > 65_535 {
+                return .Err("port out of range (0..=65535): $port_str")
+            }
+            port = parsed_u64.to_u16()
+            i += 2
+        } else if arg.starts_with("-") {
+            return .Err("unknown option: $arg (try ai_room --help)")
+        } else {
+            if seen_repo {
+                return .Err("usage: ai_room [start [repo_path]] [--port <PORT>] [--tui]")
+            }
+            repo_path = arg.clone()
+            seen_repo = true
+            i += 1
+        }
+    }
+    .Ok(StartCliArgs { repo_path, port, use_tui })
+}
+
+priv fn run_start(req: StartCliArgs) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Net,
+    std.sys.Poll, std.sys.Signals, std.os.Libc, std.os.ExitCleanup, terminal.HostSys,
+    terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks,
+} {
+    let (snap, _, _) = try {
+        open_repo_bundle(req.repo_path)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln(safe_cli_output("Not a Git repository with commits: ${req.repo_path}"))
+            std.sys.Stdio.eprintln("Run inside a Git repository with at least one commit, or pass: ai_room start /path/to/repo")
+            return 2
+        }
+    }
+    let token = match read_env_bearer_token() {
+        .Ok(t) => t
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(safe_cli_output("start config error: $msg"))
+            return 2
+        }
+    }
+    let policy = match read_env_budget_policy() {
+        .Ok(p) => p
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(safe_cli_output("start config error: $msg"))
+            return 2
+        }
+    }
+    let db_path = match compute_start_db_path(snap.name, snap.root) {
+        .Ok(p) => p
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(safe_cli_output("start failed: $msg"))
+            return 1
+        }
+    }
+    if req.use_tui {
+        return run_hub_tui(db_path, snap.root, req.port)
+    }
+    let has_auth = token is .Some(_)
+    let state = try {
+        open_mcp_http_state(db_path, snap.root, policy)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln(safe_cli_output("start open failed: $e"))
+            return 1
+        }
+    }
+    let cfg = McpHttpConfig {
+        bearer_token: token,
+        max_body_bytes: MAX_MCP_MESSAGE_BYTES,
+        max_sessions: MAX_HTTP_SESSIONS,
+    }
+    provide { McpHttpApp(move state, cfg) } {
+        serve_mcp_http_loopback(req.port, has_auth)
+    }
+}
+
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
@@ -818,11 +1004,29 @@ pub fn main() -> u8 {
     } {
         let args = std.os.args()
         if args.is_empty() {
-            return print_usage()
+            return run_start(StartCliArgs {
+                repo_path: ".",
+                port: DEFAULT_MCP_HTTP_PORT,
+                use_tui: false,
+            })
         }
         let cmd = args[0]
+        if cmd == "--version" || cmd == "-V" {
+            return print_version()
+        }
         if cmd == "--help" || cmd == "-h" {
             return print_usage()
+        }
+        if cmd == "start" || cmd == "--port" {
+            let start_idx: u64 = if cmd == "start" { 1 } else { 0 }
+            let parsed = match parse_start_cli_args(args, start_idx) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln(safe_cli_output(msg))
+                    return 2
+                }
+            }
+            return run_start(parsed)
         }
         if cmd == "--sim-seed" {
             if args.len() != 2 && (args.len() != 4 || args[2] != "--steps") {
@@ -982,9 +1186,16 @@ pub fn main() -> u8 {
                     return 2
                 }
             }
+            let policy = match read_env_budget_policy() {
+                .Ok(p) => p
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln(safe_cli_output("mcp-http config error: $msg"))
+                    return 2
+                }
+            }
             let has_auth = token is .Some(_)
             let state = try {
-                open_mcp_http_state(parsed.db_path, parsed.repo_path)?
+                open_mcp_http_state(parsed.db_path, parsed.repo_path, policy)?
             } catch {
                 e => {
                     std.sys.Stdio.eprintln(safe_cli_output("mcp-http open failed: $e"))
@@ -995,13 +1206,6 @@ pub fn main() -> u8 {
                 bearer_token: token,
                 max_body_bytes: MAX_MCP_MESSAGE_BYTES,
                 max_sessions: MAX_HTTP_SESSIONS,
-            }
-            if cmd == "--web" {
-                if parsed.port > 0 {
-                    std.sys.Stdio.eprintln("Web UI: http://127.0.0.1:${parsed.port}/")
-                } else {
-                    std.sys.Stdio.eprintln("Web UI: http://127.0.0.1:<ephemeral>/ (see listening port below)")
-                }
             }
             return provide { McpHttpApp(move state, cfg) } {
                 serve_mcp_http_loopback(parsed.port, has_auth)
@@ -1020,7 +1224,14 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("usage: ai_room --mcp-stdio <db_path> <repo_path>")
                 return 2
             }
-            return run_mcp_stdio_server(db_path, repo_path)
+            let policy = match read_env_budget_policy() {
+                .Ok(p) => p
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln(safe_cli_output("mcp-stdio config error: $msg"))
+                    return 2
+                }
+            }
+            return run_mcp_stdio_server(db_path, repo_path, policy)
         }
         if cmd == "--mcp-proxy" {
             let .Some(url) = args.get_view(1) else {
@@ -1135,6 +1346,16 @@ pub fn main() -> u8 {
             return run_mcp_call(url_owned, tool_owned, args_owned, token)
         }
         if cmd == "--tui" {
+            if args.len() == 1 || (args.len() == 3 && args[1] == "--port") {
+                let parsed = match parse_start_cli_args(args, 0) {
+                    .Ok(v) => v
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln(safe_cli_output(msg))
+                        return 2
+                    }
+                }
+                return run_start(parsed)
+            }
             let .Some(repo_path) = args.get_view(1) else {
                 std.sys.Stdio.eprintln("missing <repo_path> for --tui")
                 return 2
@@ -1164,6 +1385,10 @@ pub fn main() -> u8 {
                 return 2
             }
             return run_hub_tui(db_path.to_owned(), repo_path.to_owned(), port)
+        }
+        if cmd.starts_with("-") {
+            std.sys.Stdio.eprintln(safe_cli_output("unknown option: $cmd (try ai_room --help)"))
+            return 2
         }
         run_tui(cmd)
     }

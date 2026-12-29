@@ -1,89 +1,67 @@
-# AI Room (Blood) — Vector A Roadmap & Execution Plan
+# Blood AI Room — Roadmap & Milestone History
 
-**Strategic Direction (Vector A — Blood-Centric):**
-Build **AI Room** as a single-binary, formally verified, capability-sandboxed **Evidence-First MCP + `/solve` Hub** with Blood as the core engine.
+**Architecture:** A single-binary, formally verified, capability-sandboxed **Evidence-First `/solve`, Room Chat, and Loopback MCP Hub** written in native [Blood](https://github.com/anomalyco/blood) (`0.0.25`).
 
-No fragile PTY keystroke injection (`SendInput` / `wm_setfocus`). External coding agents (Claude Code, Codex, Gemini CLI, Antigravity, Cursor) connect cleanly as standard MCP clients; the human orchestrates through a native Blood TUI (`pkg/tui`).
-
----
-
-## Core Differentiators Powered by Blood (`0.0.25`)
-
-1. **Formally Verified Protocol (`pkg/verify`):** Exhaustive state-space model checking (`explore`), deadlock/infinite-loop elimination (`liveness` with Lasso witnesses), concurrent file-lease linearizability (`linearizable`), and real-engine conformance (`conform`) running directly inside `blood test`.
-2. **Compiler-Enforced Read-Only Evidence Sandbox (`caps`):** Code inspection and citation verification packages statically omit `.Process` and `.Net` — the compiler refuses any transitive subprocess execution or network call.
-3. **Deterministic Multi-Agent Simulation (`Tasks.Deterministic` + `SimClock` + `MemFs`):** Reproducible seed/replay simulations of agent timeouts, crashes, concurrent submissions, and `HEAD` drift in milliseconds.
-4. **Pure-Blood Git, Diff, Syntax & SQLite (`pkg/git`, `pkg/diff`, `pkg/syntax`, `pkg/tree_sitter`, `pkg/bsqlite`):** Single ~3–5 MB native binary with zero Python/Node runtime, 1-based line + commit OID + AST-aware `stale` detection, and FTS5 history search.
-5. **Single-Owner DB Architecture (Windows-Safe):** Because `pkg/bsqlite` enforces exclusive `LockFileEx` locking on Windows (rejecting multi-process shared WAL), a single local Blood daemon owns the SQLite database and serves concurrent agents via local `127.0.0.1` HTTP-MCP (plus an optional thin `stdio` proxy).
+External coding agents (Claude Code, Cursor, Antigravity, Codex, DeepSeek, or shell scripts) connect over standard MCP (`127.0.0.1` HTTP, `--mcp-proxy`, or `--call`); humans coordinate through the built-in dark-mode Web UI (`http://127.0.0.1:<port>/`) or the 5-tab native TUI (`pkg/tui`).
 
 ---
 
-## Staged Delivery Plan
+## Delivered Milestones (`v0.1` -> `v0.4.0`)
 
-### Stage A0 — Clean Repo Foundation (`v0.1`, delivered)
-- [x] Blood `0.0.25` pinned in `package.blood` (`toolchain: "0.0.25"`) and `package.lock` (BLAKE3 verified)
-- [x] Read-only Git `HEAD` tree/blob reader (`repo.blood`) with 1-based line numbers & binary/UTF-8 guards
-- [x] Interactive `pkg/tui` viewer (`screen.blood`) with viewport windowing, terminal escape sanitization, and headless `tui.TestApp` tests
-- [x] `service ModelProvider` + deterministic stub + JSON parser + citation verifier + `BudgetPolicy`/`BudgetLedger` (`provider.blood`)
-- [x] Self-contained pure-Blood Git test fixture builder (`fixture_tests.blood`, zero external repo dependency, zero `.Process`)
-- [x] `ROADMAP.md`, `README.md`, `AGENTS.md` (Devin + local Blood rules), and GitHub Actions CI (`.github/workflows/ci.yml`)
-- [x] Push clean `v0.1` checkpoint to `https://github.com/Cry216/blood_ai_room.git`
+### Stage A0 — Repo Foundation & Read-Only Prototype (`v0.1`)
+- [x] Pinned Blood `0.0.25` manifest (`package.blood`) and BLAKE3-verified `package.lock`
+- [x] Read-only Git `HEAD` tree/blob reader (`repo.blood`) with 1-based line numbers and binary/UTF-8 guards
+- [x] Initial interactive `pkg/tui` viewer (`screen.blood`) with terminal escape sanitization and headless `tui.TestApp` tests
+- [x] `ModelProvider` stub, JSON reply parser, verbatim `HEAD` citation verifier, and `BudgetPolicy`/`BudgetLedger` (`provider.blood`)
+- [x] Self-contained pure-Blood Git test fixture generator (`fixture_tests.blood`, zero `.Process`) and GitHub Actions CI
 
-### Stage A1 — `/solve` State Machine & Formal Verification (`pkg/verify`, delivered)
-- [x] Pure state machine (`solve.blood`, `caps: []`) + SQLite persistence bridge (`solve_store.blood`):
-  - Modes: `normal`, `exact_solo` (machine checks / SHA-256), `blind` (two independent plans + hash approval), `debate` (bounded rounds), `arbiter` (triggered only on `dispute: true` with a falsifiable `discriminating_test`)
-  - Revision staleness: file/HEAD change invalidates prior acceptance (`stale`)
-  - Scoped advisory file leases (`1..4` relative paths, zero overlapping writers)
-  - Hard `BudgetPolicy` / `BudgetLedger` enforcement integrated into every transition
-- [x] Formal finite `verify.Model<S, A>` + `Symmetric<S>` proving:
-  - `verify.explore` -> `Proof.Proved` (folded + exact safety: no stale acceptance, no double lease, no budget bypass)
-  - `verify.liveness` -> `Proof.Proved` (no deadlock or unbounded dispute cycle)
-  - `verify.conform` -> real state engine matches formal spec (plus auxiliary Blind/Debate/lease safety proof and negative mutant controls)
-- [ ] Optional post-v1.0: CLI `--seed` / `--replay` runner under `Tasks.Deterministic` + `SimClock`
+### Stage A1 — `/solve` State Machine & Formal Verification (`pkg/verify`)
+- [x] Pure `/solve` state machine (`solve.blood`, `caps: []`) and persistence bridge (`solve_store.blood`):
+  - Modes: `normal`, `blind` (two independent plans + explicit hash approval), `exact_solo`, `debate` (state-machine proved), and independent `arbiter` escalation on falsifiable `dispute: true`
+  - Automatic staleness invalidation (`StaleBlocked`), scoped 1–4 file rules, no self-review, hard budget & turn caps
+- [x] Exhaustive `pkg/verify` proofs (`solve_verify_tests.blood`):
+  - Folded + exact safety (`112` states / `259` edges), temporal liveness (`112` / `259`), real-engine conformance (`112` / `259`), auxiliary `blind`/`debate`/lease safety (`54` / `110`), and negative mutant controls
 
-### Stage A2 — Persistent Storage & Evidence Diff Engine (`pkg/bsqlite` + `pkg/diff`, delivered)
-- [x] Embedded SQLite store (`store.blood`) via `pkg/bsqlite` with SHA-256-verified migrations (`v1`–`v3`):
-  - Rooms, `/solve` cards + full state snapshots, revision snapshots, verified citations, file leases, budget ledger, and FTS5 searchable history (`decisions_index` + `decisions_fts`)
-  - Explicit `set_clock_wall_ns`, proper linear `Statement.finish`, WAL checkpoint discipline (`< 262,144` frames)
-- [x] Revision & diff verifier (`evidence.blood`):
-  - `pkg/git` (`git.diff`) + `pkg/diff` unified hunks with binary & invalid UTF-8 guards
-  - Automatic `stale` / `shifted` / `fresh` detection on touched paths/ranges (optional `pkg/tree_sitter` symbol anchors deferred post-v1.0)
-- [x] Full Windows `LockFileEx` + Linux test coverage
+### Stage A2 — Persistent Storage & Evidence Diff Engine (`pkg/bsqlite` + `pkg/diff`)
+- [x] Single-owner embedded SQLite store (`store.blood`) with SHA-256-verified additive migrations (`v1`–`v4`):
+  - Rooms, `/solve` cards + full state snapshots, revisions, citations, exclusive TTL file leases, budget events, room chat (`room_messages`), and room-scoped FTS5 decision history
+- [x] Read-only Git commit diff & citation staleness engine (`evidence.blood`) with `Fresh`/`Shifted`/`Stale` classification and binary/invalid-UTF-8 guards
 
-### Stage A3 — Multi-Agent MCP Hub (`pkg/mcp` + `pkg/http` loopback, delivered)
-- [x] Single-owner local HTTP-MCP daemon on `127.0.0.1` (`pkg/http` + `pkg/mcp`, protocols `2025-11-25` and `2026-07-28`; localhost only, avoiding unaudited `pkg/tls`)
-- [x] Thin loopback `stdio` bridge (`--mcp-proxy`) forwarding to the single local daemon (plus standalone `--mcp-stdio`) so multiple `stdio` agents never contend on Windows `bsqlite` locks
-- [x] 14 MCP tools:
-  - `room_status`, `solve_create`, `solve_plan`, `solve_approve`, `solve_submit`, `solve_review`, `solve_dispute`, `solve_arbitrate`
-  - `evidence_list`, `evidence_read` (1-based numbered lines @ `HEAD`), `evidence_diff`
-  - `lease_acquire`, `lease_release`, `budget_status`
-- [x] Concurrency & security tests: constant-time `Redacted` bearer token auth fence, DNS-rebinding `Host`/`Origin` guard, loopback IPv4 pinning, `3xx` redirect refusal, bounded payloads, zero trap-induced crashes
+### Stage A3 & A4 — Loopback MCP Hub & Native Orchestrator TUI (`v1.0`)
+- [x] Loopback `127.0.0.1` HTTP-MCP server (`mcp_hub.blood`, `mcp_transport.blood`) supporting dual-era MCP (`2025-11-25` and `2026-07-28`), constant-time `std.Redacted` Bearer auth, DNS-rebinding `Host`/`Origin` guards, single-hop `--mcp-proxy`, and standalone `--mcp-stdio`
+- [x] Single-owner `--hub-tui` sharing one `RoomStore` across HTTP-MCP and native `pkg/tui` with `terminal.WakeChannel` live refreshes and deterministic Windows `LockFileEx` cleanup
 
-### Stage A4 — Native Orchestrator TUI (`v1.0` prototype; `pkg/tui` + `pkg/syntax` + `pkg/md`)
-- [x] Backward-compatible read-only `--tui`, optional single-owner DB TUI, and single-process `--hub-tui` loopback MCP/TUI with channel + `terminal.WakeChannel` refresh, graceful stop/join and store release.
-- [x] Four tabs: `/solve` with confirmed blind-plan approval and stale check; read-only syntax-highlighted source/selected-card diff; lease/budget ledger; FTS5 decision history with sanitized Markdown.
-- [x] Portable headless TUI layout, source escaping, real RoomStore/FTS and authenticated shared-store MCP refresh regression tests (alongside existing real TCP MCP tests).
-- [ ] Manual Windows Terminal UI/keyboard review and independent security review before production use; no unaudited public-network TLS.
+### Release `v0.2.0` — Live Room Chat, Symbol Anchors, Chaos Simulator & Cross-Platform Releases
+- [x] Migration `v4` (`room_messages`), `@mention` routing, MCP tools `room_post`, `room_messages`, `solve_cancel`, `--mcp-config`, and `--call`
+- [x] 6-language lexer-backed structural symbol-anchor staleness (`symbol_anchor.blood`) wired into `evidence.blood`, `--symbol-check`, and MCP `evidence_symbol_check`
+- [x] Seeded deterministic multi-agent chaos simulator (`sim.blood`), `SimHost`/`Tasks.Deterministic` isolation, TTL lease linearizability proof (`verify.linearizable`), `--sim-seed`, and MCP `room_simulate` (19 MCP tools total)
+- [x] MIT `LICENSE`, `CONTRIBUTING.md`, Ubuntu + Windows x86-64 CI matrix, and automated portable (`BLOOD_CPU=generic`) GitHub Releases with `SHA256SUMS.txt`
+
+### Release `v0.3.0` — Built-in Web UI, Redesigned 5-Tab TUI & Stdin CLI Bridge
+- [x] Self-contained offline dark-mode Web UI (`web_ui.blood`) served directly from `--web` / `--hub-tui` (`GET /`, `/api/overview`, `/api/history`, `/api/check-stale`) with strict CSP, XSS-safe DOM rendering, citation jump, and `sessionStorage` Bearer unlock
+- [x] Redesigned 5-tab TUI (`tui_orchestrator.blood`, `tui_render.blood`) with framed panels, theme colors for syntax/diff/statuses/chat, clickable tabs and files, arrow & PageUp/PageDown keys, framed input composers, and 3 budget gauges
+- [x] `--call <url> <tool> -` / `--stdin` / `--file <path>` (UTF-8 BOM stripping for Windows PowerShell 5.1) and `93/93` passing tests
+
+### Release `v0.4.0` — Zero-Friction Start, Full MCP Surface, macOS Arm64 & Full Verification
+- [x] 1-word startup (`ai_room` / `ai_room start [repo_path] [--port <PORT>] [--tui]`) placing SQLite outside the repo (`<TEMP>/blood_ai_room/<slug>_<hash>.db`), `--version` / `-V`, strict unknown-option exit `2`, and deduplicated startup banner
+- [x] Full MCP surface across HTTP and stdio: 21 tools (adding `solve_debate` and `solve_synthesize`), rich `initialize` `instructions`, 4 built-in Prompts (`prompts/list`, `prompts/get`), 2 Resources (`resources/list`, `resources/read` for `airoom://room/status` and `airoom://room/workflow`), 5-minute default lease TTL, and fail-closed `AI_ROOM_MAX_CALLS` / `AI_ROOM_MAX_COST_MICRO_USD` env overrides
+- [x] 5-tab pure copy-paste `Copy MCP Config` modal (Claude Code, Cursor / HTTP, Codex TOML, Stdio Proxy, CLI `--call`; zero `"clients"`, auth-conditional headers), neutral & dynamic `@author` room presets, debate UI controls, TUI header `WEB http://127.0.0.1:<port>/` indicator, and `Approve Plan A` / `Approve Plan B` buttons
+- [x] Tier-1 **macOS Apple Silicon (`macos-arm64`)** CI and automated release archive packaging alongside Ubuntu x86-64 and Windows x86-64
+- [x] Complete real-engine formal proofs (`solve_extended_verify_tests.blood`: `verify.conform` + `verify.liveness` + mutant controls for `blind`, `debate`, and `exact_solo`) + 7 shrinking PBT security fuzz suites (`pbt_fuzz_tests.blood`), reaching **`112/112`** passing tests
+- [x] Zero-dependency live demo scripts (`examples/live_demo.sh`, `examples/live_demo.ps1`), `SECURITY.md`, GitHub Issue/PR templates, and populated `docs/web-ui.png` + `docs/tui.png` showcase screenshots
 
 ---
 
-## Execution Split (Devin / Opus vs. Local Windows)
+## Planned (`v0.5+`)
 
-To protect budget and maximize velocity while keeping Blood `0.0.25` syntax 100% accurate:
-
-| Stage | Primary Owner | Rationale |
-|---|---|---|
-| **A0** | Local (Antigravity, Windows) | Zero Devin cost; already built and verified locally on Windows 11 |
-| **A1** | Devin (Opus, Linux container) | Hardest formal modeling (`pkg/verify` state-space abstraction, `Symmetric<S>`, liveness/conformance); Linux container runs `blood test --engine vm` fast |
-| **A2** | Local (Antigravity, Windows) | Needs direct Windows `bsqlite` `LockFileEx` verification; straightforward CRUD/FTS5/diff |
-| **A3** | Devin (Opus) + Local Windows smoke | Complex MCP protocol + concurrency + security review in Devin; final Windows loopback/lock verification locally |
-| **A4** | Local (Antigravity, Windows) | Requires real Windows Terminal testing alongside headless `tui.TestApp` checks |
-
-**Mandatory Devin Bootstrap Rule:** Every Devin session must install pinned Blood `0.0.25` first (`curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o /tmp/blood-install.sh && sh /tmp/blood-install.sh --version 0.0.25`), read `AGENTS.md` and Blood's `SKILL.md`, and inspect package signatures with `blood show` / `blood map` before writing code.
+- [ ] **Blind arbitration edge-case gate:** carry explicit `edge_cases_checked` verification into `SolveEvent.Arbitrate` for `blind` cards and tighten the formal model accordingly.
+- [ ] **Side-by-side plan & citation comparison UI:** richer diff/plan comparison modal in the built-in Web UI for `blind` and `debate` cards.
+- [ ] **Multi-platform expansion:** `linux-arm64` release archive and native `windows-arm64` once Blood CI supports it.
 
 ---
 
-## Known External Boundaries (Honest Limits of Blood `0.x`)
+## Known External Boundaries
 
-- **Remote Git (`clone`/`fetch`/`pull`):** `pkg/git` is read-only local Git only (no transport, no MIDX/reftable/split-index). Remote repo fetching stays in an isolated external `git` CLI step.
-- **Direct Outbound HTTPS to Paid LLM APIs:** Blood's `pkg/tls` and `std.crypto` are unaudited pre-alpha. Production outbound API calls must route through an audited local TLS proxy (e.g., Caddy/Envoy) or audited native TLS library; in Vector A, external CLI agents handle their own provider TLS.
-- **Pre-Alpha & Windows Risk:** Blood has no backward compatibility before `1.0`; Windows is experimental (`blood rewrite` and `blood toolchain install` are POSIX-only). Keep `toolchain: "0.0.25"` pinned until intentional upgrades on Linux/CI.
+- **Remote Git (`clone`/`fetch`/`pull`/`push`):** `pkg/git` is read-only local Git only; remote operations stay in your external `git` CLI.
+- **Public-network TLS:** Blood's `pkg/tls` and `std.crypto` are unaudited pre-alpha; `ai_room` binds strictly to loopback `127.0.0.1` and relies on external agents or an audited reverse proxy for outbound TLS.
+- **Windows pre-alpha:** Blood `0.x` has no backward-compatibility guarantee before `1.0` and enforces exclusive `LockFileEx` SQLite locking on Windows (one owner process per `.db` file).

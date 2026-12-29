@@ -196,3 +196,54 @@ test "Web blind plan workflow persists stale snapshot, synchronizes hub and wake
         }
     }
 }
+
+test "Web UI uses neutral participants, 5 clean MCP config tabs without clients, conditional auth headers, and debate UI" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("web_v040_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        let state = open_mcp_http_state(std.path.join(tmp.path(), "v040.db"), fx.repo_dir)?
+        let cfg = McpHttpConfig {}
+        provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+            let shell = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/"))?
+            assert shell.status == 200
+            let html = shell.text()?
+
+            // Neutral participant presets (zero hardcoded agent-neon / agent-opus / @neon / @opus)
+            assert !html.contains("agent-neon") && !html.contains("agent-opus")
+            assert !html.contains("@neon") && !html.contains("@opus")
+            assert html.contains("orchestrator") && html.contains("claude")
+            assert html.contains("cursor") && html.contains("codex") && html.contains("reviewer")
+            assert html.contains("function renderParticipants()")
+
+            // 5 clean Copy MCP Config tabs with zero "clients" key and conditional auth headers
+            assert html.contains("Claude Code") && html.contains("Cursor / HTTP")
+            assert html.contains("Codex (TOML)") && html.contains("Stdio Proxy") && html.contains("CLI (--call)")
+            assert !html.contains("\"clients\"") && !html.contains("'clients'")
+            assert html.contains("const srv=auth?{url:ep,headers:{Authorization:'Bearer <AI_ROOM_TOKEN>'}}:{url:ep}")
+            assert html.contains("if(auth)srv.env={AI_ROOM_TOKEN:'<AI_ROOM_TOKEN>'}")
+            assert html.contains("bearer_token_env_var = \"AI_ROOM_TOKEN\"")
+            assert html.contains("claude mcp add --transport http blood-ai-room ")
+
+            // Debate controls + stale debate guard + 4-mode hint
+            assert html.contains("Debate Round") && html.contains("Synthesize Debate")
+            assert html.contains("solve_debate") && html.contains("solve_synthesize")
+            assert html.contains("if((c.status==='open'||c.status==='in_review')&&rounds<2)")
+            assert html.contains("c.status==='stale'?'Stale")
+            assert html.contains("normal · blind · exact_solo · debate")
+
+            // Unauthenticated overview reports auth_enabled:false, zero "clients", and debate_rounds
+            let mk_deb = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("1", "solve_create", r#"{"card_id":"deb-ui","goal":"Web debate","mode":"debate","scope":["src/budget.txt"]}"#), "")?)?
+            assert mk_deb.status == 200
+            let rd1 = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("2", "solve_debate", r#"{"card_id":"deb-ui","speaker":"claude","position":"Round 1"}"#), "")?)?
+            assert rd1.status == 200
+            let ov = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/api/overview"))?
+            assert ov.status == 200
+            let ov_txt = ov.text()?
+            assert !ov_txt.contains("\"clients\"")
+            let ov_val = std.json.Value.parse(ov_txt)?
+            assert ov_val.get_view("auth_enabled") is .Some(ae) && ae.as_bool() == .Some(false)
+            assert ov_txt.contains("\"debate_rounds\":1")
+        }
+    }
+}

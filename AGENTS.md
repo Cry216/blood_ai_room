@@ -9,8 +9,10 @@ Never guess Blood syntax from memory — Blood is early pre-alpha and changes ra
 - **Pinned toolchain:** `0.0.25` (declared in `package.blood` and locked in `package.lock`).
 - **Linux / macOS install (e.g. Devin container):**
   ```sh
-  curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o /tmp/blood-install.sh
-  sh /tmp/blood-install.sh --version 0.0.25
+  tmp="$(mktemp -d)"
+  curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o "${tmp}/install.sh"
+  sh "${tmp}/install.sh" --version 0.0.25
+  rm -rf "${tmp}"
   export PATH="$HOME/.blood/bin:$PATH"
   blood --version
   ```
@@ -34,7 +36,7 @@ Never guess Blood syntax from memory — Blood is early pre-alpha and changes ra
 
 ## 3. Project Invariants (Do Not Violate)
 
-1. **Read-Only Evidence Safety:** Code inspection modules must never execute code from inspected repositories or mutate them. Keep `caps` as narrow as possible (`package.blood` currently enforces `[.Env, .Fs, .Stdio, .Tty]` — do not add `.Process` or `.Net` without explicit architectural approval for a stage in `ROADMAP.md`).
+1. **Read-Only Evidence Safety & Narrow Core Capabilities:** Code inspection modules (`repo.blood`, `evidence.blood`, `symbol_anchor.blood`) must never execute code from inspected repositories or mutate them. `package.blood` includes transitive capabilities required by `pkg/http` (`.Clock`, `.Env`, `.Fs`, `.Net`, `.Process`, `.Random`, `.Scheduler`, `.Stdio`, `.Tty`), but **`ai_room.*` itself must never invoke `std.sys.Process`, bind `0.0.0.0` / `ANY_ADDR`, wire `pkg/tls` directly, or use `unsafe`**.
 2. **Untrusted Input Sanitization:** Every string coming from an inspected Git repository (`repo_name`, `branch`, `path`, file contents) must be sanitized before reaching terminal labels, OSC titles, or raw UI surfaces (`v.text_untrusted` / `terminal.push_sanitized`).
 3. **Budget Accounting Integrity:** Call counters must be charged on dispatch (before transport/parse errors can early-return) and arithmetic must be overflow-safe.
 4. **Windows Compatibility:**
@@ -46,10 +48,10 @@ Never guess Blood syntax from memory — Blood is early pre-alpha and changes ra
 ## 4. Mandatory Verification Gate (Run After Every Edit)
 
 ```sh
-blood check --all-errors
+blood --frozen check --all-errors
 blood lint
 blood test --show-output
 blood build ai_room.main -o ./ai_room
 ```
 
-All four commands must exit `0` with `0 lint findings` and `0` failed/skipped/refused tests before committing or opening a PR. See `ROADMAP.md` for stage scope (A0–A4).
+All four commands must exit `0` with `0 lint findings` and `0` failed/skipped/refused tests before committing or opening a PR. See `ROADMAP.md` and `CONTRIBUTING.md` for milestone scope and invariants.

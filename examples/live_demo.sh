@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repository root while ai_room --web owns the room database.
+# Run while ai_room owns the room database for a local Git repository.
 set -eu
 
 fast=0
@@ -7,7 +7,8 @@ if [ "${1-}" = --fast ]; then fast=1; shift; fi
 bin=${1:-${AI_ROOM_BIN:-./ai_room}}
 url=${2:-${AI_ROOM_URL:-http://127.0.0.1:8300/mcp}}
 if [ "${3-}" = --fast ]; then fast=1; elif [ "$#" -gt 2 ]; then echo 'Usage: live_demo.sh [binary] [url] [--fast]' >&2; exit 2; fi
-if ! command -v "$bin" >/dev/null 2>&1 || [ ! -x "$bin" ]; then
+resolved=$(command -v "$bin" 2>/dev/null || true)
+if [ -z "$resolved" ] || [ ! -x "$resolved" ]; then
     echo "Cannot run $bin; build ai_room first or pass its executable path (AI_ROOM_BIN)." >&2
     exit 2
 fi
@@ -25,7 +26,7 @@ step() {
 # --call returns structuredContent directly. Keep JSON-encoded paths intact so
 # spaces, quotes and UTF-8 names survive without a JSON encoder dependency.
 if ! files=$(call evidence_list '{}'); then
-    echo 'Cannot list HEAD files; start ai_room --web on a Git repository first.' >&2
+    echo 'Cannot list HEAD files; start ai_room on a Git repository first.' >&2
     exit 1
 fi
 if ! status=$(call room_status '{}'); then

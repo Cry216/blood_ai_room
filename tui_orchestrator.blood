@@ -8,6 +8,8 @@ pub enum OrchestratorMsg {
     StartSearch
     StartChatCompose
     ApproveRequest
+    ApprovePlanA
+    ApprovePlanB
     ApproveConfirm
     ApproveCancel
     CancelRequest
@@ -25,6 +27,8 @@ pub struct CardUi {
     pub card: SolveCardRecord
     pub revision: Option<RevisionRecord>
     pub citations: Vec<CitationRecord>
+    pub plan_a_hash: str = ""
+    pub plan_b_hash: str = ""
 }
 
 pub struct RoomUiSnapshot {
@@ -47,7 +51,9 @@ pub struct OrchestratorState {
     pub show_diff: bool = false
     pub diff_text: str = ""
     pub confirming: bool = false
+    pub pending_approve_hash: str = ""
     pub confirming_cancel: bool = false
+    pub budget_policy: BudgetPolicy = default_mcp_budget_policy()
     pub searching: bool = false
     pub search: tui.TextInputState
     pub composing_chat: bool = false
@@ -88,7 +94,17 @@ pub fn load_room_ui(mut store: RoomStore) -> RoomUiSnapshot needs { std.sys.Fs, 
                 .Some(rev) => store.list_citations(rev.id)?
                 .None => []
             }
-            cards.push(CardUi { card: card.clone(), revision, citations })
+            let plan_a_hash = ""
+            let plan_b_hash = ""
+            if card.mode == "blind" {
+                if store.get_card_state(card.id)? is .Some(raw_state) {
+                    if (try std.json.decode<SolveCardStateSnapshot>(raw_state)) is .Ok(snap) {
+                        plan_a_hash = snap.plan_a_hash
+                        plan_b_hash = snap.plan_b_hash
+                    }
+                }
+            }
+            cards.push(CardUi { card: card.clone(), revision, citations, plan_a_hash, plan_b_hash })
         }
         for lease in store.list_active_leases(room.id)? {
             leases.push(lease.clone())
@@ -296,6 +312,24 @@ priv fn emit_panel_header(
     }
 }
 
+priv fn hub_web_url_from_mode_label(mode_label: str) -> Option<str> {
+    let prefix = "HUB LIVE 127.0.0.1:"
+    if !mode_label.starts_with(prefix) {
+        return .None
+    }
+    let bs: [u8] = mode_label
+    let start = prefix.len()
+    let end = start
+    while end < bs.len() && bs[end] >= '0' && bs[end] <= '9' {
+        end += 1
+    }
+    if end == start {
+        return .None
+    }
+    let port_view: view str = mode_label[start..end]
+    .Some("WEB http://127.0.0.1:$port_view/")
+}
+
 priv fn draw_header(
     s: OrchestratorState,
     mut v: tui.View<OrchestratorMsg>,
@@ -305,6 +339,7 @@ priv fn draw_header(
 ) {
     let is_hub = s.mode_label.starts_with("HUB LIVE ")
     let status_pen = if is_hub { th.ok } else { th.link }
+    let web_url = hub_web_url_from_mode_label(s.mode_label)
     let header_box = if compact {
         tui.Box {
             width: .Fill,
@@ -329,6 +364,12 @@ priv fn draw_header(
                 "${s.screen.repo_name} (${s.screen.branch}@${s.screen.short_commit})",
                 .{ width: .Fill, foreground: th.text.foreground, background: th.raised, bold: true },
             )
+            if web_url is .Some(url_lbl) {
+                v.text_untrusted(
+                    url_lbl,
+                    .{ foreground: th.link.foreground, background: th.raised, attributes: th.link.attributes, bold: true },
+                )
+            }
             v.text_untrusted(
                 s.mode_label,
                 .{ foreground: status_pen.foreground, background: th.raised, attributes: status_pen.attributes, bold: true },
@@ -465,7 +506,12 @@ pub fn draw_orchestrator(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>)
             tui.kit.toast(mut v, "feedback", toast_kind_for(s.toast), sanitize_terminal_label(s.toast))
         }
         if s.confirming {
-            tui.kit.confirm_dialog(mut v, "approve_confirm", "Approve blind plan", "Approve the selected planned card?", .ApproveConfirm, .ApproveCancel)
+            let approve_msg = if s.pending_approve_hash.is_empty() {
+                "Approve the selected planned card?"
+            } else {
+                "Approve blind plan hash '${sanitize_terminal_label(s.pending_approve_hash)}'?"
+            }
+            tui.kit.confirm_dialog(mut v, "approve_confirm", "Approve blind plan", approve_msg, .ApproveConfirm, .ApproveCancel)
         } else if s.confirming_cancel {
             tui.kit.confirm_dialog(mut v, "cancel_confirm", "Cancel /solve card", "Cancel the selected card and release active leases?", .CancelConfirm, .CancelCancel)
         }
@@ -636,9 +682,13 @@ priv fn draw_card_detail(
         .None => false
     }
     let has_approve = item.card.status == "plan_ready"
+    let has_approve_pair = has_approve && item.card.mode == "blind"
+        && !item.plan_a_hash.is_empty() && !item.plan_b_hash.is_empty()
     let has_cites = !item.citations.is_empty()
     let show_buttons = !s.creating_card && (has_approve || !is_terminal || has_cites)
-    let btn_reserve: u64 = if show_buttons && avail_rows > used { 1 } else { 0 }
+    let split_approve_rows = has_approve_pair && (width < 100u16 || (has_cites && width < 120u16))
+    let btn_rows: u64 = if !show_buttons { 0 } else if split_approve_rows { 2 } else { 1 }
+    let btn_reserve: u64 = if avail_rows > used + btn_rows { btn_rows } else if avail_rows > used { 1 } else { 0 }
     let body_limit = avail_rows.saturating_sub(btn_reserve)
 
     if used < body_limit {
@@ -664,6 +714,15 @@ priv fn draw_card_detail(
         v.rich(.{ width: .Fill }) { mut v =>
             v.span("Scope: ", tui.Style { foreground: th.quiet.foreground })
             v.span(sanitize_terminal_label(item.card.scope_json), tui.Style { foreground: th.link.foreground })
+        }
+        used += 1
+    }
+    if has_approve_pair && used < body_limit {
+        v.rich(.{ width: .Fill }) { mut v =>
+            v.span("Plan A: ", tui.Style { foreground: th.quiet.foreground })
+            v.span(sanitize_terminal_label(item.plan_a_hash), tui.Style { foreground: th.accent.foreground, bold: true })
+            v.span("  Plan B: ", tui.Style { foreground: th.quiet.foreground })
+            v.span(sanitize_terminal_label(item.plan_b_hash), tui.Style { foreground: th.ok.foreground, bold: true })
         }
         used += 1
     }
@@ -699,32 +758,76 @@ priv fn draw_card_detail(
         used += 1
     }
     if show_buttons && used < avail_rows {
-        let btn_pad = if width >= 100u16 { tui.Insets { left: 1, right: 1 } } else { tui.Insets.zero() }
-        v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 1 }) { mut v =>
-            if has_approve {
-                v.button("approve", "Approve Plan", .ApproveRequest, .{ emphasis: .Primary, padding: btn_pad })
-            }
-            if !is_terminal {
+        let btn_pad = if width >= 120u16 { tui.Insets { left: 1, right: 1 } } else { tui.Insets.zero() }
+        if split_approve_rows && used + 1 < avail_rows {
+            v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 1 }) { mut v =>
+                v.button("approve_a", "Approve Plan A", .ApprovePlanA, .{ emphasis: .Primary, padding: btn_pad })
                 v.button(
-                    "check_stale",
-                    "Check Stale",
-                    .CheckStale,
-                    .{ foreground: th.link.foreground, background: th.raised, padding: btn_pad, bold: true },
-                )
-                v.button(
-                    "cancel_card",
-                    "Cancel Card",
-                    .CancelRequest,
-                    .{ foreground: th.danger.foreground, background: th.raised, padding: btn_pad, bold: true },
-                )
-            }
-            if has_cites {
-                v.button(
-                    "jump_cite",
-                    "Jump Citation",
-                    .JumpToCitation,
+                    "approve_b",
+                    "Approve Plan B",
+                    .ApprovePlanB,
                     .{ foreground: th.ok.foreground, background: th.raised, padding: btn_pad, bold: true },
                 )
+            }
+            v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 1 }) { mut v =>
+                if !is_terminal {
+                    v.button(
+                        "check_stale",
+                        "Check Stale",
+                        .CheckStale,
+                        .{ foreground: th.link.foreground, background: th.raised, padding: btn_pad, bold: true },
+                    )
+                    v.button(
+                        "cancel_card",
+                        "Cancel Card",
+                        .CancelRequest,
+                        .{ foreground: th.danger.foreground, background: th.raised, padding: btn_pad, bold: true },
+                    )
+                }
+                if has_cites {
+                    v.button(
+                        "jump_cite",
+                        "Jump Citation",
+                        .JumpToCitation,
+                        .{ foreground: th.ok.foreground, background: th.raised, padding: btn_pad, bold: true },
+                    )
+                }
+            }
+        } else {
+            v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 1 }) { mut v =>
+                if has_approve_pair {
+                    v.button("approve_a", "Approve Plan A", .ApprovePlanA, .{ emphasis: .Primary, padding: btn_pad })
+                    v.button(
+                        "approve_b",
+                        "Approve Plan B",
+                        .ApprovePlanB,
+                        .{ foreground: th.ok.foreground, background: th.raised, padding: btn_pad, bold: true },
+                    )
+                } else if has_approve {
+                    v.button("approve", "Approve Plan", .ApproveRequest, .{ emphasis: .Primary, padding: btn_pad })
+                }
+                if !is_terminal {
+                    v.button(
+                        "check_stale",
+                        "Check Stale",
+                        .CheckStale,
+                        .{ foreground: th.link.foreground, background: th.raised, padding: btn_pad, bold: true },
+                    )
+                    v.button(
+                        "cancel_card",
+                        "Cancel Card",
+                        .CancelRequest,
+                        .{ foreground: th.danger.foreground, background: th.raised, padding: btn_pad, bold: true },
+                    )
+                }
+                if has_cites {
+                    v.button(
+                        "jump_cite",
+                        "Jump Citation",
+                        .JumpToCitation,
+                        .{ foreground: th.ok.foreground, background: th.raised, padding: btn_pad, bold: true },
+                    )
+                }
             }
         }
     }
@@ -873,7 +976,7 @@ priv fn draw_leases(
     content_h: u64,
     compact: bool,
 ) {
-    let policy = default_mcp_budget_policy()
+    let policy = s.budget_policy
     let total_tokens = saturating_add_u64(s.snapshot.ledger.input_tokens_used, s.snapshot.ledger.output_tokens_used)
     let calls_pm = ratio_permille(s.snapshot.ledger.calls_used, policy.max_calls)
     let tok_pm = ratio_permille(total_tokens, policy.max_total_tokens)
@@ -1339,6 +1442,7 @@ priv fn classify_orchestrator_key(mut s: OrchestratorState, ev: terminal.Event) 
     if s.confirming || s.confirming_cancel {
         if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
             s.confirming = false
+            s.pending_approve_hash = ""
             s.confirming_cancel = false
             return .Done(.Redraw)
         }
@@ -1793,13 +1897,41 @@ pub fn update_orchestrator(mut s: OrchestratorState, msg: OrchestratorMsg, mut s
             s.composing_chat = true
             .Redraw
         }
-        .ApproveRequest => { s.confirming = true; .Redraw }
-        .ApproveCancel => { s.confirming = false; .Redraw }
+        .ApproveRequest => {
+            s.pending_approve_hash = ""
+            s.confirming = true
+            .Redraw
+        }
+        .ApprovePlanA => {
+            if s.snapshot.cards.get_view(s.selected) is .Some(item) && !item.plan_a_hash.is_empty() {
+                s.pending_approve_hash = item.plan_a_hash.clone()
+                s.confirming = true
+            }
+            .Redraw
+        }
+        .ApprovePlanB => {
+            if s.snapshot.cards.get_view(s.selected) is .Some(item) && !item.plan_b_hash.is_empty() {
+                s.pending_approve_hash = item.plan_b_hash.clone()
+                s.confirming = true
+            }
+            .Redraw
+        }
+        .ApproveCancel => {
+            s.confirming = false
+            s.pending_approve_hash = ""
+            .Redraw
+        }
         .ApproveConfirm => {
             s.confirming = false
+            let chosen_hash = s.pending_approve_hash.clone()
+            s.pending_approve_hash = ""
             if s.snapshot.cards.get_view(s.selected) is .Some(item) {
                 if item.card.status == "plan_ready" {
-                    let ok = approve_blind_card(mut store, item.card.id)
+                    let ok = if chosen_hash.is_empty() {
+                        approve_blind_card(mut store, item.card.id)
+                    } else {
+                        approve_blind_card_hash(mut store, item.card.id, chosen_hash)
+                    }
                     s.toast = if ok { "Plan approved" } else { "Approval failed or state changed" }
                     if ok { refresh_orchestrator_snapshot(mut s, mut store) }
                 }
@@ -2067,22 +2199,34 @@ priv fn update_live_orchestrator(
     action
 }
 
-/// Apply the same blind-plan transition and full-state persistence as MCP; never set status alone.
-pub fn approve_blind_card(mut store: RoomStore, card_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+/// Apply the same blind-plan transition and full-state persistence as MCP for an explicit
+/// `plan_hash` (empty string defaults to `plan_a_hash`); never set status alone.
+pub fn approve_blind_card_hash(mut store: RoomStore, card_id: str, plan_hash: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let result: Option<bool> = try {
         let .Some(rec) = store.get_card(card_id)? else { return false }
         if rec.status != "plan_ready" || rec.mode != "blind" { return false }
         let .Some(raw) = store.get_card_state(card_id)? else { return false }
         let snap = (try std.json.decode<SolveCardStateSnapshot>(raw)).ok() ?? return false
         let .Some(card) = snapshot_to_card(move snap) else { return false }
-        if card.status != .PlanReady || card.plan_a_hash.is_empty() { return false }
-        let hash = card.plan_a_hash.clone()
+        if card.status != .PlanReady { return false }
+        let hash = if plan_hash.is_empty() {
+            if card.plan_a_hash.is_empty() { return false }
+            card.plan_a_hash.clone()
+        } else {
+            plan_hash.clone()
+        }
+        if hash != card.plan_a_hash && hash != card.plan_b_hash { return false }
         let ledger = store.get_room_budget_ledger(rec.room_id)?
         card.apply(.ApprovePlan { plan_hash: hash.clone() }, default_mcp_budget_policy(), mut ledger)?
         store.update_card_status_and_state(card_id, card.status.as_str(), .Some(hash), std.json.encode(card_to_snapshot(card)))?
         true
     }
     result ?? false
+}
+
+/// Apply the same blind-plan transition and full-state persistence as MCP; never set status alone.
+pub fn approve_blind_card(mut store: RoomStore, card_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    approve_blind_card_hash(mut store, card_id, "")
 }
 
 priv fn close_orchestrator_store(move guarded: std.sync.Mutex<RoomStore>) needs { std.sys.Fs } {
@@ -2134,8 +2278,12 @@ pub fn run_hub_tui(db_path: str, repo_path: str, port: u16) -> u8 needs {
         .Ok(t) => t
         .Err(_) => { std.sys.Stdio.eprintln("hub-tui invalid AI_ROOM_TOKEN"); return 2 }
     }
+    let policy = match read_env_budget_policy() {
+        .Ok(p) => p
+        .Err(msg) => { std.sys.Stdio.eprintln(safe_cli_output("hub-tui config error: $msg")); return 2 }
+    }
     let has_auth = token is .Some(_)
-    let server_mutex = try { open_mcp_http_state(db_path, repo_path)? }
+    let server_mutex = try { open_mcp_http_state(db_path, repo_path, policy)? }
     catch { e => { std.sys.Stdio.eprintln(safe_cli_output("hub-tui open failed: $e")); return 1 } }
     let state = std.sync.Shared.new_mutex<McpHttpState>(std.sync.Mutex.into_inner<McpHttpState>(move server_mutex))
     defer close_live_state(move state)
@@ -2152,6 +2300,7 @@ pub fn run_hub_tui(db_path: str, repo_path: str, port: u16) -> u8 needs {
         std.sys.Stdio.eprintln("hub-tui repo load failed")
         return 1
     }
+    ui_state.budget_policy = policy
     let cfg = McpHttpConfig { bearer_token: token, max_body_bytes: MAX_MCP_MESSAGE_BYTES, max_sessions: MAX_HTTP_SESSIONS }
     let config = tui.RunConfig { title: "AI Room - ${sanitize_terminal_label(ui_state.screen.repo_name)}" }
     let rt = tui.Runtime.new<OrchestratorMsg>(100, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)

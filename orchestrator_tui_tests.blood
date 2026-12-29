@@ -1503,3 +1503,131 @@ test "CLI --call stdin and --file helpers strip UTF-8 BOM, preserve spaces/Cyril
         assert read_call_args_from_file(empty_path, MAX_MCP_MESSAGE_BYTES) is .Err(_)
     }
 }
+
+test "1:/solve blind plan_ready shows Approve Plan A & B, approves plan_b_hash in SQLite and McpHub.cards, and hub header shows Web UI URL" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let tmp = std.r#test.TempDir.with_prefix("room_ui_plan_b_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        set_repo_head(fx.repo_dir, fx.commit1_oid)?
+        let db_path = std.path.join(tmp.path(), "plan_b.db")
+
+        let state_mutex = open_mcp_http_state(db_path, fx.repo_dir)?
+        let state = std.sync.Shared.new_mutex<McpHttpState>(std.sync.Mutex.into_inner<McpHttpState>(move state_mutex))
+        defer close_live_state(move state)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let ch = std.sync.Channel.new<OrchestratorMsg>(16)
+        defer std.sync.Channel.release(ch)
+        let sink = std.sync.Channel.sink(ch)
+        defer release_live_sink(move sink)
+        let cfg = McpHttpConfig {}
+
+        provide { McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
+            for (name, args) in [
+                ("solve_create", r#"{"card_id":"blind-b","goal":"Choose plan B","mode":"blind","scope":["src/budget.txt"]}"#),
+                ("solve_plan", r#"{"card_id":"blind-b","agent":"planner-a","hash":"hash-alpha","edge_cases":"zero"}"#),
+                ("solve_plan", r#"{"card_id":"blind-b","agent":"planner-b","hash":"hash-beta","edge_cases":"overflow"}"#),
+            ] {
+                let r = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("1", name, args), "", "", "")?)?
+                assert r.status == 200
+                assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(r.bytes())?)?)
+            }
+
+            let label = hub_mode_label(8765, false)
+            let ui_state = std.sync.Shared.with_mutex<McpHttpState, OrchestratorState>(state) { mut server =>
+                new_orchestrator(fx.repo_dir, label, mut server.hub.store)?
+            }
+            assert ui_state.snapshot.cards.len() == 1
+            assert ui_state.snapshot.cards[0].plan_a_hash == "hash-alpha"
+            assert ui_state.snapshot.cards[0].plan_b_hash == "hash-beta"
+
+            for size in [(80u16, 24u16), (100u16, 24u16), (120u16, 30u16)] {
+                let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
+                let _ = app.draw { mut v => draw_orchestrator(ui_state, mut v) }
+                assert app.contains("WEB http://127.0.0.1:8765/")
+                assert app.contains("Approve Plan A") && app.contains("Approve Plan B") && app.contains("Cancel Card")
+                assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+                assert tui.audit_focus(app.rt).is_empty()
+                assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+            }
+
+            // Click Approve Plan B -> opens confirm dialog with hash-beta -> ApproveConfirm approves hash-beta
+            let app = tui.TestApp.new<OrchestratorMsg>(120, 30)
+            let _ = app.draw { mut v => draw_orchestrator(ui_state, mut v) }
+            let .Some(pos_b) = find_button_center(app, "Approve Plan B") else { assert false; return }
+            let .Some(msg_idx) = app.click(pos_b.0, pos_b.1) else { assert false; return }
+            let clicked_msg = app.rt.view.msgs[msg_idx]
+            assert clicked_msg == .ApprovePlanB
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                update_live_orchestrator(mut ui_state, clicked_msg, mut server.hub)
+            }
+            assert ui_state.confirming && ui_state.pending_approve_hash == "hash-beta"
+
+            let dlg = tui.TestApp.new<OrchestratorMsg>(120, 30)
+            let _ = dlg.draw { mut v => draw_orchestrator(ui_state, mut v) }
+            assert dlg.contains("hash-beta")
+            assert tui.lint_layout(dlg.rt.view.decl, dlg.rt.laid).is_empty()
+            assert tui.audit_focus(dlg.rt).is_empty()
+            assert tui.audit_frame(dlg.rt.view.decl, dlg.rt.laid, dlg.rt.grid).is_empty()
+
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                update_live_orchestrator(mut ui_state, .ApproveConfirm, mut server.hub)
+            }
+            assert !ui_state.confirming && ui_state.toast == "Plan approved"
+
+            // Verify BOTH SQLite and McpHub.cards have approved_plan_hash == "hash-beta"
+            let both_synced = std.sync.Shared.with_mutex<McpHttpState, bool>(state) { mut server =>
+                let db_ok = match try server.hub.store.get_card("blind-b") {
+                    .Ok(.Some(rec)) => rec.status == "approved" && rec.plan_hash == "hash-beta"
+                    _ => false
+                }
+                let mem_ok = match server.hub.cards.get_cloned_str("blind-b") {
+                    .Some(c) => c.status == .Approved && c.approved_plan_hash == "hash-beta"
+                    .None => false
+                }
+                db_ok && mem_ok
+            }
+            assert both_synced
+
+            // Red-green MCP check: submitting with hash-alpha fails PlanNotApproved; hash-beta succeeds!
+            let sub_a = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("2", "solve_submit", r#"{"card_id":"blind-b","author":"claude","plan_hash":"hash-alpha","summary":"Wrong plan","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#), "", "", "")?)?
+            let val_a = mcp_test_result_val(jsonrpc.parse_response_bytes(sub_a.bytes())?)?
+            assert mcp_test_is_tool_error(val_a) && mcp_test_first_text(val_a).contains("PlanNotApproved")
+
+            let sub_b = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("3", "solve_submit", r#"{"card_id":"blind-b","author":"claude","plan_hash":"hash-beta","summary":"Right plan B","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#), "", "", "")?)?
+            let val_b = mcp_test_result_val(jsonrpc.parse_response_bytes(sub_b.bytes())?)?
+            assert !mcp_test_is_tool_error(val_b)
+        }
+    }
+}
+
+test "CLI --version prints 0.4.0 banner and start rejects non-Git directory with friendly hint exit 2" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.tasks.PoolTasks,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("cli_start_nonrepo_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        provide { std.sys.Stdio.Capture } {
+            assert print_version() == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "blood-ai-room 0.4.0 (blood 0.0.25)\n"
+
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc = run_start(StartCliArgs {
+                repo_path: tmp.path().clone(),
+                port: DEFAULT_MCP_HTTP_PORT,
+                use_tui: false,
+            })
+            assert rc == 2
+            let err_out = std.sys.Stdio.Capture.stderr_text()?
+            assert err_out.contains("Run inside a Git repository with at least one commit, or pass: ai_room start /path/to/repo")
+        }
+    }
+}

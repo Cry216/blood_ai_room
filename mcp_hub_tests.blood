@@ -114,7 +114,7 @@ test "MCP dual-era lifecycle: 2025-11-25 handshake and 2026-07-28 stateless disc
         let list_resp = mcp_test_send_one(mut hub, mut s2025, mcp_test_rpc_req("2", "tools/list", "{}"))?
         let list_val = mcp_test_result_val(list_resp)?
         let .Some(tools_arr) = list_val.get_view("tools") else { assert false; return }
-        assert tools_arr.len() == 19
+        assert tools_arr.len() == 21
 
         let call_resp = mcp_test_send_one(mut hub, mut s2025, mcp_test_legacy_tool_call("3", "evidence_list", "{}"))?
         let call_val = mcp_test_result_val(call_resp)?
@@ -800,16 +800,20 @@ test "MCP semantic evidence and deterministic room simulation expose validated s
         let session = new_mcp_session()?
         let list = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_req("1", "tools/list", ""))?)?
         let .Some(tools) = list.get_view("tools") else { assert false; return }
-        assert tools.len() == 19
+        assert tools.len() == 21
         let symbol_tool = false
         let simulate_tool = false
+        let debate_tool = false
+        let synthesize_tool = false
         for i in 0..tools.len() {
             let .Some(item) = tools.at_view(i) else { assert false; return }
             let .Some(name) = item.get_view("name") else { assert false; return }
             if name.as_str() == .Some("evidence_symbol_check") { symbol_tool = true }
             if name.as_str() == .Some("room_simulate") { simulate_tool = true }
+            if name.as_str() == .Some("solve_debate") { debate_tool = true }
+            if name.as_str() == .Some("solve_synthesize") { synthesize_tool = true }
         }
-        assert symbol_tool && simulate_tool
+        assert symbol_tool && simulate_tool && debate_tool && synthesize_tool
 
         let heads: [str; 3] = [fx.base.clone(), fx.shifted.clone(), fx.mutated.clone()]
         let expected: [str; 3] = ["exact_fresh", "cosmetic_shift", "symbol_mutated"]
@@ -854,6 +858,245 @@ test "MCP semantic evidence and deterministic room simulation expose validated s
             let invalid_sim = mcp_test_result_val(mcp_test_send_one(mut hub, mut session,
                 mcp_test_modern_tool_call("9", "room_simulate", "{\"seed\":7,\"steps\":$steps}"))?)?
             assert mcp_test_is_tool_error(invalid_sim)
+        }
+    }
+}
+
+test "MCP debate end-to-end: solve_create(debate) -> 2x solve_debate -> solve_synthesize + staleness & round guards" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_mcp_debate_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        set_repo_head(fx.repo_dir, fx.commit1_oid)?
+        let db_path = std.path.join(tmp.path(), "debate.db")
+
+        {
+            let hub = McpHub.open(db_path, fx.repo_dir)?
+            defer McpHub.close(move hub)
+            let s = new_mcp_session()?
+
+            // 1. Create debate card and verify early synthesize fails before 2 rounds
+            let c1 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("1", "solve_create", r#"{"card_id":"deb-ok","goal":"Debate budget guard","mode":"debate","scope":["src/budget.txt"]}"#))?)?
+            assert !mcp_test_is_tool_error(c1)
+
+            let early_syn = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("2", "solve_synthesize", r#"{"card_id":"deb-ok","moderator":"mod-1","accept":true,"summary":"Too early"}"#))?)?
+            assert mcp_test_is_tool_error(early_syn)
+            assert mcp_test_first_text(early_syn).contains("InvalidTransition")
+
+            // 2. Bad citation fails without advancing debate_rounds
+            let bad_cite = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("3", "solve_debate", r#"{"card_id":"deb-ok","speaker":"claude","position":"Bad ref","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"HALLUCINATED"}]}"#))?)?
+            assert mcp_test_is_tool_error(bad_cite)
+            assert mcp_test_first_text(bad_cite).contains("InvalidCitation")
+
+            // 3. Round 1 with verified HEAD citation succeeds and posts review message
+            let r1 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("4", "solve_debate", r#"{"card_id":"deb-ok","speaker":"claude","position":"Prefer strict pre-check @cursor","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#))?)?
+            assert !mcp_test_is_tool_error(r1)
+            let .Some(r1_sc) = r1.get_view("structuredContent") else { assert false; return }
+            assert r1_sc.get_view("debate_rounds") is .Some(dr1) && dr1.as_u64() == .Some(1)
+            assert r1_sc.get_view("status") is .Some(st1) && st1.as_str() == .Some("in_review")
+            assert r1_sc.get_view("verified_citations") is .Some(vc1) && vc1.as_u64() == .Some(1)
+
+            // 4. Round 2 without citations succeeds; Round 3 hits TurnLimit
+            let r2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("5", "solve_debate", r#"{"card_id":"deb-ok","speaker":"cursor","position":"Agree with strict guard + clear error"}"#))?)?
+            assert !mcp_test_is_tool_error(r2)
+            let .Some(r2_sc) = r2.get_view("structuredContent") else { assert false; return }
+            assert r2_sc.get_view("debate_rounds") is .Some(dr2) && dr2.as_u64() == .Some(2)
+            assert r2_sc.get_view("verified_citations") is .Some(vc2) && vc2.as_u64() == .Some(0)
+
+            let r3 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("6", "solve_debate", r#"{"card_id":"deb-ok","speaker":"codex","position":"Extra round"}"#))?)?
+            assert mcp_test_is_tool_error(r3)
+            assert mcp_test_first_text(r3).contains("TurnLimit")
+        }
+
+        // Reopen hub and synthesize accept -> accepted in both SQLite and in-memory hub.cards
+        {
+            let hub = McpHub.open(db_path, fx.repo_dir)?
+            defer McpHub.close(move hub)
+            let s = new_mcp_session()?
+
+            let syn = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("7", "solve_synthesize", r#"{"card_id":"deb-ok","moderator":"orchestrator","accept":true,"summary":"Adopt strict pre-check"}"#))?)?
+            assert !mcp_test_is_tool_error(syn)
+            let .Some(syn_sc) = syn.get_view("structuredContent") else { assert false; return }
+            assert syn_sc.get_view("status") is .Some(st) && st.as_str() == .Some("accepted")
+            assert syn_sc.get_view("accepted") is .Some(ac) && ac.as_bool() == .Some(true)
+
+            assert hub.cards.get_view("deb-ok") is .Some(mem_card) && mem_card.status == .Accepted
+            let .Some(db_card) = hub.store.get_card("deb-ok")? else { assert false; return }
+            assert db_card.status == "accepted"
+
+            let msgs = hub.store.list_messages_since(hub.room_id, 0, 50, .Some("deb-ok"), .None)?
+            assert msgs.len() == 3
+            assert msgs[0].kind == "review" && msgs[0].body.contains("[Debate round 1/2]")
+            assert msgs[1].kind == "review" && msgs[1].body.contains("[Debate round 2/2]")
+            assert msgs[2].kind == "review" && msgs[2].body.contains("[Synthesis accepted]")
+
+            // Debate card without citations can still synthesize accept cleanly
+            let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("8", "solve_create", r#"{"card_id":"deb-nocite","goal":"Design choice","mode":"debate","scope":["src/budget.txt"]}"#))?)?
+            let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("9", "solve_debate", r#"{"card_id":"deb-nocite","speaker":"a","position":"Opt A"}"#))?)?
+            let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("10", "solve_debate", r#"{"card_id":"deb-nocite","speaker":"b","position":"Opt B"}"#))?)?
+            let syn_nc = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("11", "solve_synthesize", r#"{"card_id":"deb-nocite","moderator":"mod","accept":true,"summary":"Picked A"}"#))?)?
+            assert !mcp_test_is_tool_error(syn_nc)
+            assert hub.store.get_card("deb-nocite")? is .Some(nc_rec) && nc_rec.status == "accepted"
+
+            // Debate card with citation that drifts at HEAD MUST fail synthesize(accept: true) with RevisionStale
+            let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("12", "solve_create", r#"{"card_id":"deb-stale","goal":"Stale debate","mode":"debate","scope":["src/budget.txt"]}"#))?)?
+            let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("13", "solve_debate", r#"{"card_id":"deb-stale","speaker":"a","position":"Cited","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#))?)?
+            let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("14", "solve_debate", r#"{"card_id":"deb-stale","speaker":"b","position":"Counter"}"#))?)?
+            set_repo_head(fx.repo_dir, fx.commit2_oid)?
+            let syn_stale = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("15", "solve_synthesize", r#"{"card_id":"deb-stale","moderator":"mod","accept":true,"summary":"Should block"}"#))?)?
+            assert mcp_test_is_tool_error(syn_stale)
+            assert mcp_test_first_text(syn_stale).contains("RevisionStale")
+            assert hub.store.get_card("deb-stale")? is .Some(st_rec) && st_rec.status == "stale"
+            assert hub.cards.get_view("deb-stale") is .Some(st_mem) && st_mem.status == .StaleBlocked
+
+            // Debate card synthesized with accept: false -> rejected in SQLite, hub.cards, review msg, and TerminalState on repeat
+            let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("16", "solve_create", r#"{"card_id":"deb-rej","goal":"Reject debate","mode":"debate","scope":["src/budget.txt"]}"#))?)?
+            let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("17", "solve_debate", r#"{"card_id":"deb-rej","speaker":"claude","position":"Proposal X"}"#))?)?
+            let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("18", "solve_debate", r#"{"card_id":"deb-rej","speaker":"cursor","position":"Fatal flaw in X"}"#))?)?
+            let syn_rej = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("19", "solve_synthesize", r#"{"card_id":"deb-rej","moderator":"orchestrator","accept":false,"summary":"Rejected due to flaw"}"#))?)?
+            assert !mcp_test_is_tool_error(syn_rej)
+            let .Some(rej_sc) = syn_rej.get_view("structuredContent") else { assert false; return }
+            assert rej_sc.get_view("status") is .Some(rst) && rst.as_str() == .Some("rejected")
+            assert rej_sc.get_view("accepted") is .Some(rac) && rac.as_bool() == .Some(false)
+            assert hub.store.get_card("deb-rej")? is .Some(rj_db) && rj_db.status == "rejected"
+            assert hub.cards.get_view("deb-rej") is .Some(rj_mem) && rj_mem.status == .Rejected
+            let rej_msgs = hub.store.list_messages_since(hub.room_id, 0, 50, .Some("deb-rej"), .None)?
+            assert rej_msgs.len() == 3 && rej_msgs[2].body.contains("[Synthesis rejected]")
+
+            let after_rej = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("20", "solve_synthesize", r#"{"card_id":"deb-rej","moderator":"orchestrator","accept":true,"summary":"Too late"}"#))?)?
+            assert mcp_test_is_tool_error(after_rej) && mcp_test_first_text(after_rej).contains("TerminalState")
+
+            // Cross-mode guard: solve_debate on a normal card is rejected and leaves card status open
+            let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("21", "solve_create", r#"{"card_id":"norm-only","goal":"Normal card","mode":"normal","scope":["src/budget.txt"]}"#))?)?
+            let wrong_mode = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("22", "solve_debate", r#"{"card_id":"norm-only","speaker":"claude","position":"Wrong mode"}"#))?)?
+            assert mcp_test_is_tool_error(wrong_mode)
+            assert hub.store.get_card("norm-only")? is .Some(nm_db) && nm_db.status == "open"
+            assert hub.cards.get_view("norm-only") is .Some(nm_mem) && nm_mem.status == .Open
+        }
+    }
+}
+
+test "MCP initialize instructions, prompts/list + prompts/get, resources/list + resources/read, and 5-minute default lease TTL" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_mcp_surface_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_dir = create_sample_fixture_repo(tmp.path())?
+        let db_path = std.path.join(tmp.path(), "surface.db")
+
+        let hub = McpHub.open(db_path, repo_dir)?
+        defer McpHub.close(move hub)
+
+        // 1. initialize returns rich instructions mentioning HEAD and solve_submit, plus version 0.4.0
+        let s = new_mcp_session()?
+        let init_resp = mcp_test_send_one(mut hub, mut s, mcp_test_init_msg("1", "2025-11-25"))?
+        let init_val = mcp_test_result_val(init_resp)?
+        let .Some(instr) = init_val.get_view("instructions") else { assert false; return }
+        let instr_txt = instr.as_str() ?? ""
+        assert !instr_txt.is_empty() && instr_txt.contains("HEAD") && instr_txt.contains("solve_submit")
+        assert init_val.get_view("serverInfo") is .Some(si) && si.get_view("version") is .Some(ver) && ver.as_str() == .Some("0.4.0")
+        assert init_val.get_view("capabilities") is .Some(caps)
+            && caps.get_view("prompts") is .Some(_)
+            && caps.get_view("resources") is .Some(_)
+        assert hub.handle_message(mut s, mcp_test_initialized_note()).is_empty()
+
+        // 2. prompts/list returns 4 prompts
+        let pl_val = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_rpc_req("2", "prompts/list", "{}"))?)?
+        let .Some(prompts) = pl_val.get_view("prompts") else { assert false; return }
+        assert prompts.len() == 4
+
+        // 3. prompts/get for solve-worker with card_id + other 3 prompts + unknown prompt error
+        let pg_val = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_rpc_req("3", "prompts/get", r#"{"name":"solve-worker","arguments":{"card_id":"fix-42"}}"#))?)?
+        let .Some(pmsgs) = pg_val.get_view("messages") else { assert false; return }
+        assert pmsgs.len() == 1
+        let .Some(pm0) = pmsgs.at_view(0) else { assert false; return }
+        let .Some(pcontent) = pm0.get_view("content") else { assert false; return }
+        let .Some(ptxt_v) = pcontent.get_view("text") else { assert false; return }
+        let ptxt = ptxt_v.as_str() ?? ""
+        assert ptxt.contains("fix-42") && ptxt.contains("HEAD") && ptxt.contains("solve_submit") && ptxt.contains("lease_acquire")
+
+        for pname in ["solve-reviewer", "solve-blind-planner", "solve-arbiter"] {
+            let ok_p = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_rpc_req("4", "prompts/get", "{\"name\":\"$pname\"}"))?)?
+            assert ok_p.get_view("messages") is .Some(ms) && ms.len() == 1
+        }
+
+        let unknown_p = mcp_test_send_one(mut hub, mut s, mcp_test_rpc_req("5", "prompts/get", r#"{"name":"no-such-prompt"}"#))?
+        assert unknown_p.is_err()
+        assert unknown_p.error() is .Some(pe) && pe.code == jsonrpc.ERR_INVALID_PARAMS
+
+        let bad_cid = mcp_test_send_one(mut hub, mut s, mcp_test_rpc_req("51", "prompts/get", "{\"name\":\"solve-worker\",\"arguments\":{\"card_id\":\"bad`\\ninject\"}}"))?
+        assert bad_cid.is_err()
+        assert bad_cid.error() is .Some(ce) && ce.code == jsonrpc.ERR_INVALID_PARAMS
+
+        // 4. resources/list returns 2 resources
+        let rl_val = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_rpc_req("6", "resources/list", "{}"))?)?
+        let .Some(resources) = rl_val.get_view("resources") else { assert false; return }
+        assert resources.len() == 2
+
+        // 5. resources/read for airoom://room/status and airoom://room/workflow
+        let rs_val = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_rpc_req("7", "resources/read", r#"{"uri":"airoom://room/status"}"#))?)?
+        let .Some(rs_contents) = rs_val.get_view("contents") else { assert false; return }
+        assert rs_contents.len() == 1
+        let .Some(rs0) = rs_contents.at_view(0) else { assert false; return }
+        assert rs0.get_view("mimeType") is .Some(mt) && mt.as_str() == .Some("application/json")
+        let .Some(rs_txt_v) = rs0.get_view("text") else { assert false; return }
+        let status_json = std.json.Value.parse(rs_txt_v.as_str() ?? "")?
+        assert status_json.get_view("repo_name") is .Some(rn) && rn.as_str() == .Some("sample_repo")
+
+        let rw_val = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_rpc_req("8", "resources/read", r#"{"uri":"airoom://room/workflow"}"#))?)?
+        let .Some(rw_contents) = rw_val.get_view("contents") else { assert false; return }
+        assert rw_contents.len() == 1
+        let .Some(rw0) = rw_contents.at_view(0) else { assert false; return }
+        assert rw0.get_view("mimeType") is .Some(wmt) && wmt.as_str() == .Some("text/markdown")
+        let .Some(wf_txt_v) = rw0.get_view("text") else { assert false; return }
+        let wf_text = wf_txt_v.as_str() ?? ""
+        assert wf_text.contains("/solve") && wf_text.contains("HEAD") && wf_text.contains("solve_submit")
+
+        // 6. Unknown URI returns mcp.ERROR_RESOURCE_NOT_FOUND (-32002)
+        let bad_uri = mcp_test_send_one(mut hub, mut s, mcp_test_rpc_req("9", "resources/read", r#"{"uri":"airoom://room/missing"}"#))?
+        assert bad_uri.is_err()
+        assert bad_uri.error() is .Some(re) && re.code == mcp.ERROR_RESOURCE_NOT_FOUND
+
+        // 7. Default lease TTL is 300_000 ms (5 minutes)
+        let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_legacy_tool_call("10", "solve_create", r#"{"card_id":"ttl-card","goal":"Check default TTL","mode":"normal","scope":["src/budget.txt"]}"#))?)?
+        let lease_val = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_legacy_tool_call("11", "lease_acquire", r#"{"card_id":"ttl-card","path":"src/budget.txt","agent":"claude"}"#))?)?
+        assert !mcp_test_is_tool_error(lease_val)
+        let .Some(l_sc) = lease_val.get_view("structuredContent") else { assert false; return }
+        let .Some(acq_v) = l_sc.get_view("acquired_at_ns") else { assert false; return }
+        let .Some(exp_v) = l_sc.get_view("expires_at_ns") else { assert false; return }
+        let acq = acq_v.as_i64() ?? 0
+        let exp = exp_v.as_i64() ?? 0
+        assert exp - acq == 300_000_000_000
+    }
+}
+
+test "read_env_budget_policy validates defaults, valid overrides, bounds, and fails closed on invalid values" {
+    provide { std.sys.Env.Test } {
+        // Unset -> defaults
+        let .Ok(def_p) = read_env_budget_policy() else { assert false; return }
+        assert def_p.max_calls == 64 && def_p.max_cost_micro_usd == 5_000_000
+
+        // Valid overrides & boundaries
+        std.sys.Env.Test.set("AI_ROOM_MAX_CALLS", "250")
+        std.sys.Env.Test.set("AI_ROOM_MAX_COST_MICRO_USD", "12500000")
+        let .Ok(ov_p) = read_env_budget_policy() else { assert false; return }
+        assert ov_p.max_calls == 250 && ov_p.max_cost_micro_usd == 12_500_000
+
+        std.sys.Env.Test.set("AI_ROOM_MAX_CALLS", "10000")
+        std.sys.Env.Test.set("AI_ROOM_MAX_COST_MICRO_USD", "1000000000")
+        let .Ok(max_p) = read_env_budget_policy() else { assert false; return }
+        assert max_p.max_calls == 10_000 && max_p.max_cost_micro_usd == 1_000_000_000
+
+        // Invalid AI_ROOM_MAX_CALLS values fail closed
+        for bad in ["", "0", "-1", "10001", "abc", " 64"] {
+            std.sys.Env.Test.set("AI_ROOM_MAX_CALLS", bad)
+            assert read_env_budget_policy() is .Err(_)
+        }
+        std.sys.Env.Test.unset("AI_ROOM_MAX_CALLS")
+
+        // Invalid AI_ROOM_MAX_COST_MICRO_USD values fail closed
+        for bad in ["", "0", "-5", "1000000001", "notanumber"] {
+            std.sys.Env.Test.set("AI_ROOM_MAX_COST_MICRO_USD", bad)
+            assert read_env_budget_policy() is .Err(_)
         }
     }
 }

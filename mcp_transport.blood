@@ -596,17 +596,19 @@ pub layer McpHttpLiveApp(
 // Live Server Runners (HTTP Loopback, Direct Stdio, Loopback Proxy)
 // ---------------------------------------------------------------------------
 
-/// Opens a single-owner `Mutex<McpHttpState>` for `McpHttpApp`.
+/// Opens a single-owner `Mutex<McpHttpState>` for `McpHttpApp` with `policy` (defaulting to
+/// `default_mcp_budget_policy()`).
 pub fn open_mcp_http_state(
     db_path: str,
     repo_path: str,
+    policy: BudgetPolicy = default_mcp_budget_policy(),
 ) -> std.sync.Mutex<McpHttpState> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { McpHubError } {
     let sip_key = try {
         std.crypto.SipKey.random()?
     } catch {
         e => fail McpHubError.Random(e)
     }
-    let hub = McpHub.open(db_path, repo_path)?
+    let hub = McpHub.open(db_path, repo_path, policy)?
     let http_state = McpHttpState.new(move hub, sip_key)
     std.sync.Mutex.new<McpHttpState>(move http_state)
 }
@@ -653,9 +655,8 @@ pub fn serve_mcp_http_loopback(
     }
     defer { std.sys.Signals.close(move signals) ?? () }
 
-    let auth_label = if has_auth { "bearer" } else { "none" }
-    std.sys.Stdio.eprintln("ai_room mcp-http listening on http://127.0.0.1:$bound_port/mcp (auth=$auth_label)")
-    std.sys.Stdio.eprintln("Web UI: http://127.0.0.1:$bound_port/")
+    let auth_label = if has_auth { "bearer" } else { "local loopback" }
+    std.sys.Stdio.eprintln("Blood AI Room v$MCP_SERVER_VERSION\n  Web UI: http://127.0.0.1:$bound_port/\n  MCP: http://127.0.0.1:$bound_port/mcp\n  Auth: $auth_label")
 
     let serve_opts = http.ServeOptions {
         addr: http.LOOPBACK,
@@ -687,9 +688,10 @@ pub fn serve_mcp_http_loopback(
 pub fn run_mcp_stdio_server(
     db_path: str,
     repo_path: str,
+    policy: BudgetPolicy = default_mcp_budget_policy(),
 ) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let hub = try {
-        McpHub.open(db_path, repo_path)?
+        McpHub.open(db_path, repo_path, policy)?
     } catch {
         e => {
             std.sys.Stdio.eprintln(safe_cli_output("mcp-stdio open failed: $e"))
@@ -710,22 +712,7 @@ pub fn run_mcp_stdio_server(
 
     try {
         while runner.next(mut session)? is .Some(event) {
-            match move event {
-                .CallTool(call) => hub.dispatch_tool_call(mut session, call)
-                .ListResources(req) => {
-                    let _ = session.reply_error(req.id, jsonrpc.RpcError.method_not_found_name("resources/list"))
-                }
-                .ReadResource(req) => {
-                    let _ = session.reply_error(req.id, jsonrpc.RpcError.method_not_found_name("resources/read"))
-                }
-                .ListPrompts(req) => {
-                    let _ = session.reply_error(req.id, jsonrpc.RpcError.method_not_found_name("prompts/list"))
-                }
-                .GetPrompt(req) => {
-                    let _ = session.reply_error(req.id, jsonrpc.RpcError.method_not_found_name("prompts/get"))
-                }
-                .Initialized { .. } | .Cancelled { .. } | .LogLevelChanged { .. } => ()
-            }
+            hub.dispatch_event(mut session, move event)
             if !runner.flush(mut session)? {
                 break
             }
@@ -933,17 +920,10 @@ pub fn build_mcp_config_json(raw_url: str) -> Result<str, ProxyUrlError> {
     w.field_str("endpoint", endpoint)
     w.field_str("token_env", "AI_ROOM_TOKEN")
     w.field_str("token_placeholder", MCP_TOKEN_PLACEHOLDER)
+    w.field_str("claude_code", "claude mcp add --transport http blood-ai-room $endpoint --header \"Authorization: Bearer $MCP_TOKEN_PLACEHOLDER\"")
 
     w.key("streamable_http")
     w.begin_object()
-    w.key("clients")
-    w.begin_array()
-    w.str("Antigravity")
-    w.str("Cursor")
-    w.str("Codex")
-    w.str("Claude Code")
-    w.str("Devin Local")
-    w.end_array()
     w.key("mcpServers")
     w.begin_object()
     w.key("blood-ai-room")
@@ -957,17 +937,15 @@ pub fn build_mcp_config_json(raw_url: str) -> Result<str, ProxyUrlError> {
     w.end_object()
     w.end_object()
 
+    w.field_str("codex_toml", "[mcp_servers.blood_ai_room]\nurl = \"$endpoint\"\nbearer_token_env_var = \"AI_ROOM_TOKEN\"")
+
     w.key("stdio_proxy")
     w.begin_object()
-    w.key("clients")
-    w.begin_array()
-    w.str("stdio-only MCP clients")
-    w.end_array()
     w.key("mcpServers")
     w.begin_object()
     w.key("blood-ai-room")
     w.begin_object()
-    w.field_str("command", "ai_room")
+    w.field_str("command", "/path/to/ai_room")
     w.key("args")
     w.begin_array()
     w.str("--mcp-proxy")
@@ -983,14 +961,8 @@ pub fn build_mcp_config_json(raw_url: str) -> Result<str, ProxyUrlError> {
 
     w.key("cli_bridge")
     w.begin_object()
-    w.key("clients")
-    w.begin_array()
-    w.str("Capy AI")
-    w.str("DeepSeek")
-    w.str("Shell / CLI agents")
-    w.end_array()
-    w.field_str("example", "ai_room --call $endpoint room_messages '{\"after_id\":0}'")
-    w.field_str("post_example", "ai_room --call $endpoint room_post '{\"author\":\"cli-agent\",\"body\":\"@orchestrator ready\"}'")
+    w.field_str("status", "ai_room --call $endpoint room_status")
+    w.field_str("post_stdin", "echo '{\"author\":\"cli-agent\",\"body\":\"@orchestrator ready\"}' | ai_room --call $endpoint room_post -")
     w.end_object()
 
     w.end_object()

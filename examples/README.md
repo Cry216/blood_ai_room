@@ -4,7 +4,7 @@ No API keys, Python, Node, jq, or network access are needed. Run from the root o
 
 | Terminal | Linux / macOS | Windows PowerShell 5.1 / 7+ |
 | --- | --- | --- |
-| 1: start the room | `./ai_room --web ./demo.db . --port 8300` | `.\ai_room.exe --web .\demo.db . --port 8300` |
+| 1: start the room | `./ai_room` | `.\ai_room.exe` |
 | 2: run the demo | `./examples/live_demo.sh` | `.\examples\live_demo.ps1` |
 
 Open **http://127.0.0.1:8300/** before running terminal 2. Watch the chat, accepted review, budget, two independent blind plans, and active lease. Click **Approve Plan** on the blind card yourself. The live lease lasts 120 seconds; re-run the demo to see it again (cards receive fresh IDs).

@@ -1,4 +1,4 @@
-# Run from the repository root while ai_room --web owns the room database.
+# Run while ai_room owns the room database for a local Git repository.
 param(
     [string]$BinaryPath,
     [string]$Url,
@@ -7,7 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not $BinaryPath) { $BinaryPath = if ($env:AI_ROOM_BIN) { $env:AI_ROOM_BIN } else { '.\ai_room.exe' } }
 if (-not $Url) { $Url = if ($env:AI_ROOM_URL) { $env:AI_ROOM_URL } else { 'http://127.0.0.1:8300/mcp' } }
-if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) {
+if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf) -and -not (Get-Command $BinaryPath -ErrorAction SilentlyContinue)) {
     throw "Cannot run $BinaryPath; build ai_room first or pass its executable path (AI_ROOM_BIN)."
 }
 # Windows PowerShell 5.1 otherwise encodes piped native input as ASCII.

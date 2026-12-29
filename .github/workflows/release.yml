@@ -67,9 +67,10 @@ jobs:
           set -euo pipefail
           safe_tag="$(printf '%s' "${GITHUB_REF_NAME}" | tr -c 'A-Za-z0-9._-' '-')"
           pkg="ai_room-${safe_tag}-linux-x86_64"
-          mkdir -p "dist/${pkg}"
+          mkdir -p "dist/${pkg}/examples"
           cp ./ai_room LICENSE README.md "dist/${pkg}/"
-          chmod +x "dist/${pkg}/ai_room"
+          cp examples/live_demo.sh examples/live_demo.ps1 examples/README.md "dist/${pkg}/examples/"
+          chmod +x "dist/${pkg}/ai_room" "dist/${pkg}/examples/live_demo.sh"
           tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
           rm -rf "dist/${pkg}"
           ls -lh "dist/${pkg}.tar.gz"
@@ -178,7 +179,9 @@ jobs:
           $pkg = "ai_room-$safeTag-windows-x86_64"
           $stage = Join-Path "dist" $pkg
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "examples") | Out-Null
           Copy-Item .\ai_room.exe, .\LICENSE, .\README.md -Destination $stage
+          Copy-Item .\examples\live_demo.sh, .\examples\live_demo.ps1, .\examples\README.md -Destination (Join-Path $stage "examples")
           $zipPath = Join-Path "dist" "$pkg.zip"
           Compress-Archive -Path $stage -DestinationPath $zipPath -Force
           Remove-Item -Recurse -Force $stage
@@ -243,9 +246,10 @@ jobs:
           set -euo pipefail
           safe_tag="$(printf '%s' "${GITHUB_REF_NAME}" | tr -c 'A-Za-z0-9._-' '-')"
           pkg="ai_room-${safe_tag}-macos-arm64"
-          mkdir -p "dist/${pkg}"
+          mkdir -p "dist/${pkg}/examples"
           cp ./ai_room LICENSE README.md "dist/${pkg}/"
-          chmod +x "dist/${pkg}/ai_room"
+          cp examples/live_demo.sh examples/live_demo.ps1 examples/README.md "dist/${pkg}/examples/"
+          chmod +x "dist/${pkg}/ai_room" "dist/${pkg}/examples/live_demo.sh"
           tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
           rm -rf "dist/${pkg}"
           ls -lh "dist/${pkg}.tar.gz"
