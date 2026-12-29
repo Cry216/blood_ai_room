@@ -1,0 +1,123 @@
+namespace ai_room
+
+priv fn fuzz_text(mut tape: std.Tape, max: u64) -> str {
+    let bytes = tape.bytes(max)
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+priv fn fuzz_options(name: str) -> verify.TrialOptions {
+    verify.TrialOptions { name: name.clone(), seed: 20260425, trials: 250, shrink_replays: 256 }
+}
+
+test "shrinking FTS5 property rejects operator injection and traps" {
+    verify.property(fuzz_options("fts5-security"), { mut tape =>
+        let raw = fuzz_text(mut tape, 90)
+        let words: [str; 11] = ["AND", "OR", "NOT", "NEAR", "*", "^", ":", "\"", "\0", "\x1b", "\n"]
+        let input = "$raw${words[tape.pick(words.len())]}${tape.utf8(8)}"
+        match sanitize_fts5_query(input) {
+            .None => true,
+            .Some(out) => {
+                if out.is_empty() || out.len() > input.len() + 64 { return false }
+                let quoted = false
+                let quotes: u64 = 0
+                let out_bytes: [u8] = out
+                for b in out_bytes {
+                    if b == '"' { quoted = !quoted; quotes += 1 }
+                    else if !quoted && b != ' ' { return false }
+                }
+                !quoted && quotes > 0 && quotes % 2 == 0
+            },
+        }
+    })
+}
+
+test "shrinking loopback parser property rejects adversarial authorities" {
+    verify.property(fuzz_options("loopback-security"), { mut tape =>
+        let hostile: [str; 11] = ["example.com", "127.0.0.2", "10.0.0.1",
+            "127.0.0.1.evil.com", "127.0.0.1@evil.com", "evil.com@127.0.0.1",
+            "0.0.0.0", "127.0.0.1\n", "localhost\r", "localhost\0", "localhost "]
+        let bad = hostile[tape.pick(hostile.len())]
+        if is_loopback_host_header(bad) || is_loopback_origin("http://$bad")
+            || (try validate_loopback_proxy_url("http://$bad/path")) is .Ok(_) { return false }
+        let hosts: [str; 3] = ["127.0.0.1", "localhost", "[::1]"]
+        let host = hosts[tape.pick(hosts.len())]
+        let port = tape.uint_span(1, 65535)
+        let authority = "$host:$port"
+        if !is_loopback_host_header(authority) || !is_loopback_origin("http://$authority") { return false }
+        if host != "[::1]" && (try validate_loopback_proxy_url("http://$authority/path")) is .Err(_) { return false }
+        let raw = fuzz_text(mut tape, 55)
+        let _h = is_loopback_host_header(raw)
+        let _o = is_loopback_origin(raw)
+        let _u = try validate_loopback_proxy_url(raw)
+        true
+    })
+}
+
+test "shrinking terminal label property strips all control bytes" {
+    verify.property(fuzz_options("terminal-controls"), { mut tape =>
+        let raw = fuzz_text(mut tape, 75)
+        let fragments: [str; 6] = ["\x1b[31m", "\x1b]0;title\x07", "\r\n", "\t", "\x7f", "\0"]
+        let safe = sanitize_terminal_label("$raw${fragments[tape.pick(fragments.len())]}${tape.utf8(5)}")
+        let safe_bytes: [u8] = safe
+        for b in safe_bytes { if b < 32u8 || b == 127u8 { return false } }
+        true
+    })
+}
+
+test "shrinking mention property bounds and deduplicates handles" {
+    verify.property(fuzz_options("mentions-security"), { mut tape =>
+        let raw = fuzz_text(mut tape, 120)
+        let mentions = extract_mentions("$raw prefix@domain.com @agent @agent")
+        if mentions.len() > 64 || mentions.contains("domain.com") { return false }
+        for i in 0..mentions.len() {
+            let handle = mentions[i]
+            if handle.is_empty() || handle.len() > MAX_IDENTIFIER_BYTES { return false }
+            let handle_bytes: [u8] = handle
+            for b in handle_bytes {
+                if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+                    || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.') { return false }
+            }
+            for j in 0..i { if mentions[j] == handle { return false } }
+        }
+        true
+    })
+}
+
+test "shrinking malformed symbol property preserves self-citations" {
+    verify.property(fuzz_options("symbol-reflexivity"), { mut tape =>
+        let extensions: [str; 7] = [".blood", ".rs", ".py", ".ts", ".js", ".c", ".sql"]
+        let syntax: [str; 9] = ["{", "}", "(", ")", "\"unterminated", "// comment", "  ", "'", "\n"]
+        let path = "f${extensions[tape.pick(extensions.len())]}"
+        let lines: Vec<NumberedLine> = []
+        let count = tape.uint_span(1, 8)
+        for i in 0..count {
+            let text = "${syntax[tape.pick(syntax.len())]}${tape.utf8(15)}"
+            lines.push(NumberedLine { line_no: i + 1, text })
+        }
+        let start = tape.uint_span(1, count)
+        let end = tape.uint_span(start, count)
+        let quote = lines[start - 1].text.clone()
+        let _symbols = extract_symbols(path, lines.view_of())
+        let result = check_symbol_staleness(path, lines.view_of(), lines.view_of(), start, end, quote)
+        !(result is .SymbolMutated { .. } | .SymbolRemoved { .. })
+    })
+}
+
+test "shrinking solve scope property rejects invalid vectors" {
+    verify.property(fuzz_options("scope-validation"), { mut tape =>
+        let invalid: [str; 10] = ["..", ".", "/absolute", "a\\b", "a*b", "a?b",
+            "a:b", "a\0b", "a/../b", "a/./b"]
+        let path = invalid[tape.pick(invalid.len())]
+        let raw = fuzz_text(mut tape, 35)
+        let _arbitrary = try validate_solve_scope([raw])
+        let scope: Vec<str> = ["src/ok", path.clone()]
+        if !((try validate_solve_scope(scope.view_of())) is .Err(.InvalidScope)) { return false }
+        if !((try validate_solve_scope([])) is .Err(.InvalidScope)) { return false }
+        if !((try validate_solve_scope(["ok", "ok"])) is .Err(.InvalidScope)) { return false }
+        (try validate_solve_scope(["a", "b", "c", "d", "e"])) is .Err(.InvalidScope)
+    })
+}
+
+test "shrinking driver fails closed with a minimal witness" {
+    let proof = verify.check(fuzz_options("pbt-broken-predicate"), { mut tape => tape.uint_span(0, 3) == 5 })
+    assert proof is .Violated { .. }
+}
