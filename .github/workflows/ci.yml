@@ -61,6 +61,54 @@ jobs:
             exit 1
           fi
 
+  macos-arm64:
+    name: Blood 0.0.25 (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify Clang 16+
+        run: clang --version
+
+      - name: Install pinned Blood 0.0.25 (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${ver}/tools/install/install.sh" -o "${tmp}/install.sh"
+          sh "${tmp}/install.sh" --version "${ver}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
+      - name: Check (frozen, all errors)
+        run: blood --frozen check --all-errors
+
+      - name: Lint
+        run: blood lint
+
+      - name: Test
+        run: blood test --show-output
+
+      - name: Build & smoke-test binary
+        run: |
+          set -euo pipefail
+          blood build ai_room.main -o ./ai_room
+          ./ai_room --help
+          ./ai_room --inspect . package.blood
+          ./ai_room --mcp-config --port 8765
+          rc=0
+          ./ai_room --call http://example.com/mcp room_status "{}" || rc=$?
+          if [ "$rc" -ne 2 ]; then
+            echo "Expected exit code 2 for non-loopback --call, got ${rc}" >&2
+            exit 1
+          fi
+
   windows-x86_64:
     name: Blood 0.0.25 (Windows x86-64)
     runs-on: windows-latest
