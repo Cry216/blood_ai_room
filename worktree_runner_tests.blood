@@ -1,0 +1,72 @@
+namespace ai_room
+
+test "worktree card and test argv reject injection inputs" {
+    let bad: [str; 8] = ["", "-flag", "../escape", "a/b", "a;rm", ".hidden", "a..b", "a\u{0}b"]
+    for id in bad { assert try { validate_worktree_card_id(id)? } is .Err(.InvalidCardId) }
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert try { validate_worktree_card_id(long)? } is .Err(.InvalidCardId)
+    assert validate_worktree_card_id("card_wt-1.ok")? == "card_wt-1.ok"
+    let empty: [str; 0] = []
+    assert try { validate_test_argv(empty)? } is .Err(.InvalidTestArgv)
+    assert try { validate_test_argv([""])? } is .Err(.InvalidTestArgv)
+    assert try { validate_test_argv(["git", "a\u{0}b"])? } is .Err(.InvalidTestArgv)
+    validate_test_argv(["git", "--version"])?
+}
+
+test "worktree coordinator invalidates receipts on post-test commits" {
+    let coordinator = worktree_coordinator_new(true)
+    worktree_coordinator_apply(mut coordinator, .Mount { card_id: "a", branch: "ai-room/a", commit_oid: "sha1" })?
+    assert try { worktree_coordinator_apply(mut coordinator, .Mount { card_id: "b", branch: "ai-room/a", commit_oid: "sha1" })? } is .Err(.InvalidTransition)
+    worktree_coordinator_apply(mut coordinator, .Mount { card_id: "b", branch: "ai-room/b", commit_oid: "sha1" })?
+    assert try { worktree_coordinator_apply(mut coordinator, .Accept { card_id: "a" })? } is .Err(.InvalidTransition)
+    worktree_coordinator_apply(mut coordinator, .RecordTest { card_id: "a", commit_oid: "sha1", passed: true })?
+    worktree_coordinator_apply(mut coordinator, .Commit { card_id: "a", new_commit: "sha2" })?
+    assert try { worktree_coordinator_apply(mut coordinator, .Accept { card_id: "a" })? } is .Err(.InvalidTransition)
+    assert try { worktree_coordinator_apply(mut coordinator, .RecordTest { card_id: "a", commit_oid: "sha1", passed: true })? } is .Err(.InvalidTransition)
+    worktree_coordinator_apply(mut coordinator, .RecordTest { card_id: "a", commit_oid: "sha2", passed: true })?
+    worktree_coordinator_apply(mut coordinator, .Accept { card_id: "a" })?
+    worktree_coordinator_apply(mut coordinator, .Cleanup { card_id: "a" })?
+    assert try { worktree_coordinator_apply(mut coordinator, .Commit { card_id: "a", new_commit: "sha3" })? } is .Err(.InvalidTransition)
+    worktree_coordinator_apply(mut coordinator, .Cancel { card_id: "b" })?
+    worktree_coordinator_apply(mut coordinator, .Cleanup { card_id: "b" })?
+}
+
+test "real git worktree stays isolated and refuses dirty main merge" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_worktree_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "main")
+        let root = std.path.join(tmp.path(), "worktrees")
+        std.sys.Fs.make_dir_all(repo)?
+        let _init = worktree_git(["-c", "init.defaultBranch=main", "init", repo.clone()])?
+        let main_file = std.path.join(repo, "tracked.txt")
+        std.sys.write_text(main_file, "initial\n")?
+        let _add = worktree_git(["-C", repo.clone(), "add", "tracked.txt"])?
+        let _commit = worktree_git(["-C", repo.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "initial"])?
+        let base = worktree_git(["-C", repo.clone(), "rev-parse", "HEAD"])?
+        let handle = create_card_worktree(WorktreeCreateRequest { repo_path: repo.clone(), worktree_root: root, card_id: "card-wt-1", base_rev: "HEAD" })?
+        assert handle.base_commit_oid == base
+        assert inspect_worktree_status(handle.path)?.branch == "ai-room/card-wt-1"
+        let wt_file = std.path.join(handle.path, "tracked.txt")
+        std.sys.write_text(wt_file, "changed in worktree\n")?
+        let _wtadd = worktree_git(["-C", handle.path.clone(), "add", "tracked.txt"])?
+        let _wtcommit = worktree_git(["-C", handle.path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "change"])?
+        let status = inspect_worktree_status(handle.path)?
+        assert status.dirty_count == 0 && status.head_commit_oid != base
+        assert inspect_worktree_status(repo)?.dirty_count == 0
+        assert try { run_card_test_cmd(handle.path, ["git", "--version"], base)? } is .Err(.InvalidRevision)
+        let passed = run_card_test_cmd(handle.path, ["git", "--version"], status.head_commit_oid)?
+        assert passed.passed && passed.exit_code == 0 && !passed.output_hash.is_empty()
+        let failed = run_card_test_cmd(handle.path, ["git", "rev-parse", "--verify", "nonexistent-ref-xyz"], status.head_commit_oid)?
+        assert !failed.passed && failed.exit_code != 0
+        std.sys.write_text(main_file, "dirty main\n")?
+        assert try { merge_card_worktree(repo, handle.branch)? } is .Err(.DirtyMainRepo)
+        std.sys.write_text(main_file, "initial\n")?
+        let merged = merge_card_worktree(repo, handle.branch)?
+        assert merged == status.head_commit_oid || merged.len() == 40
+        assert try { remove_card_worktree(repo, repo, handle.branch, true)? } is .Err(.InvalidBranch)
+        remove_card_worktree(repo, handle.path, handle.branch, true)?
+        assert !std.sys.Fs.exists(handle.path)?
+        assert try { worktree_git(["-C", repo, "show-ref", "--verify", "refs/heads/ai-room/card-wt-1"])? } is .Err
+    }
+}
