@@ -66,6 +66,14 @@ test "real git worktree stays isolated and refuses dirty main merge" {
         std.sys.write_text(main_file, "initial\n")?
         let merged = merge_card_worktree(repo, handle.branch)?
         assert merged == status.head_commit_oid || merged.len() == 40
+        let _other = worktree_git(["-C", repo.clone(), "checkout", "-b", "other"])?
+        let _empty = worktree_git(["-C", repo.clone(), "commit", "--allow-empty", "-m", "other"])?
+        let _main = worktree_git(["-C", repo.clone(), "checkout", "main"])?
+        let _pending = worktree_git(["-C", repo.clone(), "merge", "--no-ff", "--no-commit", "other"])?
+        assert worktree_git(["-C", repo.clone(), "status", "--porcelain"])?.is_empty()
+        assert try { merge_card_worktree(repo, handle.branch)? } is .Err(.DirtyMainRepo)
+        let _still_pending = worktree_git(["-C", repo.clone(), "rev-parse", "--verify", "MERGE_HEAD"])?
+        let _abort = worktree_git(["-C", repo.clone(), "merge", "--abort"])?
         assert try { remove_card_worktree(repo, repo, handle.branch, true)? } is .Err(.InvalidBranch)
         remove_card_worktree(repo, handle.path, handle.branch, true)?
         assert !std.sys.Fs.exists(handle.path)?
