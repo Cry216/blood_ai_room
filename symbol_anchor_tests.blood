@@ -1,0 +1,87 @@
+namespace ai_room
+
+priv fn anchor_lines(text: str) -> Vec<NumberedLine> {
+    let out: Vec<NumberedLine> = []
+    let n: u64 = 1
+    for line in text.split("\n") { out.push(NumberedLine { line_no: n, text: line.clone() }); n += 1 }
+    out
+}
+
+test "Blood symbol shift, sibling mutation and signature mutation" {
+    let before = anchor_lines("fn task(x: u64) {\n    let keep = x\n    let sibling = 1\n}")
+    let shifted = anchor_lines("// heading\n\nfn task(x: u64) {\n    let keep = x\n    let sibling = 1\n}")
+    let shift = check_symbol_staleness("a.blood", before.view_of(), shifted.view_of(), 2, 2, "let keep = x")
+    assert shift is .CosmeticShift { new_start: 4, new_end: 4, .. }
+    let mutated = anchor_lines("fn task(x: u64) {\n    let keep = x\n    let sibling = 2\n}")
+    assert check_symbol_staleness("a.blood", before.view_of(), mutated.view_of(), 2, 2, "let keep = x")
+        is .SymbolMutated { body_changed: true, signature_changed: false, .. }
+    let signature = anchor_lines("fn task(y: u64) {\n    let keep = x\n    let sibling = 1\n}")
+    assert check_symbol_staleness("a.blood", before.view_of(), signature.view_of(), 2, 2, "let keep = x")
+        is .SymbolMutated { signature_changed: true, body_changed: false, .. }
+}
+
+test "Rust Python TypeScript scopes ignore comment and string braces" {
+    let rust = anchor_lines("// fn fake() {\nfn real() {\n let s = \"} fn fake() {\";\n let x = 1;\n}")
+    let rust_symbols = extract_symbols("a.rs", rust.view_of())
+    assert rust_symbols.len() == 1 && rust_symbols[0].name == "real" && rust_symbols[0].end_line == 5
+    assert check_symbol_staleness("a.rs", rust.view_of(), rust.view_of(), 4, 4, "let x = 1") is .ExactFresh { .. }
+    let py = anchor_lines("class Café:\n    def goûter(self):\n        return \"def fake():\"\n    def next(self):\n        pass")
+    let symbols = extract_symbols("a.py", py.view_of())
+    assert symbols.len() == 3 && symbols[0].end_line == 5 && symbols[1].end_line == 3
+    let .Some(inner) = resolve_enclosing_symbol(symbols.view_of(), 3, 3) else { assert false; return }
+    assert inner.name == "goûter"
+    let ts = anchor_lines("function real() {\n const x = \"} function fake() {\";\n return x;\n}")
+    assert extract_symbols("a.ts", ts.view_of()).len() == 1
+    let removed = anchor_lines("function renamed() {\n const x = \"} function fake() {\";\n return x;\n}")
+    assert check_symbol_staleness("a.ts", ts.view_of(), removed.view_of(), 3, 3, "return x") is .SymbolRemoved { .. }
+}
+
+test "anchor handles invalid ranges, empty files and unbalanced braces" {
+    let empty: Vec<NumberedLine> = []
+    assert extract_symbols("x.blood", empty.view_of()).is_empty()
+    assert check_symbol_staleness("x.blood", empty.view_of(), empty.view_of(), 0, 1, "") is .TextStale { .. }
+    assert check_symbol_staleness("x.blood", empty.view_of(), empty.view_of(), 3, 2, "") is .TextStale { .. }
+    let broken = anchor_lines("fn missing() {\n let s = \"🐈}\";")
+    let symbols = extract_symbols("x.blood", broken.view_of())
+    assert symbols.len() == 1 && symbols[0].end_line == 2
+}
+
+test "comments inside symbols relocate citations without changing logic" {
+    let before = anchor_lines("fn work() {\n    let keep = 7\n    let sibling = 8\n}")
+    let after = anchor_lines("fn work() {\n    // explanatory note\n    let keep = 7\n    let sibling = 8\n}")
+    assert check_symbol_staleness("x.blood", before.view_of(), after.view_of(), 2, 2, "let keep = 7")
+        is .CosmeticShift { new_start: 3, new_end: 3, .. }
+    let comment = anchor_lines("fn work() {\n    let keep = 7\n    // note\n    let sibling = 8\n}")
+    assert check_symbol_staleness("x.blood", before.view_of(), comment.view_of(), 2, 2, "let keep = 7")
+        is .CosmeticShift { .. }
+    let outside = anchor_lines("// header\nfn work() {\n    let keep = 7\n    let sibling = 8\n}")
+    assert check_symbol_staleness("x.blood", before.view_of(), outside.view_of(), 2, 2, "let keep = 7")
+        is .CosmeticShift { new_start: 3, new_end: 3, .. }
+}
+
+test "C functions and SQL blocks are named structural anchors" {
+    let c = anchor_lines("/* int fake() { } */\nint real(int value) {\n return value;\n}")
+    let c_symbols = extract_symbols("example.c", c.view_of())
+    assert c_symbols.len() == 1 && c_symbols[0].name == "real" && c_symbols[0].end_line == 4
+    let sql = anchor_lines("CREATE TABLE rooms (\n id INTEGER\n);")
+    let sql_symbols = extract_symbols("schema.sql", sql.view_of())
+    assert sql_symbols.len() == 1 && sql_symbols[0].name == "rooms" && sql_symbols[0].end_line == 3
+    let single = anchor_lines("fn café() { let emoji = \"🌿}\"; }")
+    assert extract_symbols("single.blood", single.view_of()).len() == 1
+}
+
+test "Python and TypeScript mutations, moves, and removals" {
+    let py = anchor_lines("class Room:\n    def open(self):\n        keep = 1\n        other = 2\n")
+    let py_mutated = anchor_lines("class Room:\n    def open(self):\n        keep = 1\n        other = 3\n")
+    assert check_symbol_staleness("room.py", py.view_of(), py_mutated.view_of(), 3, 3, "keep = 1")
+        is .SymbolMutated { symbol: "open", body_changed: true, .. }
+    let py_removed = anchor_lines("class Room:\n    def renamed(self):\n        keep = 1\n        other = 2\n")
+    assert check_symbol_staleness("room.py", py.view_of(), py_removed.view_of(), 3, 3, "keep = 1")
+        is .SymbolRemoved { old_symbol: "open", .. }
+    let ts = anchor_lines("class Room {\n function open() {\n  return 1;\n }\n}")
+    let ts_shift = anchor_lines("// new header\nclass Room {\n function open() {\n  return 1;\n }\n}")
+    assert check_symbol_staleness("room.ts", ts.view_of(), ts_shift.view_of(), 3, 3, "return 1")
+        is .CosmeticShift { symbol: .Some("open"), new_start: 4, new_end: 4 }
+    assert check_symbol_staleness("room.ts", ts.view_of(), ts.view_of(), 3, 3, "return 1")
+        is .ExactFresh { symbol: .Some("open") }
+}

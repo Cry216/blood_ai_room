@@ -1,0 +1,245 @@
+namespace ai_room
+
+@derive(Copy, Eq, Show)
+priv enum SymbolKind { Function, Struct, Enum, Layer, Service, Class, Test, Block }
+
+@derive(Eq, Show)
+priv struct SymbolDef {
+    kind: SymbolKind
+    name: str
+    start_line: u64
+    end_line: u64
+    signature_hash: str
+    body_hash: str
+}
+
+@derive(Eq, Show)
+priv enum SymbolStaleness {
+    ExactFresh { symbol: Option<str> }
+    CosmeticShift { symbol: Option<str>, new_start: u64, new_end: u64 }
+    SymbolMutated { symbol: str, signature_changed: bool, body_changed: bool, reason: str }
+    SymbolRemoved { old_symbol: str, reason: str }
+    TextStale { reason: str }
+}
+
+@derive(Eq, Show)
+priv struct AnchorToken { text: str, line: u64, tone: syntax.Tone }
+
+priv fn anchor_hash(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text).view_of())) }
+
+priv fn anchor_language(path: str) -> str {
+    if path.ends_with(".blood") { return "blood" }
+    if path.ends_with(".rs") { return "rust" }
+    if path.ends_with(".py") { return "python" }
+    if path.ends_with(".ts") || path.ends_with(".tsx") { return "typescript" }
+    if path.ends_with(".js") || path.ends_with(".jsx") { return "javascript" }
+    if path.ends_with(".c") || path.ends_with(".h") { return "c" }
+    if path.ends_with(".sql") { return "sql" }
+    "generic"
+}
+
+priv fn anchor_word_byte(b: u8) -> bool {
+    b >= 128 || b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95
+}
+
+priv fn anchor_tokens(path: str, lines: [NumberedLine]) -> Vec<AnchorToken> {
+    let out: Vec<AnchorToken> = []
+    let spans: Vec<syntax.Span> = []
+    let lexer = syntax.start(anchor_language(path))
+    for line in lines {
+        syntax.lex_line(mut lexer, line.text, mut spans)
+        for span in spans {
+            if span.tone is .Comment | .Space || span.end > line.text.len() || span.start >= span.end { continue }
+            if span.tone == .StringLit {
+                let fragment: view str = line.text[span.start..span.end]
+                out.push(AnchorToken { text: fragment.to_owned(), line: line.line_no, tone: span.tone })
+                continue
+            }
+            let pos = span.start
+            while pos < span.end {
+                let b = line.text.byte(pos)
+                if b == 32 || b == 9 || b == 13 || b == 10 { pos += 1; continue }
+                let first = pos
+                if anchor_word_byte(b) {
+                    pos += 1
+                    while pos < span.end && anchor_word_byte(line.text.byte(pos)) { pos += 1 }
+                } else { pos += 1 }
+                let fragment: view str = line.text[first..pos]
+                out.push(AnchorToken { text: fragment.to_owned(), line: line.line_no, tone: span.tone })
+            }
+        }
+    }
+    out
+}
+
+priv fn anchor_digest(tokens: [AnchorToken], first: u64, last: u64) -> str {
+    let parts: Vec<str> = []
+    for i in first..last { parts.push(tokens[i].text.clone()) }
+    anchor_hash(std.text.join(parts, " "))
+}
+
+priv fn anchor_kind(word: str, lang: str) -> Option<SymbolKind> {
+    if word == "fn" || word == "def" || word == "function" { return .Some(.Function) }
+    if word == "struct" { return .Some(.Struct) }
+    if word == "enum" { return .Some(.Enum) }
+    if word == "layer" { return .Some(.Layer) }
+    if word == "service" { return .Some(.Service) }
+    if word == "class" { return .Some(.Class) }
+    if word == "test" { return .Some(.Test) }
+    if word == "impl" { return .Some(.Block) }
+    if lang == "sql" && (word == "CREATE" || word == "create") { return .Some(.Block) }
+    .None
+}
+
+priv fn anchor_indent(text: str) -> u64 {
+    let n = 0
+    while n < text.len() && (text.byte(n) == 32 || text.byte(n) == 9) { n += 1 }
+    n
+}
+
+priv fn extract_symbols(path: str, lines: [NumberedLine]) -> Vec<SymbolDef> {
+    let result: Vec<SymbolDef> = []
+    let tokens = anchor_tokens(path, lines)
+    let lang = anchor_language(path)
+    for i in 0..tokens.len() {
+        if lang == "sql" && (tokens[i].text == "CREATE" || tokens[i].text == "create") && i + 2 < tokens.len() {
+            let end = i + 3
+            while end < tokens.len() && tokens[end].text != ";" { end += 1 }
+            let last = if end < tokens.len() { end + 1 } else { end }
+            let end_line = if last > i + 3 { tokens[last - 1].line } else { tokens[i + 2].line }
+            result.push(SymbolDef { kind: .Block, name: tokens[i + 2].text.clone(), start_line: tokens[i].line,
+                end_line, signature_hash: anchor_digest(tokens.view_of(), i, i + 3),
+                body_hash: anchor_digest(tokens.view_of(), i + 3, last) })
+            continue
+        }
+        let possible = anchor_kind(tokens[i].text, lang)
+        let c_function = lang == "c" && possible is .None && i > 0 && i + 1 < tokens.len()
+            && tokens[i + 1].text == "(" && anchor_word_byte(tokens[i].text.byte(0))
+            && tokens[i - 1].line == tokens[i].line && tokens[i - 1].text != "return"
+        let kind = match possible { .Some(k) => k, .None => { if !c_function { continue }; SymbolKind.Function } }
+        if tokens[i].tone == .StringLit || i + 1 >= tokens.len() { continue }
+        let name = if c_function { tokens[i].text.clone() } else { tokens[i + 1].text.clone() }
+        if name == "(" || name == "{" || name == ":" { continue }
+        let signature_start = if c_function { i - 1 } else { i }
+        let start_line = tokens[signature_start].line
+        let header_end = if c_function { i + 1 } else { i + 2 }
+        let parens: i64 = 0
+        while header_end < tokens.len() && tokens[header_end].line >= start_line && tokens[header_end].line - start_line <= 8 {
+            if tokens[header_end].text == "(" { parens += 1 }
+            if tokens[header_end].text == ")" { parens -= 1 }
+            if parens == 0 && (tokens[header_end].text == "{" || tokens[header_end].text == ":" && lang == "python"
+                || tokens[header_end].text == ";") { break }
+            header_end += 1
+        }
+        let python = lang == "python"
+        if python && (header_end >= tokens.len() || tokens[header_end].text != ":") { continue }
+        if !python && (header_end >= tokens.len() || tokens[header_end].text != "{") { continue }
+        let end = header_end + 1
+        let end_line = start_line
+        if python {
+            let indent = 0
+            for line in lines { if line.line_no == start_line { indent = anchor_indent(line.text); break } }
+            end_line = if lines.is_empty() { start_line } else { lines[lines.len() - 1].line_no }
+            for line in lines {
+                if line.line_no > start_line && !line.text.trim().is_empty() && anchor_indent(line.text) <= indent {
+                    end_line = line.line_no - 1
+                    break
+                }
+            }
+            while end < tokens.len() && tokens[end].line <= end_line { end += 1 }
+        } else {
+            let depth: i64 = 1
+            while end < tokens.len() && depth > 0 {
+                if tokens[end].text == "{" { depth += 1 }
+                if tokens[end].text == "}" { depth -= 1 }
+                end_line = tokens[end].line
+                end += 1
+            }
+            if depth > 0 && !lines.is_empty() { end_line = lines[lines.len() - 1].line_no }
+        }
+        result.push(SymbolDef {
+            kind, name, start_line, end_line,
+            signature_hash: anchor_digest(tokens.view_of(), signature_start, header_end + 1),
+            body_hash: anchor_digest(tokens.view_of(), header_end + 1, end),
+        })
+    }
+    result
+}
+
+priv fn resolve_enclosing_symbol(symbols: [SymbolDef], start_line: u64, end_line: u64) -> Option<SymbolDef> {
+    if start_line == 0 || start_line > end_line { return .None }
+    let best: Option<SymbolDef> = .None
+    for symbol in symbols {
+        if symbol.start_line <= start_line && symbol.end_line >= end_line {
+            match best {
+                .None => best = .Some(symbol.clone()),
+                .Some(prev) => { if symbol.end_line - symbol.start_line < prev.end_line - prev.start_line { best = .Some(symbol.clone()) } },
+            }
+        }
+    }
+    best
+}
+
+priv fn anchor_block(lines: [NumberedLine], start: u64, end: u64) -> str {
+    let parts: Vec<str> = []
+    for line in lines { if line.line_no >= start && line.line_no <= end { parts.push(line.text.clone()) } }
+    std.text.join(parts, "\n")
+}
+
+priv fn check_symbol_staleness(path: str, old_lines: [NumberedLine], new_lines: [NumberedLine], start_line: u64, end_line: u64, quote: str) -> SymbolStaleness {
+    if start_line == 0 || start_line > end_line { return .TextStale { reason: "invalid citation range" } }
+    let old = resolve_enclosing_symbol(extract_symbols(path, old_lines).view_of(), start_line, end_line)
+    let new_symbols = extract_symbols(path, new_lines)
+    let old_block = anchor_block(old_lines, start_line, end_line)
+    if old_block.is_empty() || (!quote.is_empty() && !old_block.contains(quote)) {
+        return .TextStale { reason: "citation not present in original range" }
+    }
+    if old is .Some(symbol) {
+        let found: Option<SymbolDef> = .None
+        for candidate in new_symbols {
+            if candidate.kind == symbol.kind && candidate.name == symbol.name {
+                match found {
+                    .None => found = .Some(candidate.clone()),
+                    .Some(previous) => {
+                        let exact = candidate.signature_hash == symbol.signature_hash && candidate.body_hash == symbol.body_hash
+                        let prior_exact = previous.signature_hash == symbol.signature_hash && previous.body_hash == symbol.body_hash
+                        if exact && !prior_exact || exact == prior_exact && candidate.start_line == symbol.start_line {
+                            found = .Some(candidate.clone())
+                        }
+                    },
+                }
+            }
+        }
+        let .Some(current) = found else { return .SymbolRemoved { old_symbol: symbol.name, reason: "symbol removed or renamed" } }
+        let signature_changed = symbol.signature_hash != current.signature_hash
+        let body_changed = symbol.body_hash != current.body_hash
+        if signature_changed || body_changed {
+            return .SymbolMutated { symbol: symbol.name, signature_changed, body_changed, reason: "normalized symbol tokens changed" }
+        }
+        let offset = start_line - symbol.start_line
+        if offset > std.u64.MAX - current.start_line { return .TextStale { reason: "relocated line exceeds range" } }
+        let new_start = current.start_line + offset
+        if end_line - start_line > std.u64.MAX - new_start { return .TextStale { reason: "relocated range exceeds limit" } }
+        let new_end = new_start + (end_line - start_line)
+        let new_block = anchor_block(new_lines, new_start, new_end)
+        if diff.same_lines(std.bytes.of_str(new_block).view_of(), std.bytes.of_str(old_block).view_of(), diff.Options {})
+            && current.start_line == symbol.start_line && current.end_line == symbol.end_line {
+            return .ExactFresh { symbol: .Some(symbol.name) }
+        }
+        if new_block.contains(quote) && (quote.is_empty() || old_block.contains(quote)) {
+            return .CosmeticShift { symbol: .Some(symbol.name), new_start, new_end }
+        }
+        if !quote.is_empty() {
+            for candidate in current.start_line..=current.end_line {
+                if candidate > std.u64.MAX - (end_line - start_line) { break }
+                let candidate_end = candidate + (end_line - start_line)
+                if candidate_end <= current.end_line && anchor_block(new_lines, candidate, candidate_end).contains(quote) {
+                    return .CosmeticShift { symbol: .Some(symbol.name), new_start: candidate, new_end: candidate_end }
+                }
+            }
+        }
+        return .TextStale { reason: "quoted block no longer within symbol" }
+    }
+    if anchor_block(new_lines, start_line, end_line) == old_block { .ExactFresh { symbol: .None } }
+    else { .TextStale { reason: "unnamed citation text changed" } }
+}

@@ -1,0 +1,149 @@
+namespace ai_room
+
+@derive(Copy, Eq, Hash, Show)
+priv struct LeaseState { holder: u8 = 0, expires: u64 = 0, clock: u64 = 0 }
+@derive(Copy, Eq, Show)
+priv enum LeaseOp {
+    Acquire { client: u8, granted: bool }
+    Release { client: u8, released: bool }
+    AdvanceClock { ticks: u64 }
+    CheckHolder { holder: u8 }
+}
+@derive(Copy)
+priv struct LeaseModel {}
+priv fn lease_next(s: LeaseState, a: LeaseOp) -> Option<LeaseState> {
+    let n = s
+    match a {
+        .Acquire { client, granted } => {
+            let free = n.holder == 0 || n.clock >= n.expires
+            if granted != free { return .None }
+            if granted { n.holder = client; n.expires = n.clock + 3 }
+        }
+        .Release { client, released } => {
+            if released != (n.holder == client && n.clock < n.expires) { return .None }
+            if released { n.holder = 0; n.expires = 0 }
+        }
+        .AdvanceClock { ticks } => {
+            if ticks > 4 || n.clock > 6 || ticks > 6 - n.clock { return .None }
+            n.clock += ticks
+        }
+        .CheckHolder { holder } => {
+            if holder != (if n.clock < n.expires { n.holder } else { 0 }) { return .None }
+        }
+    }
+    .Some(n)
+}
+impl verify.Model<LeaseState, LeaseOp> for LeaseModel {
+    fn init(_m: Self, mut out: Vec<LeaseState>) { out.push(LeaseState {}) }
+    fn actions(_m: Self, s: LeaseState, mut out: Vec<LeaseOp>) {
+        for client in 1..=3u8 {
+            out.push(.Acquire { client, granted: s.holder == 0 || s.clock >= s.expires })
+            out.push(.Release { client, released: s.holder == client && s.clock < s.expires })
+        }
+        out.push(.CheckHolder { holder: if s.clock < s.expires { s.holder } else { 0 } })
+        if s.clock < 6 { out.push(.AdvanceClock { ticks: 1 }) }
+    }
+    fn step(_m: Self, s: LeaseState, a: LeaseOp) -> Option<LeaseState> { lease_next(s, a) }
+}
+impl verify.Named<LeaseOp> for LeaseModel {
+    fn action_name(_m: Self, a: LeaseOp) -> str { "$a" }
+}
+
+priv fn lease_spec() -> verify.Spec<LeaseModel, LeaseState, LeaseOp, verify.Exact<LeaseModel, LeaseState>> {
+    verify.spec<LeaseModel, LeaseState, LeaseOp>(LeaseModel {})
+}
+
+test "concurrent TTL leases linearize and double-grant mutant is violated" {
+    let exploration = lease_spec().try_explore(.{ name: "lease-finite-safety", deadlock: false })
+    assert exploration.verdict is .Proved { .. }
+    let history: Vec<verify.Call<LeaseOp>> = [
+        verify.Call.completed(1, 0, 3, 1, LeaseOp.Acquire { client: 1, granted: true }),
+        verify.Call.completed(2, 1, 4, 1, LeaseOp.Acquire { client: 2, granted: false }),
+        verify.Call.indeterminate(3, 2, 1, LeaseOp.Acquire { client: 3, granted: false }),
+        verify.Call.completed(1, 5, 6, 1, LeaseOp.CheckHolder { holder: 1 }),
+        verify.Call.completed(1, 7, 8, 1, LeaseOp.Release { client: 1, released: true }),
+        verify.Call.completed(2, 9, 10, 1, LeaseOp.Acquire { client: 2, granted: true }),
+        verify.Call.completed(2, 11, 12, 1, LeaseOp.AdvanceClock { ticks: 3 }),
+        verify.Call.completed(3, 13, 14, 1, LeaseOp.Acquire { client: 3, granted: true }),
+    ]
+    let opts = verify.LinearOptions { name: "ttl-lease", max_configs: 10000, shrink_replays: 100 }
+    assert lease_spec().try_linearizable(history.clone(), opts) is .Proved { .. }
+    lease_spec().linearizable(history, opts)
+    let mutant: Vec<verify.Call<LeaseOp>> = [
+        verify.Call.completed(1, 0, 1, 1, LeaseOp.Acquire { client: 1, granted: true }),
+        verify.Call.completed(2, 0, 1, 1, LeaseOp.Acquire { client: 2, granted: true }),
+        verify.Call.completed(1, 2, 3, 1, LeaseOp.CheckHolder { holder: 1 }),
+        verify.Call.completed(2, 2, 3, 1, LeaseOp.CheckHolder { holder: 2 }),
+    ]
+    assert lease_spec().try_linearizable(mutant, opts) is .Violated { .. }
+}
+
+test "seeded chaos replay and fifty-seed invariant sweep" {
+    let stale: u64 = 0
+    let disputes: u64 = 0
+    let halts: u64 = 0
+    let crashes: u64 = 0
+    let drifts: u64 = 0
+    for seed in 1..=50 {
+        let first = run_chaos_simulation(seed, 120)
+        let second = run_chaos_simulation(seed, 120)
+        assert first == second && first.trace_hash == second.trace_hash
+        assert first.modes_seen.len() == 4 && first.expirations > 0 && first.lease_conflicts > 0
+        assert first.violations.is_empty()
+        stale += first.stale_blocks
+        disputes += first.disputes
+        halts += first.budget_halts
+        crashes += first.crashes
+        drifts += first.head_drifts
+    }
+    assert stale > 0 && disputes > 0 && halts > 0 && crashes > 0 && drifts > 0
+    assert run_chaos_simulation(1, 120).trace_hash != run_chaos_simulation(2, 120).trace_hash
+}
+
+test "SimHost and deterministic tasks isolate virtual agents" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(),
+        std.sim.SimDisk(), std.sim.SimEnvStore(), std.sim.SimHost, std.tasks.Tasks.Deterministic } {
+        std.sim.Env.seed(17)
+        let a = std.tasks.run_workers(4, { i => run_chaos_simulation(i + 1, 30).trace_hash })
+        let b = std.tasks.run_workers(4, { i => run_chaos_simulation(i + 1, 30).trace_hash })
+        assert a == b && a.len() == 4
+        assert std.sim.Env.now_ns() == 0
+        std.sys.Fs.write("sim-isolation.txt", std.bytes.of_str("virtual"))?
+        assert std.sys.Fs.read("sim-isolation.txt")? == std.bytes.of_str("virtual")
+        std.sim.Env.advance_ns(8)
+        assert std.sim.Env.now_ns() == 8
+    }
+}
+
+impl verify.Statechart for ProtocolState {
+    fn chart_nodes() -> Vec<verify.ChartNode> {
+        let names: [str; 14] = ["Open", "BlindPlanning", "PlanReady", "Approved", "Submitted", "InReview",
+            "ReworkRequested", "Disputed", "InArbitration", "Accepted", "Rejected", "Cancelled", "BudgetHalted", "StaleBlocked"]
+        let nodes: Vec<verify.ChartNode> = []
+        for name in names {
+            nodes.push(verify.ChartNode { id: name.clone(), label: name.clone(),
+                mark: if name == "Open" { .Initial } else if name == "Accepted" || name == "Rejected" || name == "Cancelled" || name == "BudgetHalted" { .Terminal } else { .Plain },
+                targets: [], via: "" })
+        }
+        nodes
+    }
+    fn chart_id(s: Self) -> str {
+        match s.status {
+            .Open => "Open", .BlindPlanning => "BlindPlanning", .PlanReady => "PlanReady", .Approved => "Approved",
+            .Submitted => "Submitted", .InReview => "InReview", .ReworkRequested => "ReworkRequested",
+            .Disputed => "Disputed", .InArbitration => "InArbitration", .Accepted => "Accepted",
+            .Rejected => "Rejected", .Cancelled => "Cancelled", .BudgetHalted => "BudgetHalted", .StaleBlocked => "StaleBlocked",
+        }
+    }
+}
+
+test "verified solve protocol emits Mermaid statechart" {
+    let model = ProtocolModel {}
+    let walk = verify.spec<ProtocolModel, ProtocolState, ProtocolAction>(model).try_explore(.{ name: "solve-chart", deadlock: false })
+    assert walk.verdict is .Proved { .. }
+    let chart = verify.Spec.render_statechart(model, "solve-chart", walk)
+    assert chart.contains("stateDiagram-v2") && chart.contains("PROVED")
+    let names: [str; 11] = ["Open", "PlanReady", "Approved", "Submitted", "InReview", "InArbitration",
+        "StaleBlocked", "Accepted", "Rejected", "Cancelled", "BudgetHalted"]
+    for name in names { assert chart.contains(name) }
+}

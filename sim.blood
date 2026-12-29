@@ -1,0 +1,152 @@
+namespace ai_room
+
+@derive(Copy, Eq, Show)
+priv struct SimRng { state: u64 }
+priv fn SimRng.next(mut rng: SimRng) -> u64 {
+    rng.state = std.u64.wrapping_add(rng.state, 0x9e3779b97f4a7c15u64)
+    let z = rng.state
+    z = std.u64.wrapping_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9u64)
+    z = std.u64.wrapping_mul(z ^ (z >> 27), 0x94d049bb133111ebu64)
+    z ^ (z >> 31)
+}
+
+@derive(Copy, Eq, Show)
+priv enum SimViolation { DoubleLease, StaleAcceptance, SelfReview, ArbiterConflict, BudgetCeiling, TerminalMutation }
+
+@derive(Eq, Show)
+priv struct SimReport {
+    seed: u64
+    steps: u64
+    actions: u64 = 0
+    transitions: u64 = 0
+    rejected: u64 = 0
+    lease_conflicts: u64 = 0
+    expirations: u64 = 0
+    stale_blocks: u64 = 0
+    head_drifts: u64 = 0
+    crashes: u64 = 0
+    disputes: u64 = 0
+    budget_halts: u64 = 0
+    terminal_outcomes: u64 = 0
+    modes_seen: Vec<SolveMode>
+    violations: Vec<str>
+    trace_hash: str
+}
+
+priv fn sim_terminal(status: SolveStatus) -> bool {
+    status is .Accepted | .Rejected | .Cancelled | .BudgetHalted
+}
+
+priv fn sim_invariants(cards: [SolveCard], ledgers: [BudgetLedger], leases: SolveLeases, now: i64, policy: BudgetPolicy) -> Vec<SimViolation> {
+    let broken: Vec<SimViolation> = []
+    for i in 0..leases.items.len() {
+        for j in i + 1..leases.items.len() {
+            if leases.items[i].path == leases.items[j].path && leases.items[i].room_id == leases.items[j].room_id
+                && leases.items[i].expires_at_ns > now && leases.items[j].expires_at_ns > now {
+                broken.push(.DoubleLease)
+            }
+        }
+    }
+    for i in 0..cards.len() {
+        let card = cards[i]
+        if card.status == .Accepted && card.revision_stale { broken.push(.StaleAcceptance) }
+        if !card.reviewer.is_empty() && card.reviewer == card.author { broken.push(.SelfReview) }
+        if !card.arbiter.is_empty() && (card.arbiter == card.author || card.arbiter == card.reviewer) { broken.push(.ArbiterConflict) }
+        let ledger = ledgers[i]
+        if ledger.calls_used > policy.max_calls || ledger.input_tokens_used > policy.max_input_tokens
+            || ledger.output_tokens_used > policy.max_output_tokens || ledger.input_tokens_used > policy.max_total_tokens - ledger.output_tokens_used
+            || ledger.cost_micro_usd_used > policy.max_cost_micro_usd { broken.push(.BudgetCeiling) }
+    }
+    broken
+}
+
+priv fn sim_event(card: SolveCard, agent: str, roll: u64) -> SolveEvent {
+    match card.status {
+        .BlindPlanning => .Plan { agent: agent.clone(), hash: if agent == "agent-a" { "plan-a" } else { "plan-b" }, edge_cases: "boundary" },
+        .PlanReady => .ApprovePlan { plan_hash: if roll % 4 == 0 { "wrong-hash" } else { card.plan_a_hash.clone() } },
+        .Open | .Approved | .ReworkRequested => {
+            if roll % 5 == 0 { .Dispatch { input_tokens: 2, output_tokens: 1, cost_micro_usd: 1 } }
+            else if card.mode == .Debate { .DebateRound }
+            else { .Submit { author: agent.clone(), plan_hash: if roll % 7 == 0 { "wrong-hash" } else { card.approved_plan_hash.clone() },
+                exact_pass: roll % 3 == 0, output_hash: "failed-output" } }
+        }
+        .Submitted => .BeginReview { reviewer: if roll % 4 == 0 { card.author.clone() } else { "arbiter-d" } },
+        .InReview => {
+            if card.mode == .Debate {
+                if card.debate_rounds < 2 { .DebateRound } else { .Synthesize { moderator: "arbiter-d", accept: true } }
+            } else { .Review { reviewer: card.reviewer.clone(), accept: roll % 3 != 0, edge_cases_checked: true } }
+        }
+        .Disputed => .Dispute { arbiter: if roll % 4 == 0 { card.author.clone() } else { "agent-c" },
+            discriminating_test: "edge-case", dispute: roll % 5 != 0 },
+        .InArbitration => .Arbitrate { arbiter: card.arbiter.clone(), accept: roll % 2 == 0 },
+        .StaleBlocked => .Cancel,
+        _ => .Cancel,
+    }
+}
+
+priv fn run_chaos_simulation(seed: u64, steps: u64) -> SimReport {
+    let rng = SimRng { state: seed }
+    let policy = BudgetPolicy { max_calls: 2, max_input_tokens: 8, max_output_tokens: 8,
+        max_total_tokens: 16, max_cost_micro_usd: 8 }
+    let cards: Vec<SolveCard> = []
+    let modes: [SolveMode; 4] = [.Normal, .ExactSolo, .Blind, .Debate]
+    for mode in modes {
+        cards.push(SolveCard { mode, status: if mode == .Blind { .BlindPlanning } else { .Open },
+            scope: ["src/room.blood"], all_checks_exact: true, max_turns: if mode == .ExactSolo { 2 } else { 6 } })
+    }
+    let ledgers: Vec<BudgetLedger> = [BudgetLedger {}, BudgetLedger {}, BudgetLedger {}, BudgetLedger {}]
+    let agents: [str; 4] = ["agent-a", "agent-b", "agent-c", "arbiter-d"]
+    let leases = SolveLeases { items: [] }
+    let trace: Vec<str> = []
+    let report = SimReport { seed, steps, trace_hash: "", modes_seen: [], violations: [] }
+    let now: i64 = 0
+    for step in 0..steps {
+        let roll = rng.next()
+        let idx = step % 4
+        let mode = cards[idx].mode
+        if !report.modes_seen.contains(mode) { report.modes_seen.push(mode) }
+        now += 1
+        let prior_lease_count = leases.items.len()
+        leases.items.retain { lease => lease.expires_at_ns > now }
+        report.expirations += prior_lease_count - leases.items.len()
+        if step % 3 == 0 {
+            let lease_agent = agents[roll % 4]
+            let lease = try acquire_solve_lease(mut leases, "room", "src/room.blood", lease_agent, now, 5)
+            if lease is .Err(_) { report.lease_conflicts += 1 }
+            else { trace.push("$step:lease:$lease_agent") }
+        }
+        if ((step % 17 == 0 && step > 0) || (cards[idx].status == .InReview && roll % 11 == 0)) && !sim_terminal(cards[idx].status) {
+            let reviewing = cards[idx].status == .InReview
+            let stale = try cards[idx].apply(.MarkStale, policy, mut ledgers[idx])
+            if stale is .Ok(_) {
+                report.stale_blocks += 1
+                if reviewing { report.head_drifts += 1 }
+                trace.push("$step:head-advanced")
+            }
+        }
+        if step % 23 == 7 && !sim_terminal(cards[idx].status) {
+            let crashed = try cards[idx].apply(.Timeout, policy, mut ledgers[idx])
+            if crashed is .Ok(_) {
+                report.crashes += 1
+                trace.push("$step:agent-crashed:lease-abandoned")
+            }
+        }
+        let old_status = cards[idx].status
+        let agent = agents[roll % 3]
+        let event = sim_event(cards[idx], agent, roll)
+        let result = try cards[idx].apply(event, policy, mut ledgers[idx])
+        report.actions += 1
+        if result is .Err(_) { report.rejected += 1 }
+        if cards[idx].status != old_status { report.transitions += 1 }
+        if sim_terminal(old_status) && cards[idx].status != old_status { report.violations.push("$step:${SimViolation.TerminalMutation}") }
+        if cards[idx].status == .InArbitration && old_status != .InArbitration { report.disputes += 1 }
+        if cards[idx].status == .BudgetHalted && old_status != .BudgetHalted { report.budget_halts += 1 }
+        if sim_terminal(cards[idx].status) && !sim_terminal(old_status) { report.terminal_outcomes += 1 }
+        for violation in sim_invariants(cards.view_of(), ledgers.view_of(), leases, now, policy) {
+            report.violations.push("$step:$violation")
+        }
+        trace.push("$step:$mode:$agent:$old_status:${cards[idx].status}:$result:$now")
+    }
+    report.trace_hash = anchor_hash(std.text.join(trace, "\n"))
+    report
+}
