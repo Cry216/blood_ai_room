@@ -1,0 +1,25 @@
+name: Feature request
+description: Propose a workflow, MCP tool, or UI improvement.
+title: "[Feature]: "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+      description: What cannot be done today, and who needs it?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed workflow, MCP, or UI change
+      description: Describe the expected user experience and any compatibility considerations.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Include existing workarounds if any.
+    validations:
+      required: false
