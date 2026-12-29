@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Cry216/blood_ai_room/actions/workflows/ci.yml/badge.svg)](https://github.com/Cry216/blood_ai_room/actions/workflows/ci.yml)
 [![Blood Toolchain](https://img.shields.io/badge/blood-0.0.25-8b0000)](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
-[![Tests](https://img.shields.io/badge/tests-82%2F82%20passing-brightgreen)](#verification--formal-proofs)
+[![Tests](https://img.shields.io/badge/tests-85%2F85%20passing-brightgreen)](#verification--formal-proofs)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **A single-binary, formally verified, evidence-first `/solve`, Room Chat, and loopback MCP orchestration hub written in native [Blood](https://github.com/anomalyco/blood) (`0.0.25`).**
@@ -24,10 +24,10 @@ flowchart LR
     end
 
     subgraph Hub["Single-Owner Process: ai_room --hub-tui (127.0.0.1)"]
-        API["Loopback HTTP-MCP Server\n(2025-11-25 & 2026-07-28, Bearer Auth,\nHost/Origin Guard, 17 Tools)"]
+        API["Loopback HTTP-MCP Server\n(2025-11-25 & 2026-07-28, Bearer Auth,\nHost/Origin Guard, 19 Tools)"]
         CORE["/solve Engine + Lease & Budget Guard\n(Verified via pkg/verify)"]
         DB["RoomStore SQLite + FTS5\n(pkg/bsqlite, Migrations v1-v4)"]
-        GIT["Read-Only Git & Diff Engine\n(pkg/git + pkg/diff)"]
+        GIT["Read-Only Git, Diff & Symbol Engine\n(pkg/git + pkg/diff + pkg/syntax)"]
         TUI["Live 5-Tab Native TUI\n(pkg/tui + pkg/syntax + pkg/md)"]
     end
 
@@ -182,7 +182,7 @@ Any agent with shell access can participate in `/solve` workflows, evidence quer
 
 ---
 
-## 17 MCP Tools
+## 19 MCP Tools
 
 Every tool enforces strict `@std.Json(deny_unknown_fields)` schemas. Protocol/schema errors return JSON-RPC errors; domain rule violations (`SelfReview`, `RevisionStale`, `LeaseConflict`, `InvalidScope`, `Budget`, `PlanNotApproved`, `InvalidArbiter`, `InvalidCitation`) return MCP `isError: true` with structured JSON payloads.
 
@@ -191,17 +191,19 @@ Every tool enforces strict `@std.Json(deny_unknown_fields)` schemas. Protocol/sc
 | **Room & Chat** | `room_status` | Room summary, active `/solve` cards, active leases, budget ledger, and `HEAD` commit |
 | | `room_post` | Post `chat`, `handoff`, `review`, or `system` message with automatic `@mention` extraction |
 | | `room_messages` | Cursor-paginated room chat feed (`after_id`, `limit`, `card_id`, `only_for_agent`) |
+| | `room_simulate` | Run a read-only seeded deterministic multi-agent chaos simulation (`seed`, `steps` `1..=2000`) |
 | **`/solve` Workflow** | `solve_create` | Create a `/solve` card (`normal`, `exact_solo`, `blind`, `debate`) with validated 1..4 file scope |
 | | `solve_plan` | Submit an independent `blind`-mode plan (`hash` + `edge_cases`) |
 | | `solve_approve` | Explicitly approve one `blind`-mode plan by `plan_hash` |
 | | `solve_submit` | Submit a revision with `HEAD`-verified 1-based code citations and budget accounting |
-| | `solve_review` | Begin review, accept (after staleness verification), or reject a submitted revision |
+| | `solve_review` | Begin review, accept (after line + semantic symbol staleness check), or reject a submitted revision |
 | | `solve_dispute` | Escalate a disputed `normal`/`blind` card to an independent arbiter with a `discriminating_test` |
-| | `solve_arbitrate` | Record an independent arbiter verdict (verifying staleness before accept) |
+| | `solve_arbitrate` | Record an independent arbiter verdict (verifying line + semantic staleness before accept) |
 | | `solve_cancel` | Cancel a non-terminal card, release its active file leases, and post a system notice |
 | **Read-Only Evidence** | `evidence_list` | List tracked files at local `HEAD` |
 | | `evidence_read` | Read a bounded 1-based line range from a `HEAD` UTF-8 file (`<= 64 KiB`, `<= 2,000` lines) |
 | | `evidence_diff` | Compute a read-only Git commit diff between `base_rev` and `head_rev` (`<= 256 KiB`) |
+| | `evidence_symbol_check` | Check structural symbol-anchor staleness (`ExactFresh`, `CosmeticShift`, `SymbolMutated`, `SymbolRemoved`) across revisions |
 | **Leases & Budget** | `lease_acquire` | Acquire an exclusive TTL-bounded file lease (`1 ms .. 1 h`, default `30 s`) |
 | | `lease_release` | Release an active file lease held by the calling agent |
 | | `budget_status` | Inspect room/card `BudgetLedger` usage and remaining `BudgetPolicy` headroom |
@@ -234,6 +236,8 @@ ai_room --record <db_path> <repo_path> <card_id> <goal>    Record a HEAD revisio
 ai_room --check-stale <db_path> <repo_path> <card_id>      Verify latest card citations against HEAD
 ai_room --status <db_path>                                 Inspect RoomStore schema, rooms, cards, leases, budget
 ai_room --solve-check <mode> <relative-path>               Validate /solve mode and relative file scope
+ai_room --sim-seed <SEED> [--steps <N>]                    Run deterministic multi-agent chaos simulation (1..=10000 steps)
+ai_room --symbol-check <repo> <base> <head> <path> <start> <end> [quote]  Check semantic symbol staleness across commits
 ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]   Headless loopback HTTP-MCP hub (default port 8300)
 ai_room --mcp-stdio <db_path> <repo_path>                  Standalone single-owner stdio MCP server
 ai_room --mcp-proxy <loopback_url>                         Loopback stdio-to-HTTP proxy for existing hub
@@ -257,7 +261,7 @@ blood test --show-output
 blood build ai_room.main -o ./ai_room
 ```
 
-Verified suite status (**`82/82` tests passing, `0` lint findings**):
+Verified suite status (**`85/85` tests passing, `0` lint findings**):
 - **Exhaustive `/solve` Protocol Verification (`solve_verify_tests.blood`, `pkg/verify`):**
   - Normal protocol safety (`solve-safety` folded & `solve-exact` exact): **`112` states, `259` edges, depth `12`** — `PROVED` (no stale acceptance, no self-review, no unauthorized arbitration, no budget bypass).
   - Temporal liveness (`solve-live`): **`112` states, `259` edges, depth `11`** — `PROVED` (every path reaches a terminal state; zero deadlocks or unbounded dispute loops).
@@ -268,8 +272,8 @@ Verified suite status (**`82/82` tests passing, `0` lint findings**):
   - Concurrent TTL file-lease linearizability proved via `verify.linearizable` (double-grant mutant rejected).
   - 50-seed x 120-step deterministic chaos sweep across all 4 `/solve` modes (`normal`, `exact_solo`, `blind`, `debate`) with lease conflicts, expirations, `HEAD` drifts, agent crashes, disputes, and budget halts — reproducible SHA-256 trace hashes and zero invariant violations.
   - `SimHost` + `Tasks.Deterministic` virtual-agent isolation and verified Mermaid `stateDiagram-v2` statechart emission.
-- **Structural Symbol-Anchor Primitives (`symbol_anchor.blood`, `symbol_anchor_tests.blood`):**
-  - Lexer-backed symbol extraction and `SymbolStaleness` classification (`ExactFresh`, `CosmeticShift`, `SymbolMutated`, `SymbolRemoved`, `TextStale`) across Blood, Rust, Python, TypeScript/JavaScript, C, and SQL.
+- **Structural Symbol-Anchor Staleness (`symbol_anchor.blood`, `evidence.blood`):**
+  - Lexer-backed symbol extraction and `SymbolStaleness` classification (`ExactFresh`, `CosmeticShift`, `SymbolMutated`, `SymbolRemoved`, `TextStale`) across Blood, Rust, Python, TypeScript/JavaScript, C, and SQL — wired into `refresh_card_staleness`, `--check-stale`, `--symbol-check`, and MCP `evidence_symbol_check` / `solve_review` / `solve_arbitrate`.
 - **Storage, Evidence, MCP Security & Headless TUI Tests:**
   - Embedded SQLite migrations `v1`–`v4` (SHA-256 verified), WAL checkpointing, FTS5 hostile-query safety, `@mention` chat routing, constant-time Bearer auth, DNS-rebinding `Host`/`Origin` rejection, redirect refusal, and headless `tui.TestApp` regression tests.
 
@@ -280,7 +284,7 @@ Verified suite status (**`82/82` tests passing, `0` lint findings**):
 - **Loopback-only transport:** The HTTP server binds strictly to `127.0.0.1` (zero `0.0.0.0` / `ANY_ADDR`, zero `std.sys.Process`, zero direct `pkg/tls` in `ai_room.*`). Do **not** expose the hub directly to the public internet or route production API keys through Blood's unaudited pre-alpha `pkg/tls`; use an audited local TLS reverse proxy if remote tunneling is ever required.
 - **Read-only local Git only:** `pkg/git` reads local commits, trees, blobs, and diffs read-only and never executes repository code. Remote Git operations (`git clone`, `fetch`, `pull`, `push`) are intentionally outside Blood AI Room and remain in your external `git` CLI.
 - **Single-owner SQLite on Windows:** Never open two processes against the same `.db` file (Windows `pkg/bsqlite` holds an exclusive `LockFileEx` lock). Run one `--hub-tui` or `--mcp-http` owner and connect every additional client via Streamable HTTP, `--mcp-proxy`, or `--call`.
-- **Current module boundaries:** Live citation staleness (`evidence.blood`, `--check-stale`, and `solve_review`/`solve_arbitrate`) performs line-level `Fresh`/`Shifted`/`Stale` checks today. `symbol_anchor.blood` (lexer/token symbol anchors) and `sim.blood` (seeded chaos simulation) are verified modules inside `blood test` and are not yet exposed as live MCP tools or CLI flags.
+- **Semantic staleness & deterministic simulation:** Live citation staleness (`evidence.blood`, `--check-stale`, `--symbol-check`, and MCP `evidence_symbol_check`/`solve_review`/`solve_arbitrate`) combines line-hunk diff with structural lexer-backed symbol mutation checks (`SymbolMutated`/`SymbolRemoved` mark cards stale while `CosmeticShift` stays fresh). Deterministic seeded multi-agent chaos simulation is exposed via `--sim-seed` and MCP `room_simulate`. Formal `pkg/verify` model checking remains test-only inside `blood test`.
 - **Terminal safety:** All untrusted strings from Git repos, SQLite, MCP payloads, and CLI inputs pass through `sanitize_terminal_label`, `safe_cli_output`, or `v.text_untrusted` before reaching terminal surfaces.
 
 ---
