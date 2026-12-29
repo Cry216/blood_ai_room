@@ -31,7 +31,7 @@ $path = $null
 $line = $null
 foreach ($candidate in $files) {
     # The hub rejects these paths in solve scopes, even if Git tracks them.
-    if ($candidate -match '[\\*?:]' -or $candidate -match '[\x00-\x1f]' -or $occupied -contains $candidate) { continue }
+    if ($candidate -match '[\\*?:]' -or $candidate -match '[\x00-\x1f]' -or $occupied -ccontains $candidate) { continue }
     try {
         $read = Invoke-Room evidence_read @{ path = $candidate; start_line = 1; end_line = 1 }
         if ($read.total_lines -gt 0) { $path = $candidate; $line = $read.content; break }
