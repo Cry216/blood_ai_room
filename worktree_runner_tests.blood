@@ -64,6 +64,7 @@ test "real git worktree stays isolated and refuses dirty main merge" {
         std.sys.write_text(main_file, "dirty main\n")?
         assert try { merge_card_worktree(repo, handle.branch)? } is .Err(.DirtyMainRepo)
         std.sys.write_text(main_file, "initial\n")?
+        let _ref = worktree_git(["-C", repo.clone(), "branch", "MERGE_HEAD", "HEAD"])?
         let merged = merge_card_worktree(repo, handle.branch)?
         assert merged == status.head_commit_oid || merged.len() == 40
         let _other = worktree_git(["-C", repo.clone(), "checkout", "-b", "other"])?

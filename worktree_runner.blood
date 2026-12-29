@@ -140,7 +140,8 @@ priv fn inspect_worktree_status(worktree_path: str) -> WorktreeStatus
 priv fn merge_card_worktree(repo_path: str, branch: str) -> str
     needs { std.sys.Process } fails { WorktreeError } {
     worktree_validate_branch(branch)?
-    let pending_merge = worktree_run("git", ["-C", repo_path.clone(), "rev-parse", "-q", "--verify", "MERGE_HEAD"], "")?
+    let merge_head_path = worktree_git(["-C", repo_path.clone(), "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"])?
+    let pending_merge = worktree_run("git", ["hash-object", "--", merge_head_path], "")?
     if pending_merge.status is .Code { code: 0 } { fail WorktreeError.DirtyMainRepo }
     if !worktree_git(["-C", repo_path.clone(), "status", "--porcelain"])?.is_empty() {
         fail WorktreeError.DirtyMainRepo
