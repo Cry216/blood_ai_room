@@ -6,7 +6,7 @@ External coding agents (Claude Code, Cursor, Antigravity, Codex, DeepSeek, or sh
 
 ---
 
-## Delivered Milestones (`v0.1` -> `v0.4.1`)
+## Delivered Milestones (`v0.1` -> `v0.5.0`)
 
 ### Stage A0 — Repo Foundation & Read-Only Prototype (`v0.1`)
 - [x] Pinned Blood `0.0.25` manifest (`package.blood`) and BLAKE3-verified `package.lock`
@@ -55,12 +55,18 @@ External coding agents (Claude Code, Cursor, Antigravity, Codex, DeepSeek, or sh
 - [x] Web UI craft & accessibility polish: inline SVG favicon, dynamic tab title, click-to-copy commit SHA, ISO timestamp tooltips, modal/`#unlock` keyboard focus trap + trigger restore, explicit `htmlFor`/`id` form label wiring, and responsive header/board refinements
 - [x] UTF-8-safe TUI left card-list row fitting (`format_card_list_row`) preserving complete `[status]` brackets at `80x24`–`160x40`, plus case-sensitive lease check (`-ccontains`) in `examples/live_demo.ps1` and refreshed `docs/web-ui.png` + `docs/tui.png`
 
+### Release `v0.5.0` — Daily Utility Core Upgrade (Persistent Data Dir, True Blind Plans, Stale Recovery, 32-File Scope)
+- [x] **Persistent OS Data Directory (`main.blood`):** Replaced `%TEMP%` default storage with OS-appropriate persistent room storage (`AI_ROOM_DATA_DIR` -> `LOCALAPPDATA` -> `XDG_DATA_HOME` -> `HOME/.local/share` -> temp fallback), printing `Room DB: <path>` on startup so FTS5 history survives reboots
+- [x] **True Blind Planning & Side-by-Side Comparison (`solve.blood`, `mcp_hub.blood`, `web_ui.blood`, `tui_orchestrator.blood`):** Added real `plan_text` bodies (`<= 32 KiB`) with backward-compatible snapshot hydration, pre-reveal masking of Plan A hash/body/edge cases during `blind_planning` across `room_status`, `/api/overview`, and TUI, a 2-column `.dialog.wide` Side-by-Side Blind Plan Comparison modal in Web UI, and TUI `Card Detail` plan previews
+- [x] **Daily Workflow Unblocking (`solve.blood`, `solve_store.blood`, `provider.blood`, `mcp_hub.blood`):** Raised validated scope to **1–32 files** with live search filter (`#new-card-scope-filter`) in Web UI, added **`StaleBlocked -> Resubmit`** recovery without canceling cards, raised default rework/submission/turn ceilings (`max_reworks: 5`, `max_submissions: 6` / `4` ExactSolo, `max_turns: 12` / `4` ExactSolo), closed the blind arbitration `edge_cases_checked` loophole, made `solve_submit` citations optional (`citations: []`), and forbade empty/whitespace quote bypasses in `verify_citations`
+- [x] **Zero-Theater Web UI & Formal Re-Proof (`web_ui.blood`, `solve_verify_tests.blood`, `solve_extended_verify_tests.blood`):** Trimmed Web UI to the 3 daily tabs (`Card Details`, `Code & Diff`, `History Search`), replaced empty zero budget bars with clean `Reported usage` empty state, and re-proved safety, liveness, real-engine conformance, and negative mutants across all 4 modes including `StaleBlocked -> Resubmit` and blind arbitration edge-case gating
+- [x] **Working-Tree Diff & Isolated Worktree Engine Foundation (`working_diff.blood`, `worktree_runner.blood`, `worktree_verify_tests.blood`):** Added read-only staged/unstaged working-tree diff (`pkg/git`, zero `.Process`), isolated direct-argv `git worktree` + SHA-256 `--test-cmd` runner, and exhaustive `WorktreeCoordinator` `pkg/verify` proofs (`126/126` passing, ready for CLI/MCP/Web UI wiring in `v0.6.0`)
+
 ---
 
-## Planned (`v0.5+`)
+## Planned (`v0.6+`)
 
-- [ ] **Blind arbitration edge-case gate:** carry explicit `edge_cases_checked` verification into `SolveEvent.Arbitrate` for `blind` cards and tighten the formal model accordingly.
-- [ ] **Side-by-side plan & citation comparison UI:** richer diff/plan comparison modal in the built-in Web UI for `blind` and `debate` cards.
+- [ ] **Wire Working-Tree Diff & Worktree Runner into CLI, MCP & Web UI (`v0.6.0`):** expose `--working-diff`, `--test-cmd`, per-card worktree MCP tools, additive SQLite `v5` test-run receipts, and Web UI worktree/test-gate controls.
 - [ ] **Multi-platform expansion:** `linux-arm64` release archive and native `windows-arm64` once Blood CI supports it.
 
 ---

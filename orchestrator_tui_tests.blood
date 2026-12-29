@@ -232,11 +232,11 @@ test "live hub-tui blind approval and stale check synchronize McpHub in-memory c
             assert r_mk.status == 200
             assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(r_mk.bytes())?)?)
 
-            let p1 = mcp_test_modern_tool_call("2", "solve_plan", r#"{"card_id":"blind-sync","agent":"planner-a","hash":"plan-h1","edge_cases":"zero"}"#)
+            let p1 = mcp_test_modern_tool_call("2", "solve_plan", r#"{"card_id":"blind-sync","agent":"planner-a","hash":"plan-h1","plan_text":"Plan A: guard zero calls","edge_cases":"zero"}"#)
             let r_p1 = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", p1, secret, "", "")?)?
             assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(r_p1.bytes())?)?)
 
-            let p2 = mcp_test_modern_tool_call("3", "solve_plan", r#"{"card_id":"blind-sync","agent":"planner-b","hash":"plan-h2","edge_cases":"overflow"}"#)
+            let p2 = mcp_test_modern_tool_call("3", "solve_plan", r#"{"card_id":"blind-sync","agent":"planner-b","hash":"plan-h2","plan_text":"Plan B: guard u64 overflow","edge_cases":"overflow"}"#)
             let r_p2 = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", p2, secret, "", "")?)?
             assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(r_p2.bytes())?)?)
 
@@ -1292,14 +1292,15 @@ test "layout, frame, and focus audit across all 5 tabs (empty, populated, non-te
         }
     }
 
-    // Audit non-terminal Tab 0 cards (plan_ready with all 4 action buttons + in_review) at 100x24, 120x30, 160x40
-    for sel_idx in [2u64, 3u64] {
+    // Audit non-terminal Tab 0 cards (stale recovery hint, plan_ready with all 4 action buttons + in_review) at 100x24, 120x30, 160x40
+    for sel_idx in [1u64, 2u64, 3u64] {
         full.tab = 0
         full.selected = sel_idx
         for size in [(100u16, 24u16), (120u16, 30u16), (160u16, 40u16)] {
             let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
             let _ = app.draw { mut v => draw_orchestrator(full, mut v) }
             assert app.contains("Check Stale") && app.contains("Cancel Card") && app.contains("Jump Citation")
+            if sel_idx == 1 { assert app.contains("Resubmit an updated revision") }
             if sel_idx == 2 { assert app.contains("Approve Plan") }
             assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
             assert tui.audit_focus(app.rt).is_empty()
@@ -1526,13 +1527,26 @@ test "1:/solve blind plan_ready shows Approve Plan A & B, approves plan_b_hash i
         provide { McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
             for (name, args) in [
                 ("solve_create", r#"{"card_id":"blind-b","goal":"Choose plan B","mode":"blind","scope":["src/budget.txt"]}"#),
-                ("solve_plan", r#"{"card_id":"blind-b","agent":"planner-a","hash":"hash-alpha","edge_cases":"zero"}"#),
-                ("solve_plan", r#"{"card_id":"blind-b","agent":"planner-b","hash":"hash-beta","edge_cases":"overflow"}"#),
+                ("solve_plan", r#"{"card_id":"blind-b","agent":"planner-a","hash":"hash-alpha","plan_text":"Alpha plan preview line","edge_cases":"zero"}"#),
             ] {
                 let r = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("1", name, args), "", "", "")?)?
                 assert r.status == 200
                 assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(r.bytes())?)?)
             }
+            // Before Plan B arrives, TUI Card Detail masks Plan A hash & body
+            let masked_tui = std.sync.Shared.with_mutex<McpHttpState, OrchestratorState>(state) { mut server =>
+                new_orchestrator(fx.repo_dir, hub_mode_label(8765, false), mut server.hub.store)?
+            }
+            assert masked_tui.snapshot.cards[0].plan_a_submitted
+            assert masked_tui.snapshot.cards[0].plan_a_hash.is_empty() && masked_tui.snapshot.cards[0].plan_a_body.is_empty()
+            let mask_app = tui.TestApp.new<OrchestratorMsg>(120, 30)
+            let _ = mask_app.draw { mut v => draw_orchestrator(masked_tui, mut v) }
+            assert mask_app.contains("hidden until Plan B arrives")
+            assert !mask_app.contains("hash-alpha") && !mask_app.contains("Alpha plan preview line")
+
+            let rb = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("1", "solve_plan", r#"{"card_id":"blind-b","agent":"planner-b","hash":"hash-beta","plan_text":"Beta plan preview line","edge_cases":"overflow"}"#), "", "", "")?)?
+            assert rb.status == 200
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(rb.bytes())?)?)
 
             let label = hub_mode_label(8765, false)
             let ui_state = std.sync.Shared.with_mutex<McpHttpState, OrchestratorState>(state) { mut server =>
@@ -1541,11 +1555,14 @@ test "1:/solve blind plan_ready shows Approve Plan A & B, approves plan_b_hash i
             assert ui_state.snapshot.cards.len() == 1
             assert ui_state.snapshot.cards[0].plan_a_hash == "hash-alpha"
             assert ui_state.snapshot.cards[0].plan_b_hash == "hash-beta"
+            assert ui_state.snapshot.cards[0].plan_a_body == "Alpha plan preview line"
+            assert ui_state.snapshot.cards[0].plan_b_body == "Beta plan preview line"
 
             for size in [(80u16, 24u16), (100u16, 24u16), (120u16, 30u16)] {
                 let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
                 let _ = app.draw { mut v => draw_orchestrator(ui_state, mut v) }
                 assert app.contains("WEB http://127.0.0.1:8765/")
+                assert app.contains("Alpha plan preview line") && app.contains("Beta plan preview line")
                 assert app.contains("Approve Plan A") && app.contains("Approve Plan B") && app.contains("Cancel Card")
                 assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
                 assert tui.audit_focus(app.rt).is_empty()
@@ -1602,7 +1619,7 @@ test "1:/solve blind plan_ready shows Approve Plan A & B, approves plan_b_hash i
     }
 }
 
-test "CLI --version prints 0.4.1 banner and start rejects non-Git directory with friendly hint exit 2" {
+test "CLI --version prints 0.5.0 banner and start rejects non-Git directory with friendly hint exit 2" {
     provide {
         std.sys.Host,
         std.os.Libc,
@@ -1617,7 +1634,7 @@ test "CLI --version prints 0.4.1 banner and start rejects non-Git directory with
 
         provide { std.sys.Stdio.Capture } {
             assert print_version() == 0
-            assert std.sys.Stdio.Capture.stdout_text()? == "blood-ai-room 0.4.1 (blood 0.0.25)\n"
+            assert std.sys.Stdio.Capture.stdout_text()? == "blood-ai-room 0.5.0 (blood 0.0.25)\n"
 
             std.sys.Stdio.Capture.clear_stdout()
             let rc = run_start(StartCliArgs {

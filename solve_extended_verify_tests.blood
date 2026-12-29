@@ -21,7 +21,7 @@ priv struct ExtendedState {
 priv enum ExtendedAction {
     PlanA, PlanB, ApproveA, ApproveB, Dispatch, Submit, WrongPlan, SelfReview, BadArbiter,
     BeginReview, AcceptChecked, AcceptUnchecked, RejectReview, Dispute,
-    ArbitrateAccept, ArbitrateReject, Round, SynthesizeAccept, SynthesizeReject,
+    ArbitrateChecked, ArbitrateUnchecked, ArbitrateReject, Round, SynthesizeAccept, SynthesizeReject,
     FailA, FailB, Pass, Drift, MarkStale, Cancel, Idle,
 }
 @derive(Copy)
@@ -29,6 +29,7 @@ priv struct ExtendedModel {
     mode: SolveMode,
     approval_bug: bool = false,
     edge_bug: bool = false,
+    arb_edge_bug: bool = false,
     early_synthesis_bug: bool = false,
     stale_bug: bool = false,
     repeated_hash_bug: bool = false,
@@ -47,7 +48,7 @@ priv fn extended_next(m: ExtendedModel, s: ExtendedState, a: ExtendedAction) -> 
         return .Some(n)
     }
     if a == .Dispatch {
-        if m.mode == .Blind && !(s.status is .Approved | .ReworkRequested) { return .None }
+        if m.mode == .Blind && (!(s.status is .Approved | .ReworkRequested | .StaleBlocked) || s.approved == 0) { return .None }
         if m.mode == .Debate && s.rounds >= 2 { return .None }
         if s.calls == 2 || s.turns == (if m.mode == .ExactSolo { 2 } else { 6 }) { n.status = .BudgetHalted }
         else { n.calls += 1; n.turns += 1 }
@@ -67,8 +68,17 @@ priv fn extended_next(m: ExtendedModel, s: ExtendedState, a: ExtendedAction) -> 
             n.approved = if a == .ApproveA { 1 } else { 2 }; n.status = .Approved
         }
         .Submit => {
-            if m.mode != .Blind || s.status != .Approved && s.status != .ReworkRequested { return .None }
-            n.submissions += 1; n.status = .Submitted; n.reviewer = false; n.edge_checked = false
+            if m.mode != .Blind || !(s.status is .Approved | .ReworkRequested | .StaleBlocked) || s.approved == 0 { return .None }
+            if s.submissions >= 2 {
+                n.status = .BudgetHalted
+                return .Some(n)
+            }
+            n.submissions += 1
+            n.stale = false
+            n.status = .Submitted
+            n.reviewer = false
+            n.arbiter = false
+            n.edge_checked = false
         }
         .BeginReview => {
             if m.mode != .Blind || s.status != .Submitted { return .None }
@@ -89,10 +99,15 @@ priv fn extended_next(m: ExtendedModel, s: ExtendedState, a: ExtendedAction) -> 
             if m.mode != .Blind || s.status != .Disputed { return .None }
             n.arbiter = true; n.status = .InArbitration
         }
-        .ArbitrateAccept | .ArbitrateReject => {
+        .ArbitrateChecked | .ArbitrateUnchecked | .ArbitrateReject => {
             if m.mode != .Blind || s.status != .InArbitration { return .None }
-            n.status = if a == .ArbitrateReject { .Rejected }
-                else if s.stale && !m.stale_bug { .StaleBlocked } else { .Accepted }
+            if a == .ArbitrateUnchecked && !m.arb_edge_bug { return .None }
+            if a == .ArbitrateReject {
+                n.status = .Rejected
+            } else {
+                n.edge_checked = a == .ArbitrateChecked && !s.stale
+                n.status = if s.stale && !m.stale_bug { .StaleBlocked } else { .Accepted }
+            }
         }
         .Round => {
             if m.mode != .Debate || s.rounds >= 2 || !(s.status is .Open | .InReview) { return .None }
@@ -104,9 +119,15 @@ priv fn extended_next(m: ExtendedModel, s: ExtendedState, a: ExtendedAction) -> 
                 else if s.stale && !m.stale_bug { .StaleBlocked } else { .Accepted }
         }
         .FailA | .FailB | .Pass => {
-            if m.mode != .ExactSolo || !(s.status is .Open | .ReworkRequested) || s.submissions >= 2 { return .None }
+            if m.mode != .ExactSolo || !(s.status is .Open | .ReworkRequested | .StaleBlocked) { return .None }
+            if s.submissions >= 2 {
+                n.status = .BudgetHalted
+                return .Some(n)
+            }
+            let recovering = s.status == .StaleBlocked
             n.submissions += 1
-            if a == .Pass { n.status = if s.stale && !m.stale_bug { .StaleBlocked } else { .Accepted } }
+            if recovering { n.stale = false }
+            if a == .Pass { n.status = if n.stale && !m.stale_bug { .StaleBlocked } else { .Accepted } }
             else {
                 let hash: u8 = if a == .FailA { 1 } else { 2 }
                 if s.failed_hash == hash {
@@ -124,17 +145,18 @@ impl verify.Model<ExtendedState, ExtendedAction> for ExtendedModel {
         out.push(ExtendedState { status: if m.mode == .Blind { .BlindPlanning } else { .Open } })
     }
     fn actions(m: Self, s: ExtendedState, mut out: Vec<ExtendedAction>) {
-        let all: [ExtendedAction; 26] = [.PlanA, .PlanB, .ApproveA, .ApproveB, .Dispatch, .Submit,
+        let all: [ExtendedAction; 27] = [.PlanA, .PlanB, .ApproveA, .ApproveB, .Dispatch, .Submit,
             .WrongPlan, .SelfReview, .BadArbiter,
             .BeginReview, .AcceptChecked, .AcceptUnchecked, .RejectReview, .Dispute,
-            .ArbitrateAccept, .ArbitrateReject, .Round, .SynthesizeAccept, .SynthesizeReject,
+            .ArbitrateChecked, .ArbitrateUnchecked, .ArbitrateReject, .Round, .SynthesizeAccept, .SynthesizeReject,
             .FailA, .FailB, .Pass, .Drift, .MarkStale, .Cancel, .Idle]
         for a in all { if extended_next(m, s, a) is .Some(_) { out.push(a) } }
         if m.approval_bug && m.mode == .Blind && s.status == .PlanReady { out.push(.Submit) }
-        if m.mode == .Blind && (s.status is .Approved | .ReworkRequested) { out.push(.WrongPlan) }
+        if m.mode == .Blind && (s.status is .Approved | .ReworkRequested | .StaleBlocked) && s.approved != 0 { out.push(.WrongPlan) }
         if m.mode == .Blind && s.status == .Submitted { out.push(.SelfReview) }
         if m.mode == .Blind && s.status == .Disputed { out.push(.BadArbiter) }
         if m.mode == .Blind && s.status == .InReview && !m.edge_bug { out.push(.AcceptUnchecked) }
+        if m.mode == .Blind && s.status == .InArbitration && !m.arb_edge_bug { out.push(.ArbitrateUnchecked) }
         if m.mode == .Debate && s.status == .InReview && s.rounds == 1 && !m.early_synthesis_bug { out.push(.SynthesizeAccept) }
     }
     fn step(m: Self, s: ExtendedState, a: ExtendedAction) -> Option<ExtendedState> {
@@ -154,11 +176,17 @@ impl verify.Model<ExtendedState, ExtendedAction> for ExtendedModel {
             if s.submissions > 0 && (s.plans != 2 || s.approved == 0) {
                 broken.push(verify.FailureId.invariant("EXT-PLAN", .Custom("approval")))
             }
-            if s.status == .Accepted && !s.arbiter && !s.edge_checked {
+            if s.status == .Accepted && !s.edge_checked {
                 broken.push(verify.FailureId.invariant("EXT-EDGE", .Custom("edge cases")))
             }
             if s.status == .InArbitration && !s.arbiter || s.status == .InReview && !s.reviewer {
                 broken.push(verify.FailureId.invariant("EXT-REVIEW", .Custom("reviewer and arbiter")))
+            }
+            if s.submissions > 2 {
+                broken.push(verify.FailureId.invariant("EXT-SUBMISSIONS", .Custom("two submissions")))
+            }
+            if s.status == .Submitted && s.stale {
+                broken.push(verify.FailureId.invariant("EXT-STALE-RECOVER", .Custom("stale-recover-leak")))
             }
         }
         if m.mode == .Debate && (s.rounds > 2 || s.status == .Accepted && s.rounds != 2) {
@@ -187,14 +215,14 @@ impl verify.Temporal<ExtendedState, ExtendedAction, ExtendedGoal, ExtendedLaw> f
 }
 priv struct ExtendedSut { mode: SolveMode, card: SolveCard, ledger: BudgetLedger, policy: BudgetPolicy }
 impl verify.Sut<ExtendedState, ExtendedAction> for ExtendedSut {
-    fn reset(mut sut: Self) { sut.card = solve_card(sut.mode); sut.ledger = BudgetLedger {} }
+    fn reset(mut sut: Self) { sut.card = compact_solve_card(sut.mode); sut.ledger = BudgetLedger {} }
     fn apply(mut sut: Self, a: ExtendedAction) fails { verify.Refused } {
         if a == .Idle { return }
         if a == .Drift { sut.card.revision_stale = true; return }
         let plan_hash = if sut.card.approved_plan_hash.is_empty() { "a" } else { sut.card.approved_plan_hash.clone() }
         let event: SolveEvent = match a {
-            .PlanA => .Plan { agent: "planner-a", hash: "a", edge_cases: "edge-a" },
-            .PlanB => .Plan { agent: "planner-b", hash: "b", edge_cases: "edge-b" },
+            .PlanA => .Plan { agent: "planner-a", hash: "a", plan_text: "Plan A body", edge_cases: "edge-a" },
+            .PlanB => .Plan { agent: "planner-b", hash: "b", plan_text: "Plan B body", edge_cases: "edge-b" },
             .ApproveA => .ApprovePlan { plan_hash: "a" }, .ApproveB => .ApprovePlan { plan_hash: "b" },
             .Dispatch => .Dispatch { input_tokens: 0, output_tokens: 0, cost_micro_usd: 0 },
             .Submit => .Submit { author: "author", plan_hash, exact_pass: false, output_hash: "" },
@@ -206,8 +234,9 @@ impl verify.Sut<ExtendedState, ExtendedAction> for ExtendedSut {
             .AcceptUnchecked => .Review { reviewer: "reviewer", accept: true, edge_cases_checked: false },
             .RejectReview => .Review { reviewer: "reviewer", accept: false },
             .Dispute => .Dispute { arbiter: "arbiter", discriminating_test: "edge test", dispute: true },
-            .ArbitrateAccept => .Arbitrate { arbiter: "arbiter", accept: true },
-            .ArbitrateReject => .Arbitrate { arbiter: "arbiter", accept: false },
+            .ArbitrateChecked => .Arbitrate { arbiter: "arbiter", accept: true, edge_cases_checked: true },
+            .ArbitrateUnchecked => .Arbitrate { arbiter: "arbiter", accept: true, edge_cases_checked: false },
+            .ArbitrateReject => .Arbitrate { arbiter: "arbiter", accept: false, edge_cases_checked: false },
             .Round => .DebateRound,
             .SynthesizeAccept => .Synthesize { moderator: "moderator", accept: true },
             .SynthesizeReject => .Synthesize { moderator: "moderator", accept: false },
@@ -230,7 +259,7 @@ impl verify.Sut<ExtendedState, ExtendedAction> for ExtendedSut {
             failed_hash: if sut.card.last_failed_output_hash == "a" { 1 } else if sut.card.last_failed_output_hash == "b" { 2 } else { 0 },
             rounds: sut.card.debate_rounds, reworks: sut.card.reworks,
             reviewer: !sut.card.reviewer.is_empty(), arbiter: !sut.card.arbiter.is_empty(),
-            edge_checked: sut.card.status == .Accepted && sut.card.mode == .Blind && sut.card.arbiter.is_empty(),
+            edge_checked: sut.card.status == .Accepted && sut.card.mode == .Blind,
             repeated: sut.card.mode == .ExactSolo && sut.card.status == .Rejected,
         }
     }
@@ -242,7 +271,7 @@ priv fn extended_prove(mode: SolveMode, safety: str, live_name: str, conform_nam
     let exploration = sp.try_explore(.{ name: safety.clone(), deadlock: false })
     assert exploration.verdict is .Proved { .. }
     assert sp.try_liveness(exploration.space, .{ name: live_name.clone() }) is .Proved { .. }
-    let sut = ExtendedSut { mode, card: solve_card(mode), ledger: BudgetLedger {}, policy: solve_policy(2) }
+    let sut = ExtendedSut { mode, card: compact_solve_card(mode), ledger: BudgetLedger {}, policy: solve_policy(2) }
     let result = sp.try_conform(exploration.space, mut sut, .{ name: conform_name.clone() })
     match result {
         .Violated { detail, .. } => std.sys.Stdio.eprintln("$conform_name violated: $detail"),
@@ -270,6 +299,7 @@ test "extended solve verifier rejects gate and stale mutants with traces" {
     let mutants: Vec<ExtendedModel> = [
         ExtendedModel { mode: .Blind, approval_bug: true },
         ExtendedModel { mode: .Blind, edge_bug: true },
+        ExtendedModel { mode: .Blind, arb_edge_bug: true },
         ExtendedModel { mode: .Debate, early_synthesis_bug: true },
         ExtendedModel { mode: .Debate, stale_bug: true },
         ExtendedModel { mode: .ExactSolo, stale_bug: true },

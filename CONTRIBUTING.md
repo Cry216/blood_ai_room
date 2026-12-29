@@ -49,7 +49,7 @@ blood build ai_room.main -o .\ai_room.exe
 All four commands must exit `0`:
 - `blood --frozen check --all-errors` must succeed against the locked dependency graph.
 - `blood lint` must report **`0 lint findings`**.
-- `blood test --show-output` must pass with **`0` failed, skipped, or refused tests** (currently **`114/114` passing**, including formal `pkg/verify` safety, liveness, real-engine conformance across all 4 `/solve` modes, TTL lease linearizability, 7 PBT security tests, deterministic chaos simulation, symbol-anchor tests, all 21 MCP tools + Prompts + Resources, Web UI security/a11y tests, and headless TUI layout tests).
+- `blood test --show-output` must pass with **`0` failed, skipped, or refused tests** (currently **`126/126` passing**, including formal `pkg/verify` safety, liveness, real-engine conformance across all 4 `/solve` modes with `StaleBlocked -> Resubmit` and blind arbitration edge-case gating, `WorktreeCoordinator` isolation & fresh-test-receipt proofs, TTL lease linearizability, 7 PBT security tests, deterministic chaos simulation, symbol-anchor tests, read-only working-tree diff & worktree runner tests, persistent data-dir precedence, all 21 MCP tools + Prompts + Resources, Web UI security/a11y tests, and headless TUI layout tests).
 - Sanity-check the built binary with CLI smoke tests:
   ```sh
   ./ai_room --version
@@ -64,11 +64,13 @@ All four commands must exit `0`:
 
 Every change must preserve the invariants listed here and in [AGENTS.md](AGENTS.md):
 
-1. **Zero `std.sys.Process`, wildcard binds, or direct `pkg/tls` in `ai_room.*`:**
-   - Never invoke subprocesses (`std.sys.Process`), bind to `0.0.0.0` / `ANY_ADDR`, or wire `pkg/tls` directly in `ai_room.*`.
+1. **Narrow `std.sys.Process` capability boundary, zero wildcard binds, and zero direct `pkg/tls`:**
+   - Read-only inspection and coordination modules (`repo.blood`, `evidence.blood`, `working_diff.blood`, `symbol_anchor.blood`, `solve.blood`, `store.blood`, `mcp_hub.blood`, `mcp_transport.blood`, `web_ui.blood`, `tui_*.blood`) must never invoke `std.sys.Process`.
+   - Opt-in subprocess execution is strictly isolated to `worktree_runner.blood` using direct argv (`std.sys.command` + `std.sys.run_bytes`, zero shell invocation) with strict input validation.
+   - Never bind to `0.0.0.0` / `ANY_ADDR`, wire `pkg/tls` directly, or use `unsafe` anywhere in `ai_room.*`.
    - The HTTP-MCP server binds strictly to `127.0.0.1` with loopback `Host`/`Origin` DNS-rebinding guards, fail-closed `Redacted` Bearer token auth, and single-hop `ClientFetch` (refusing `3xx` redirects).
 2. **Read-only evidence inspection:**
-   - Evidence inspection (`repo.blood`, `evidence.blood`, `symbol_anchor.blood`) must remain strictly read-only against inspected Git repositories and must **never execute code** from inspected repositories.
+   - Evidence inspection (`repo.blood`, `evidence.blood`, `working_diff.blood`, `symbol_anchor.blood`) must remain strictly read-only against inspected Git repositories and must **never execute code** from inspected repositories.
 3. **Windows `pkg/bsqlite` single-owner `LockFileEx` discipline:**
    - `pkg/bsqlite` acquires an exclusive `LockFileEx` lock on Windows and rejects multi-process shared WAL.
    - Never open two competing processes against the same `.db` file (e.g., never run `--mcp-stdio`, `--mcp-http`, or a second `--tui --db` against a database owned by `--hub-tui`). Route additional clients through the running loopback hub via Streamable HTTP, `--mcp-proxy`, or `--call`, and always release the linear `RoomStore` deterministically via `RoomStore.close`.

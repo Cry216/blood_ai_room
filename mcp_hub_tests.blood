@@ -265,26 +265,27 @@ test "MCP enforces InvalidScope, Blind plan approval gate, and Dispute to Arbitr
         assert mcp_test_first_text(es_val).contains("PlanNotApproved")
 
         // Submit two independent plans and approve h1
-        let p1 = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_tool_call("4", "solve_plan", r#"{"card_id":"blind-1","agent":"planner-a","hash":"h1","edge_cases":"zero calls"}"#))?)?
+        let p1 = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_tool_call("4", "solve_plan", r#"{"card_id":"blind-1","agent":"planner-a","hash":"h1","plan_text":"Plan A: guard zero calls before ledger update","edge_cases":"zero calls"}"#))?)?
         assert !mcp_test_is_tool_error(p1)
-        let p2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_tool_call("5", "solve_plan", r#"{"card_id":"blind-1","agent":"planner-b","hash":"h2","edge_cases":"u64 max"}"#))?)?
+        let p2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_tool_call("5", "solve_plan", r#"{"card_id":"blind-1","agent":"planner-b","hash":"h2","plan_text":"Plan B: saturating arithmetic on u64 max","edge_cases":"u64 max"}"#))?)?
         assert !mcp_test_is_tool_error(p2)
         let ap = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_tool_call("6", "solve_approve", r#"{"card_id":"blind-1","plan_hash":"h1"}"#))?)?
         assert !mcp_test_is_tool_error(ap)
 
-        // Submit twice and reject twice to enter Disputed
+        // Submit & reject 6 times (5 reworks + 6th reject) to enter Disputed
         let sub_ok = r#"{"card_id":"blind-1","author":"dev-a","plan_hash":"h1","summary":"Attempt","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#
-        let s1 = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_tool_call("7", "solve_submit", sub_ok))?)?
-        assert !mcp_test_is_tool_error(s1)
-        let r1 = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_tool_call("8", "solve_review", r#"{"card_id":"blind-1","reviewer":"rev-b","accept":false}"#))?)?
-        assert !mcp_test_is_tool_error(r1)
-
-        let s2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_tool_call("9", "solve_submit", sub_ok))?)?
-        assert !mcp_test_is_tool_error(s2)
-        let r2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_tool_call("10", "solve_review", r#"{"card_id":"blind-1","reviewer":"rev-b","accept":false}"#))?)?
-        assert !mcp_test_is_tool_error(r2)
-        let .Some(r2_sc) = r2.get_view("structuredContent") else { assert false; return }
-        assert r2_sc.get_view("status") is .Some(ds) && ds.as_str() == .Some("disputed")
+        for round in 1..=6u64 {
+            let sid_sub = "70$round"
+            let sid_rev = "80$round"
+            let sr = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_tool_call(sid_sub, "solve_submit", sub_ok))?)?
+            assert !mcp_test_is_tool_error(sr)
+            let rr = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_tool_call(sid_rev, "solve_review", r#"{"card_id":"blind-1","reviewer":"rev-b","accept":false}"#))?)?
+            assert !mcp_test_is_tool_error(rr)
+            if round == 6 {
+                let .Some(r2_sc) = rr.get_view("structuredContent") else { assert false; return }
+                assert r2_sc.get_view("status") is .Some(ds) && ds.as_str() == .Some("disputed")
+            }
+        }
 
         // Dispute requires dispute=true + non-empty discriminating_test + independent arbiter
         let bad_arb = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_tool_call("11", "solve_dispute", r#"{"card_id":"blind-1","arbiter":"dev-a","discriminating_test":"test_x","dispute":true}"#))?)?
@@ -294,7 +295,12 @@ test "MCP enforces InvalidScope, Blind plan approval gate, and Dispute to Arbitr
         let ok_disp = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_tool_call("12", "solve_dispute", r#"{"card_id":"blind-1","arbiter":"arb-c","discriminating_test":"boundary_check","dispute":true}"#))?)?
         assert !mcp_test_is_tool_error(ok_disp)
 
-        let ok_arb = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_tool_call("13", "solve_arbitrate", r#"{"card_id":"blind-1","arbiter":"arb-c","accept":true}"#))?)?
+        // Blind arbitration accept MUST fail PlanNotApproved when edge_cases_checked is omitted or false
+        let bad_edge_arb = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_tool_call("121", "solve_arbitrate", r#"{"card_id":"blind-1","arbiter":"arb-c","accept":true}"#))?)?
+        assert mcp_test_is_tool_error(bad_edge_arb)
+        assert mcp_test_first_text(bad_edge_arb).contains("PlanNotApproved")
+
+        let ok_arb = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_tool_call("13", "solve_arbitrate", r#"{"card_id":"blind-1","arbiter":"arb-c","accept":true,"edge_cases_checked":true}"#))?)?
         assert !mcp_test_is_tool_error(ok_arb)
         let .Some(arb_sc) = ok_arb.get_view("structuredContent") else { assert false; return }
         assert arb_sc.get_view("status") is .Some(ast) && ast.as_str() == .Some("accepted")
@@ -425,7 +431,7 @@ test "MCP persists full SolveCard state across McpHub close/reopen, Blind edge-c
             let s = new_mcp_session()?
             let c = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("1", "solve_create", r#"{"card_id":"blind-reopen","goal":"Reopen blind","mode":"blind","scope":["src/budget.txt"]}"#))?)?
             assert !mcp_test_is_tool_error(c)
-            let p1 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("2", "solve_plan", r#"{"card_id":"blind-reopen","agent":"planner-a","hash":"h1","edge_cases":"zero calls"}"#))?)?
+            let p1 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("2", "solve_plan", r#"{"card_id":"blind-reopen","agent":"planner-a","hash":"h1","plan_text":"Plan A full body","edge_cases":"zero calls"}"#))?)?
             assert !mcp_test_is_tool_error(p1)
         }
         {
@@ -433,7 +439,7 @@ test "MCP persists full SolveCard state across McpHub close/reopen, Blind edge-c
             let hub = McpHub.open(db_path, fx.repo_dir)?
             defer McpHub.close(move hub)
             let s = new_mcp_session()?
-            let p2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("3", "solve_plan", r#"{"card_id":"blind-reopen","agent":"planner-b","hash":"h2","edge_cases":"u64 max"}"#))?)?
+            let p2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("3", "solve_plan", r#"{"card_id":"blind-reopen","agent":"planner-b","hash":"h2","plan_text":"Plan B full body","edge_cases":"u64 max"}"#))?)?
             assert !mcp_test_is_tool_error(p2)
             let .Some(sc) = p2.get_view("structuredContent") else { assert false; return }
             assert sc.get_view("status") is .Some(st) && st.as_str() == .Some("plan_ready")
@@ -493,16 +499,20 @@ test "MCP persists full SolveCard state across McpHub close/reopen, Blind edge-c
             assert sc.get_view("status") is .Some(st) && st.as_str() == .Some("rework_requested")
         }
         {
-            // Reopen in rework_requested -> reworks=1 must survive so 2nd reject enters disputed (not rework_requested!)
+            // Reopen in rework_requested -> reworks=1..5 must survive so 6th reject enters disputed
             let hub = McpHub.open(db_path, fx.repo_dir)?
             defer McpHub.close(move hub)
             let s = new_mcp_session()?
-            let s2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("13", "solve_submit", r#"{"card_id":"norm-reopen","author":"dev-a","summary":"Sub 2","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#))?)?
-            assert !mcp_test_is_tool_error(s2)
-            let r2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("14", "solve_review", r#"{"card_id":"norm-reopen","reviewer":"rev-b","accept":false}"#))?)?
-            assert !mcp_test_is_tool_error(r2)
-            let .Some(sc) = r2.get_view("structuredContent") else { assert false; return }
-            assert sc.get_view("status") is .Some(st) && st.as_str() == .Some("disputed")
+            for r in 2..=6u64 {
+                let s_sub = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("13$r", "solve_submit", r#"{"card_id":"norm-reopen","author":"dev-a","summary":"Sub $r","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#))?)?
+                assert !mcp_test_is_tool_error(s_sub)
+                let s_rev = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("14$r", "solve_review", r#"{"card_id":"norm-reopen","reviewer":"rev-b","accept":false}"#))?)?
+                assert !mcp_test_is_tool_error(s_rev)
+                if r == 6 {
+                    let .Some(sc) = s_rev.get_view("structuredContent") else { assert false; return }
+                    assert sc.get_view("status") is .Some(st) && st.as_str() == .Some("disputed")
+                }
+            }
         }
         {
             // Reopen in disputed -> original reviewer rev-b MUST be blocked from self-arbitrating!
@@ -590,34 +600,38 @@ test "MCP ExactSolo exact_pass, duplicate output_hash rejection, 3rd-submit Budg
             let .Some(f2_sc) = f2.get_view("structuredContent") else { assert false; return }
             assert f2_sc.get_view("status") is .Some(st2) && st2.as_str() == .Some("rejected")
 
-            // 3. ExactSolo 2 distinct failed submissions -> 3rd submit fails TurnLimit and persists budget_halted
-            let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("6", "solve_create", r#"{"card_id":"ex-halt","goal":"Halt on 3rd","mode":"exact_solo","scope":["src/budget.txt"],"all_checks_exact":true}"#))?)?
-            let h1 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("7", "solve_submit", r#"{"card_id":"ex-halt","author":"solo-1","exact_pass":false,"output_hash":"err-1","summary":"Try 1","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#))?)?
-            assert !mcp_test_is_tool_error(h1)
-            let h2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("8", "solve_submit", r#"{"card_id":"ex-halt","author":"solo-1","exact_pass":false,"output_hash":"err-2","summary":"Try 2","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#))?)?
-            assert !mcp_test_is_tool_error(h2)
-            let h3 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("9", "solve_submit", r#"{"card_id":"ex-halt","author":"solo-1","exact_pass":false,"output_hash":"err-3","summary":"Try 3","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#))?)?
-            assert mcp_test_is_tool_error(h3)
-            assert mcp_test_first_text(h3).contains("TurnLimit")
+            // 3. ExactSolo 4 distinct failed submissions -> 5th submit fails TurnLimit and persists budget_halted
+            let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("6", "solve_create", r#"{"card_id":"ex-halt","goal":"Halt on 5th","mode":"exact_solo","scope":["src/budget.txt"],"all_checks_exact":true}"#))?)?
+            for idx in 1..=4u64 {
+                let hi = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("7$idx", "solve_submit", "{\"card_id\":\"ex-halt\",\"author\":\"solo-1\",\"exact_pass\":false,\"output_hash\":\"err-$idx\",\"summary\":\"Try $idx\",\"citations\":[{\"path\":\"src/budget.txt\",\"start_line\":9,\"end_line\":12,\"quote\":\"if calls_used >= max_calls:\"}]}"))?)?
+                assert !mcp_test_is_tool_error(hi)
+            }
+            let h5 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("9", "solve_submit", r#"{"card_id":"ex-halt","author":"solo-1","exact_pass":false,"output_hash":"err-5","summary":"Try 5","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#))?)?
+            assert mcp_test_is_tool_error(h5)
+            assert mcp_test_first_text(h5).contains("TurnLimit")
 
-            // 4. InvalidCitation consumes card.turns across reopen and halts ExactSolo at max_turns=2
+            // 4. InvalidCitation consumes card.turns across reopen and halts ExactSolo at max_turns=4
             let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("10", "solve_create", r#"{"card_id":"ex-cite","goal":"Bad cites","mode":"exact_solo","scope":["src/budget.txt"],"all_checks_exact":true}"#))?)?
-            let b1 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("11", "solve_submit", r#"{"card_id":"ex-cite","author":"solo-1","exact_pass":true,"summary":"Bad 1","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"NO_SUCH_LINE_1"}]}"#))?)?
-            assert mcp_test_is_tool_error(b1)
-            assert mcp_test_first_text(b1).contains("InvalidCitation")
+            for idx in 1..=2u64 {
+                let bi = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("11$idx", "solve_submit", "{\"card_id\":\"ex-cite\",\"author\":\"solo-1\",\"exact_pass\":true,\"summary\":\"Bad $idx\",\"citations\":[{\"path\":\"src/budget.txt\",\"start_line\":9,\"end_line\":12,\"quote\":\"NO_SUCH_LINE_$idx\"}]}"))?)?
+                assert mcp_test_is_tool_error(bi)
+                assert mcp_test_first_text(bi).contains("InvalidCitation")
+            }
         }
         {
             let hub = McpHub.open(db_path, fx.repo_dir)?
             defer McpHub.close(move hub)
             let s = new_mcp_session()?
-            let b2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("12", "solve_submit", r#"{"card_id":"ex-cite","author":"solo-1","exact_pass":true,"summary":"Bad 2","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"NO_SUCH_LINE_2"}]}"#))?)?
-            assert mcp_test_is_tool_error(b2)
-            assert mcp_test_first_text(b2).contains("InvalidCitation")
+            for idx in 3..=4u64 {
+                let bi = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("12$idx", "solve_submit", "{\"card_id\":\"ex-cite\",\"author\":\"solo-1\",\"exact_pass\":true,\"summary\":\"Bad $idx\",\"citations\":[{\"path\":\"src/budget.txt\",\"start_line\":9,\"end_line\":12,\"quote\":\"NO_SUCH_LINE_$idx\"}]}"))?)?
+                assert mcp_test_is_tool_error(bi)
+                assert mcp_test_first_text(bi).contains("InvalidCitation")
+            }
 
-            // Turn 3 (even with a valid citation) MUST hit TurnLimit and halt the card
-            let b3 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("13", "solve_submit", r#"{"card_id":"ex-cite","author":"solo-1","exact_pass":true,"summary":"Too late","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#))?)?
-            assert mcp_test_is_tool_error(b3)
-            assert mcp_test_first_text(b3).contains("TurnLimit")
+            // Turn 5 (even with a valid citation) MUST hit TurnLimit and halt the card
+            let b5 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("13", "solve_submit", r#"{"card_id":"ex-cite","author":"solo-1","exact_pass":true,"summary":"Too late","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#))?)?
+            assert mcp_test_is_tool_error(b5)
+            assert mcp_test_first_text(b5).contains("TurnLimit")
         }
 
         // Verify durable SQLite statuses for all four ExactSolo cards
@@ -986,14 +1000,14 @@ test "MCP initialize instructions, prompts/list + prompts/get, resources/list + 
         let hub = McpHub.open(db_path, repo_dir)?
         defer McpHub.close(move hub)
 
-        // 1. initialize returns rich instructions mentioning HEAD and solve_submit, plus version 0.4.1
+        // 1. initialize returns rich instructions mentioning HEAD and solve_submit, plus version 0.5.0
         let s = new_mcp_session()?
         let init_resp = mcp_test_send_one(mut hub, mut s, mcp_test_init_msg("1", "2025-11-25"))?
         let init_val = mcp_test_result_val(init_resp)?
         let .Some(instr) = init_val.get_view("instructions") else { assert false; return }
         let instr_txt = instr.as_str() ?? ""
         assert !instr_txt.is_empty() && instr_txt.contains("HEAD") && instr_txt.contains("solve_submit")
-        assert init_val.get_view("serverInfo") is .Some(si) && si.get_view("version") is .Some(ver) && ver.as_str() == .Some("0.4.1")
+        assert init_val.get_view("serverInfo") is .Some(si) && si.get_view("version") is .Some(ver) && ver.as_str() == .Some("0.5.0")
         assert init_val.get_view("capabilities") is .Some(caps)
             && caps.get_view("prompts") is .Some(_)
             && caps.get_view("resources") is .Some(_)
@@ -1098,5 +1112,125 @@ test "read_env_budget_policy validates defaults, valid overrides, bounds, and fa
             std.sys.Env.Test.set("AI_ROOM_MAX_COST_MICRO_USD", bad)
             assert read_env_budget_policy() is .Err(_)
         }
+    }
+}
+
+test "MCP v0.5.0: true blind isolation, 32-file scope, optional citations, empty-quote block, stale recovery, and v4 snapshot hydration" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_mcp_v050_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        set_repo_head(fx.repo_dir, fx.commit1_oid)?
+        let db_path = std.path.join(tmp.path(), "v050.db")
+
+        {
+            let hub = McpHub.open(db_path, fx.repo_dir)?
+            defer McpHub.close(move hub)
+            let s = new_mcp_session()?
+
+            // 1. True Blind Isolation: Plan A hash, body, and edge_cases stay masked in room_status until Plan B arrives
+            let mk_b = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("1", "solve_create", r#"{"card_id":"blind-iso","goal":"Isolated plans","mode":"blind","scope":["src/budget.txt"]}"#))?)?
+            assert !mcp_test_is_tool_error(mk_b)
+
+            // Blank plan_text rejected
+            let blank_p = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("2", "solve_plan", r#"{"card_id":"blind-iso","agent":"claude","hash":"secret-h1","plan_text":"   ","edge_cases":"zero"}"#))?)?
+            assert mcp_test_is_tool_error(blank_p) && mcp_test_first_text(blank_p).contains("InvalidInput")
+
+            // Oversized plan_text (> 32_768 bytes) rejected
+            let big_buf = std.bytes.Bytes.with_capacity(32_800)
+            for _i in 0..32_769u64 { big_buf.push_byte('p') }
+            let big_plan = std.bytes.Bytes.into_str_lossy(move big_buf)
+            let over_p = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("21", "solve_plan", "{\"card_id\":\"blind-iso\",\"agent\":\"claude\",\"hash\":\"secret-h1\",\"plan_text\":\"$big_plan\",\"edge_cases\":\"zero\"}"))?)?
+            assert mcp_test_is_tool_error(over_p) && mcp_test_first_text(over_p).contains("InvalidInput")
+
+            // Plan A submitted -> room_status masks hash, body, and edge_cases!
+            let pa = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("3", "solve_plan", r#"{"card_id":"blind-iso","agent":"claude","hash":"secret-hash-a","plan_text":"SECRET_DESIGN_ALPHA_BODY","edge_cases":"SECRET_EDGE_ALPHA"}"#))?)?
+            assert !mcp_test_is_tool_error(pa)
+
+            let st_masked = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("4", "room_status", "{}"))?)?
+            let masked_raw = std.json.encode(st_masked)
+            assert !masked_raw.contains("secret-hash-a")
+            assert !masked_raw.contains("SECRET_DESIGN_ALPHA_BODY")
+            assert !masked_raw.contains("SECRET_EDGE_ALPHA")
+            let .Some(ms_sc) = st_masked.get_view("structuredContent") else { assert false; return }
+            let .Some(ms_cards) = ms_sc.get_view("cards") else { assert false; return }
+            let .Some(c0) = ms_cards.at_view(0) else { assert false; return }
+            assert c0.get_view("plan_a_submitted") is .Some(v) && v.as_bool() == .Some(true)
+            assert c0.get_view("plan_b_submitted") is .Some(v) && v.as_bool() == .Some(false)
+            assert c0.get_view("plan_a_agent") is .Some(v) && v.as_str() == .Some("claude")
+            assert c0.get_view("plan_a_hash") is .Some(v) && v.as_str() == .Some("")
+            assert c0.get_view("plan_a_body") is .Some(v) && v.as_str() == .Some("")
+            assert c0.get_view("plan_a_edge_cases") is .Some(v) && v.as_str() == .Some("")
+
+            // Plan B arrives -> status=plan_ready -> BOTH plans revealed in full!
+            let pb = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("5", "solve_plan", r#"{"card_id":"blind-iso","agent":"codex","hash":"secret-hash-b","plan_text":"SECRET_DESIGN_BETA_BODY","edge_cases":"SECRET_EDGE_BETA"}"#))?)?
+            assert !mcp_test_is_tool_error(pb)
+
+            let st_rev = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("6", "room_status", "{}"))?)?
+            let rev_raw = std.json.encode(st_rev)
+            assert rev_raw.contains("secret-hash-a") && rev_raw.contains("SECRET_DESIGN_ALPHA_BODY") && rev_raw.contains("SECRET_EDGE_ALPHA")
+            assert rev_raw.contains("secret-hash-b") && rev_raw.contains("SECRET_DESIGN_BETA_BODY") && rev_raw.contains("SECRET_EDGE_BETA")
+
+            // 2. Scope 32 files passes, 33 files fails InvalidScope
+            let s32_items: Vec<str> = []
+            let s33_items: Vec<str> = []
+            for i in 0..33u64 {
+                let item = "\"src/f_$i.blood\""
+                if i < 32 { s32_items.push(item.clone()) }
+                s33_items.push(item)
+            }
+            let ok32 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("7", "solve_create", "{\"card_id\":\"scope-32\",\"goal\":\"32 files\",\"mode\":\"normal\",\"scope\":[${std.text.join(s32_items, ",")}]}") )?)?
+            assert !mcp_test_is_tool_error(ok32)
+            let bad33 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("8", "solve_create", "{\"card_id\":\"scope-33\",\"goal\":\"33 files\",\"mode\":\"normal\",\"scope\":[${std.text.join(s33_items, ",")}]}") )?)?
+            assert mcp_test_is_tool_error(bad33) && mcp_test_first_text(bad33).contains("InvalidScope")
+
+            // 3. Optional citations (omitted and empty []) succeed; empty-quote citation is rejected
+            let sub_empty_q = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("9", "solve_submit", r#"{"card_id":"scope-32","author":"claude","summary":"Empty quote bypass attempt","citations":[{"path":"src/budget.txt","start_line":1,"end_line":1,"quote":""}]}"#))?)?
+            assert mcp_test_is_tool_error(sub_empty_q) && mcp_test_first_text(sub_empty_q).contains("InvalidCitation")
+
+            let sub_ws_q = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("10", "solve_submit", r#"{"card_id":"scope-32","author":"claude","summary":"Whitespace quote bypass","citations":[{"path":"src/budget.txt","start_line":1,"end_line":1,"quote":"   "}]}"#))?)?
+            assert mcp_test_is_tool_error(sub_ws_q) && mcp_test_first_text(sub_ws_q).contains("InvalidCitation")
+
+            let sub_nocite = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("11", "solve_submit", r#"{"card_id":"scope-32","author":"claude","summary":"Clean diff review without line citations"}"#))?)?
+            assert !mcp_test_is_tool_error(sub_nocite)
+            let .Some(nc_sc) = sub_nocite.get_view("structuredContent") else { assert false; return }
+            assert nc_sc.get_view("verified_citations") is .Some(vc) && vc.as_u64() == .Some(0)
+
+            let acc_nocite = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("12", "solve_review", r#"{"card_id":"scope-32","reviewer":"cursor","accept":true}"#))?)?
+            assert !mcp_test_is_tool_error(acc_nocite)
+            let .Some(anc_sc) = acc_nocite.get_view("structuredContent") else { assert false; return }
+            assert anc_sc.get_view("status") is .Some(st) && st.as_str() == .Some("accepted")
+
+            // 4. StaleBlocked -> Resubmit recovery over MCP (against new HEAD) -> Accepted!
+            let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("13", "solve_create", r#"{"card_id":"stale-rec","goal":"Recover stale card","mode":"normal","scope":["src/budget.txt"]}"#))?)?
+            let s_c1 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("14", "solve_submit", r#"{"card_id":"stale-rec","author":"claude","summary":"At commit 1","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#))?)?
+            assert !mcp_test_is_tool_error(s_c1)
+            set_repo_head(fx.repo_dir, fx.commit2_oid)?
+            let hit_stale = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("15", "solve_review", r#"{"card_id":"stale-rec","reviewer":"cursor","accept":true}"#))?)?
+            assert mcp_test_is_tool_error(hit_stale) && mcp_test_first_text(hit_stale).contains("RevisionStale")
+
+            // Resubmit cleanly with empty citations against commit 2 -> recovers from stale to submitted!
+            let s_c2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("16", "solve_submit", r#"{"card_id":"stale-rec","author":"claude","summary":"Rebased onto commit 2","citations":[]}"#))?)?
+            assert !mcp_test_is_tool_error(s_c2)
+            let .Some(sc2) = s_c2.get_view("structuredContent") else { assert false; return }
+            assert sc2.get_view("status") is .Some(st2) && st2.as_str() == .Some("submitted")
+        }
+        // Reopen hub -> recovered card stays submitted (not stale!) and accepts cleanly!
+        {
+            let hub = McpHub.open(db_path, fx.repo_dir)?
+            defer McpHub.close(move hub)
+            let s = new_mcp_session()?
+            let acc_c2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("17", "solve_review", r#"{"card_id":"stale-rec","reviewer":"cursor","accept":true}"#))?)?
+            assert !mcp_test_is_tool_error(acc_c2)
+            let .Some(ac2_sc) = acc_c2.get_view("structuredContent") else { assert false; return }
+            assert ac2_sc.get_view("status") is .Some(st3) && st3.as_str() == .Some("accepted")
+        }
+
+        // 5. Legacy v3/v4 SolveCardStateSnapshot JSON (without plan_*_body, max_reworks, max_submissions) hydrates cleanly
+        let legacy_json = r#"{"mode":"blind","status":"plan_ready","scope":["src/budget.txt"],"author":"","reviewer":"","arbiter":"","dispute":false,"discriminating_test":"","plan_a_agent":"pa","plan_a_hash":"ha","plan_b_agent":"pb","plan_b_hash":"hb","approved_plan_hash":"","submission_plan_hash":"","all_checks_exact":false,"revision_stale":false,"reworks":0,"submissions":0,"plan_a_edge_cases":"ea","plan_b_edge_cases":"eb","turns":0,"max_turns":6,"debate_rounds":0,"last_failed_output_hash":""}"#
+        let decoded = std.json.decode<SolveCardStateSnapshot>(legacy_json)?
+        let .Some(card) = snapshot_to_card(move decoded) else { assert false; return }
+        assert card.plan_a_body == "" && card.plan_b_body == ""
+        assert card.max_reworks == 5 && card.max_submissions == 6 && card.max_turns == 6
     }
 }

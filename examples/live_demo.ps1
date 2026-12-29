@@ -38,9 +38,11 @@ foreach ($candidate in $files) {
     } catch { continue } # Binary, invalid UTF-8 or unreadable; try another tracked file.
 }
 if (-not $path) { throw 'No unleased nonempty HEAD-tracked UTF-8 text file with a valid scope path; try again when a lease expires.' }
-# The empty quote is a valid HEAD-verified line citation for complex first lines.
+# A plain first-line word produces a verbatim HEAD citation; otherwise omit citations (empty quotes are forbidden).
 $quote = ''
 if ($line -match '^\s*1 \| ([A-Za-z0-9_]+)') { $quote = $Matches[1] }
+[object[]]$citations = @()
+if ($quote) { $citations = @(@{ path = $path; start_line = 1; end_line = 1; quote = $quote }) }
 $id = '{0}-{1}' -f [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(), $PID
 $fix = "demo-fix-$id"
 $blind = "demo-blind-$id"
@@ -50,15 +52,23 @@ Step 'Review card opened' solve_create @{ card_id = $fix; goal = 'Demonstrate ve
 Step 'Claude acquired file lease' lease_acquire @{ card_id = $fix; path = $path; agent = 'claude'; ttl_ms = 120000 }
 Step 'Verified revision submitted (budget charged)' solve_submit @{
     card_id = $fix; author = 'claude'; summary = 'Read the tracked source at HEAD and documented its first line for review; no repository files were changed.'
-    citations = @(@{ path = $path; start_line = 1; end_line = 1; quote = $quote })
+    citations = $citations
     model = 'demo-claude'; input_tokens = 1200; output_tokens = 350; cost_micro_usd = 4200
 }
 Step 'Handoff posted' room_post @{ author = 'claude'; to_agent = 'cursor'; kind = 'handoff'; card_id = $fix; body = '@cursor Please independently review the HEAD-verified citation.' }
 Step 'Cursor accepted revision' solve_review @{ card_id = $fix; reviewer = 'cursor'; accept = $true; edge_cases_checked = $true }
 Step 'Claude released file lease' lease_release @{ path = $path; agent = 'claude' }
 Step 'Blind card opened' solve_create @{ card_id = $blind; goal = 'Compare independent approaches to the tracked file'; mode = 'blind'; scope = @($path) }
-Step 'Claude proposed a blind plan' solve_plan @{ card_id = $blind; agent = 'claude'; hash = "claude-$id"; edge_cases = 'Empty and short files; validate HEAD line bounds' }
-Step 'Codex proposed an independent blind plan' solve_plan @{ card_id = $blind; agent = 'codex'; hash = "codex-$id"; edge_cases = 'Unusual filenames and binary blobs; avoid unverified citations' }
+Step 'Claude proposed a blind plan' solve_plan @{
+    card_id = $blind; agent = 'claude'; hash = "claude-$id"
+    plan_text = "1. Validate HEAD line bounds before reading.`n2. Verify non-empty verbatim quotes against the tracked blob.`n3. Add regression tests for empty and single-line files."
+    edge_cases = 'Empty and short files; validate HEAD line bounds'
+}
+Step 'Codex proposed an independent blind plan' solve_plan @{
+    card_id = $blind; agent = 'codex'; hash = "codex-$id"
+    plan_text = "1. Reject binary and non-UTF-8 blobs up front.`n2. Anchor diff review cleanly when citations are omitted.`n3. Guard unusual paths against traversal and NUL bytes."
+    edge_cases = 'Unusual filenames and binary blobs; avoid unverified citations'
+}
 Step 'Cursor holds a live 120-second lease' lease_acquire @{ card_id = $blind; path = $path; agent = 'cursor'; ttl_ms = 120000 }
 Step 'Chaos simulation passed' room_simulate @{ seed = 42; steps = 60 }
 Write-Host "Demo ready: open http://127.0.0.1:8300/ (or your server port) and click Approve Plan on $blind."

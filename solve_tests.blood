@@ -11,27 +11,47 @@ priv fn solve_card(mode: SolveMode) -> SolveCard {
     new_solve_card(mode, ["src/budget.txt"], mode == .ExactSolo) ?? SolveCard { mode, status: .Open, scope: [] }
 }
 
-test "solve scope rejects traversal, wildcards, duplicates, and absolute paths" {
+priv fn compact_solve_card(mode: SolveMode) -> SolveCard {
+    let card = solve_card(mode)
+    card.max_reworks = 1
+    card.max_submissions = 2
+    card.max_turns = if mode == .ExactSolo { 2 } else { 6 }
+    card
+}
+
+test "solve scope rejects traversal, wildcards, duplicates, absolute paths, and > 32 files while accepting 32 files" {
+    let too_many: Vec<str> = []
+    for i in 0..33u64 {
+        too_many.push("src/file_$i.blood")
+    }
+    let max_ok: Vec<str> = []
+    for i in 0..32u64 {
+        max_ok.push("src/file_$i.blood")
+    }
     let bad: Vec<Vec<str>> = [[], [".."], ["src/../key"], ["/etc/passwd"], ["C:/foo"],
-        ["foo*"], ["foo?"], ["a\\b"], ["a", "a"], ["a\0b"], ["a", "b", "c", "d", "e"]]
+        ["foo*"], ["foo?"], ["a\\b"], ["a", "a"], ["a\0b"], too_many]
     for scope in bad { assert (try validate_solve_scope(scope.view_of())) is .Err(.InvalidScope) }
     assert (try validate_solve_scope(["src/a", "src/b"])) is .Ok(())
+    assert (try validate_solve_scope(max_ok.view_of())) is .Ok(())
 }
 
 test "normal rework is bounded and arbitration requires explicit falsifiable dispute" {
     let card = solve_card(.Normal)
+    assert card.max_reworks == 5 && card.max_submissions == 6 && card.max_turns == 12
     let ledger = BudgetLedger {}
-    let p = solve_policy(6)
+    let p = solve_policy(12)
     card.apply(.Dispatch { input_tokens: 1, output_tokens: 1, cost_micro_usd: 1 }, p, mut ledger)?
+    for round in 1..=5u8 {
+        card.apply(.Submit { author: "a", plan_hash: "", exact_pass: false, output_hash: "" }, p, mut ledger)?
+        assert (try card.apply(.BeginReview { reviewer: "a" }, p, mut ledger)) is .Err(.SelfReview)
+        card.apply(.BeginReview { reviewer: "r" }, p, mut ledger)?
+        card.apply(.Review { reviewer: "r", accept: false }, p, mut ledger)?
+        assert card.status == .ReworkRequested && card.reworks == round
+    }
     card.apply(.Submit { author: "a", plan_hash: "", exact_pass: false, output_hash: "" }, p, mut ledger)?
-    assert (try card.apply(.BeginReview { reviewer: "a" }, p, mut ledger)) is .Err(.SelfReview)
     card.apply(.BeginReview { reviewer: "r" }, p, mut ledger)?
     card.apply(.Review { reviewer: "r", accept: false }, p, mut ledger)?
-    assert card.status == .ReworkRequested && card.reworks == 1
-    card.apply(.Submit { author: "a", plan_hash: "", exact_pass: false, output_hash: "" }, p, mut ledger)?
-    card.apply(.BeginReview { reviewer: "r" }, p, mut ledger)?
-    card.apply(.Review { reviewer: "r", accept: false }, p, mut ledger)?
-    assert card.status == .Disputed
+    assert card.status == .Disputed && card.reworks == 5
     assert (try card.apply(.Dispute { arbiter: "a", discriminating_test: "counterexample", dispute: true }, p, mut ledger)) is .Err(.InvalidArbiter)
     assert (try card.apply(.Dispute { arbiter: "arb", discriminating_test: "", dispute: true }, p, mut ledger)) is .Err(.InvalidArbiter)
     assert (try card.apply(.Dispute { arbiter: "arb", discriminating_test: "counterexample", dispute: false }, p, mut ledger)) is .Err(.InvalidArbiter)
@@ -48,9 +68,24 @@ test "blind plan approval, exact-solo check and bounded debate" {
     let blind = solve_card(.Blind)
     assert (try blind.apply(.Submit { author: "a", plan_hash: "h", exact_pass: true, output_hash: "" }, p, mut ledger)) is .Err(.InvalidTransition)
     assert (try blind.apply(.Dispatch { input_tokens: 0, output_tokens: 0, cost_micro_usd: 0 }, p, mut ledger)) is .Err(.PlanNotApproved)
-    blind.apply(.Plan { agent: "a", hash: "h1", edge_cases: "empty input" }, p, mut ledger)?
-    blind.apply(.Plan { agent: "b", hash: "h2", edge_cases: "boundary" }, p, mut ledger)?
+    // Blank, NUL-containing, or > 32_768-byte plan_text must fail InvalidTransition; 32_768 bytes passes
+    assert (try blind.apply(.Plan { agent: "a", hash: "h1", plan_text: "   ", edge_cases: "empty input" }, p, mut ledger)) is .Err(.InvalidTransition)
+    assert (try blind.apply(.Plan { agent: "a", hash: "h1", plan_text: "plan\0body", edge_cases: "empty input" }, p, mut ledger)) is .Err(.InvalidTransition)
+    let over_buf = std.bytes.Bytes.with_capacity(MAX_PLAN_TEXT_BYTES + 1)
+    for _i in 0..(MAX_PLAN_TEXT_BYTES + 1) { over_buf.push_byte('x') }
+    let over_plan = std.bytes.Bytes.into_str_lossy(move over_buf)
+    assert (try blind.apply(.Plan { agent: "a", hash: "h1", plan_text: over_plan, edge_cases: "empty input" }, p, mut ledger)) is .Err(.InvalidTransition)
+    let exact_buf = std.bytes.Bytes.with_capacity(MAX_PLAN_TEXT_BYTES)
+    for _i in 0..MAX_PLAN_TEXT_BYTES { exact_buf.push_byte('y') }
+    let exact_plan = std.bytes.Bytes.into_str_lossy(move exact_buf)
+    let exact_blind = solve_card(.Blind)
+    exact_blind.apply(.Plan { agent: "a", hash: "h1", plan_text: exact_plan, edge_cases: "boundary" }, p, mut ledger)?
+    assert exact_blind.plan_a_body.len() == MAX_PLAN_TEXT_BYTES
+    blind.apply(.Plan { agent: "a", hash: "h1", plan_text: "Plan A: validate empty input first", edge_cases: "empty input" }, p, mut ledger)?
+    blind.apply(.Plan { agent: "b", hash: "h2", plan_text: "Plan B: cap boundary lengths", edge_cases: "boundary" }, p, mut ledger)?
     assert blind.status == .PlanReady
+    assert blind.plan_a_body == "Plan A: validate empty input first"
+    assert blind.plan_b_body == "Plan B: cap boundary lengths"
     blind.apply(.ApprovePlan { plan_hash: "h1" }, p, mut ledger)?
     blind.apply(.Dispatch { input_tokens: 0, output_tokens: 0, cost_micro_usd: 0 }, p, mut ledger)?
     assert (try blind.apply(.Submit { author: "a", plan_hash: "h2", exact_pass: true, output_hash: "" }, p, mut ledger)) is .Err(.PlanNotApproved)
@@ -59,6 +94,7 @@ test "blind plan approval, exact-solo check and bounded debate" {
     blind.apply(.Review { reviewer: "b", accept: true, edge_cases_checked: true }, p, mut ledger)?
     assert blind.status == .Accepted
     let solo = solve_card(.ExactSolo)
+    assert solo.max_submissions == 4 && solo.max_turns == 4
     solo.apply(.Dispatch { input_tokens: 1, output_tokens: 1, cost_micro_usd: 1 }, p, mut ledger)?
     solo.apply(.Submit { author: "a", plan_hash: "", exact_pass: false, output_hash: "fail" }, p, mut ledger)?
     solo.apply(.Submit { author: "a", plan_hash: "", exact_pass: false, output_hash: "fail" }, p, mut ledger)?
@@ -156,7 +192,7 @@ test "deterministic clock handles lease expiry, timeout, and cancellation" {
         let cancelled = solve_card(.Blind)
         cancelled.apply(.Cancel, p, mut ledger)?
         assert cancelled.status == .Cancelled
-        assert (try cancelled.apply(.Plan { agent: "a", hash: "h", edge_cases: "edge" }, p, mut ledger)) is .Err(.TerminalState)
+        assert (try cancelled.apply(.Plan { agent: "a", hash: "h", plan_text: "plan body", edge_cases: "edge" }, p, mut ledger)) is .Err(.TerminalState)
     }
 }
 
@@ -199,24 +235,75 @@ test "fresh reviewed revision is accepted and persisted" {
     }
 }
 
-test "blind double rejection reaches arbitration" {
+test "blind rejection ceiling reaches arbitration and enforces edge_cases_checked on accept" {
     let card = solve_card(.Blind)
     let ledger = BudgetLedger {}
-    let p = solve_policy(6)
-    card.apply(.Plan { agent: "planner-a", hash: "first", edge_cases: "empty" }, p, mut ledger)?
-    card.apply(.Plan { agent: "planner-b", hash: "second", edge_cases: "boundary" }, p, mut ledger)?
+    let p = solve_policy(12)
+    card.apply(.Plan { agent: "planner-a", hash: "first", plan_text: "Plan A details", edge_cases: "empty" }, p, mut ledger)?
+    card.apply(.Plan { agent: "planner-b", hash: "second", plan_text: "Plan B details", edge_cases: "boundary" }, p, mut ledger)?
     card.apply(.ApprovePlan { plan_hash: "first" }, p, mut ledger)?
-    for _round in 0..2 {
+    for _round in 0..6 {
         card.apply(.Submit { author: "author", plan_hash: "first", exact_pass: false, output_hash: "" }, p, mut ledger)?
         card.apply(.BeginReview { reviewer: "reviewer" }, p, mut ledger)?
         card.apply(.Review { reviewer: "reviewer", accept: false }, p, mut ledger)?
     }
-    assert card.status == .Disputed && card.reworks == 1
+    assert card.status == .Disputed && card.reworks == 5
     assert (try card.apply(.Dispute { arbiter: "author", discriminating_test: "edge case", dispute: true }, p, mut ledger)) is .Err(.InvalidArbiter)
     card.apply(.Dispute { arbiter: "arbiter", discriminating_test: "edge case", dispute: true }, p, mut ledger)?
     assert card.status == .InArbitration
-    card.apply(.Arbitrate { arbiter: "arbiter", accept: true }, p, mut ledger)?
+    // Blind arbitration accept MUST require edge_cases_checked == true
+    assert (try card.apply(.Arbitrate { arbiter: "arbiter", accept: true, edge_cases_checked: false }, p, mut ledger)) is .Err(.PlanNotApproved)
+    assert card.status == .InArbitration
+    card.apply(.Arbitrate { arbiter: "arbiter", accept: true, edge_cases_checked: true }, p, mut ledger)?
     assert card.status == .Accepted
+}
+
+test "StaleBlocked recovers via Resubmit in normal, blind, and exact_solo modes" {
+    let p = solve_policy(12)
+    let ledger = BudgetLedger {}
+
+    // 1. Normal mode stale recovery
+    let norm = solve_card(.Normal)
+    norm.apply(.Submit { author: "dev", plan_hash: "", exact_pass: false, output_hash: "" }, p, mut ledger)?
+    norm.apply(.BeginReview { reviewer: "rev" }, p, mut ledger)?
+    norm.apply(.MarkStale, p, mut ledger)?
+    assert norm.status == .StaleBlocked && norm.revision_stale
+    norm.apply(.Dispatch { input_tokens: 1, output_tokens: 1, cost_micro_usd: 1 }, p, mut ledger)?
+    norm.apply(.Submit { author: "dev", plan_hash: "", exact_pass: false, output_hash: "" }, p, mut ledger)?
+    assert norm.status == .Submitted && !norm.revision_stale && norm.reviewer.is_empty()
+    norm.apply(.BeginReview { reviewer: "rev" }, p, mut ledger)?
+    norm.apply(.Review { reviewer: "rev", accept: true }, p, mut ledger)?
+    assert norm.status == .Accepted
+
+    // 2. Blind mode: stale before approval stays blocked; stale after approval recovers with approved plan_hash
+    let blind_early = solve_card(.Blind)
+    blind_early.apply(.MarkStale, p, mut ledger)?
+    assert (try blind_early.apply(.Dispatch { input_tokens: 0, output_tokens: 0, cost_micro_usd: 0 }, p, mut ledger)) is .Err(.PlanNotApproved)
+    assert (try blind_early.apply(.Submit { author: "dev", plan_hash: "h1", exact_pass: false, output_hash: "" }, p, mut ledger)) is .Err(.PlanNotApproved)
+
+    let blind = solve_card(.Blind)
+    blind.apply(.Plan { agent: "pa", hash: "h1", plan_text: "Plan A", edge_cases: "e1" }, p, mut ledger)?
+    blind.apply(.Plan { agent: "pb", hash: "h2", plan_text: "Plan B", edge_cases: "e2" }, p, mut ledger)?
+    blind.apply(.ApprovePlan { plan_hash: "h1" }, p, mut ledger)?
+    blind.apply(.Submit { author: "dev", plan_hash: "h1", exact_pass: false, output_hash: "" }, p, mut ledger)?
+    blind.apply(.MarkStale, p, mut ledger)?
+    assert blind.status == .StaleBlocked && blind.revision_stale
+    blind.apply(.Dispatch { input_tokens: 0, output_tokens: 0, cost_micro_usd: 0 }, p, mut ledger)?
+    assert (try blind.apply(.Submit { author: "dev", plan_hash: "h2", exact_pass: false, output_hash: "" }, p, mut ledger)) is .Err(.PlanNotApproved)
+    blind.apply(.Submit { author: "dev", plan_hash: "h1", exact_pass: false, output_hash: "" }, p, mut ledger)?
+    assert blind.status == .Submitted && !blind.revision_stale
+    blind.apply(.BeginReview { reviewer: "rev" }, p, mut ledger)?
+    blind.apply(.Review { reviewer: "rev", accept: true, edge_cases_checked: true }, p, mut ledger)?
+    assert blind.status == .Accepted
+
+    // 3. ExactSolo stale recovery (both exact_pass=false rework and exact_pass=true accept)
+    let solo = solve_card(.ExactSolo)
+    solo.apply(.Submit { author: "solo", plan_hash: "", exact_pass: false, output_hash: "err1" }, p, mut ledger)?
+    solo.apply(.MarkStale, p, mut ledger)?
+    assert solo.status == .StaleBlocked && solo.revision_stale
+    solo.apply(.Dispatch { input_tokens: 1, output_tokens: 1, cost_micro_usd: 1 }, p, mut ledger)?
+    solo.apply(.Submit { author: "solo", plan_hash: "", exact_pass: true, output_hash: "ok" }, p, mut ledger)?
+    assert solo.status == .Accepted && !solo.revision_stale
 }
 
 test "solve store persists blind approval, budget, arbitration and debate acceptance" {
@@ -236,12 +323,12 @@ test "solve store persists blind approval, budget, arbitration and debate accept
             blob_oid: fixture.budget_blob_oid_c1,
         }]
 
-        let blind = solve_card(.Blind)
+        let blind = compact_solve_card(.Blind)
         let _ = solve_store_create(mut store, SolveStoreCreation {
             id: "blind", room_id: "room", goal: "review budget", base_commit_oid: fixture.commit1_oid.clone(),
         }, blind)?
-        blind.apply(.Plan { agent: "first", hash: "plan-a", edge_cases: "empty" }, p, mut ledger)?
-        blind.apply(.Plan { agent: "second", hash: "plan-b", edge_cases: "boundary" }, p, mut ledger)?
+        blind.apply(.Plan { agent: "first", hash: "plan-a", plan_text: "Plan A", edge_cases: "empty" }, p, mut ledger)?
+        blind.apply(.Plan { agent: "second", hash: "plan-b", plan_text: "Plan B", edge_cases: "boundary" }, p, mut ledger)?
         solve_store_approve_plan(mut store, "blind", mut blind, "plan-a", p, mut ledger)?
         let .Some(approved) = store.get_card("blind")? else { assert false; return }
         assert approved.status == "approved" && approved.plan_hash == "plan-a"
@@ -264,7 +351,8 @@ test "solve store persists blind approval, budget, arbitration and debate accept
         blind.apply(.BeginReview { reviewer: "reviewer" }, p, mut ledger)?
         blind.apply(.Review { reviewer: "reviewer", accept: false }, p, mut ledger)?
         blind.apply(.Dispute { arbiter: "arbiter", discriminating_test: "boundary", dispute: true }, p, mut ledger)?
-        solve_store_arbitrate_accept(mut store, fixture.repo_dir, "blind", mut blind, "arbiter", p, mut ledger)?
+        assert (try solve_store_arbitrate_accept(mut store, fixture.repo_dir, "blind", mut blind, "arbiter", false, p, mut ledger)) is .Err(.PlanNotApproved)
+        solve_store_arbitrate_accept(mut store, fixture.repo_dir, "blind", mut blind, "arbiter", true, p, mut ledger)?
         let .Some(accepted_blind) = store.get_card("blind")? else { assert false; return }
         assert accepted_blind.status == "accepted" && accepted_blind.plan_hash == "plan-a"
 

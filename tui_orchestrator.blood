@@ -27,8 +27,16 @@ pub struct CardUi {
     pub card: SolveCardRecord
     pub revision: Option<RevisionRecord>
     pub citations: Vec<CitationRecord>
+    pub plan_a_submitted: bool = false
+    pub plan_b_submitted: bool = false
+    pub plan_a_agent: str = ""
+    pub plan_b_agent: str = ""
     pub plan_a_hash: str = ""
     pub plan_b_hash: str = ""
+    pub plan_a_body: str = ""
+    pub plan_b_body: str = ""
+    pub plan_a_edge_cases: str = ""
+    pub plan_b_edge_cases: str = ""
 }
 
 pub struct RoomUiSnapshot {
@@ -94,17 +102,49 @@ pub fn load_room_ui(mut store: RoomStore) -> RoomUiSnapshot needs { std.sys.Fs, 
                 .Some(rev) => store.list_citations(rev.id)?
                 .None => []
             }
+            let plan_a_submitted = false
+            let plan_b_submitted = false
+            let plan_a_agent = ""
+            let plan_b_agent = ""
             let plan_a_hash = ""
             let plan_b_hash = ""
+            let plan_a_body = ""
+            let plan_b_body = ""
+            let plan_a_edge_cases = ""
+            let plan_b_edge_cases = ""
             if card.mode == "blind" {
                 if store.get_card_state(card.id)? is .Some(raw_state) {
                     if (try std.json.decode<SolveCardStateSnapshot>(raw_state)) is .Ok(snap) {
-                        plan_a_hash = snap.plan_a_hash
-                        plan_b_hash = snap.plan_b_hash
+                        plan_a_submitted = !snap.plan_a_agent.is_empty()
+                        plan_b_submitted = !snap.plan_b_agent.is_empty()
+                        plan_a_agent = snap.plan_a_agent
+                        plan_b_agent = snap.plan_b_agent
+                        if card.status != "blind_planning" {
+                            plan_a_hash = snap.plan_a_hash
+                            plan_b_hash = snap.plan_b_hash
+                            plan_a_body = snap.plan_a_body
+                            plan_b_body = snap.plan_b_body
+                            plan_a_edge_cases = snap.plan_a_edge_cases
+                            plan_b_edge_cases = snap.plan_b_edge_cases
+                        }
                     }
                 }
             }
-            cards.push(CardUi { card: card.clone(), revision, citations, plan_a_hash, plan_b_hash })
+            cards.push(CardUi {
+                card: card.clone(),
+                revision,
+                citations,
+                plan_a_submitted,
+                plan_b_submitted,
+                plan_a_agent,
+                plan_b_agent,
+                plan_a_hash,
+                plan_b_hash,
+                plan_a_body,
+                plan_b_body,
+                plan_a_edge_cases,
+                plan_b_edge_cases,
+            })
         }
         for lease in store.list_active_leases(room.id)? {
             leases.push(lease.clone())
@@ -624,6 +664,27 @@ priv fn draw_card_list(
     }
 }
 
+priv fn preview_plan_line(body: str, max_cols: u64) -> str {
+    let lines = std.text.lines(body)
+    let picked = ""
+    for line in lines {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            picked = trimmed
+            break
+        }
+    }
+    if picked.is_empty() || max_cols == 0 {
+        return ""
+    }
+    let safe = sanitize_terminal_label(picked)
+    if std.text.str_width(safe) <= max_cols {
+        safe
+    } else {
+        ui.tokens.fit(safe, max_cols, ui.tokens.Cut.Right)
+    }
+}
+
 priv fn draw_card_detail(
     s: OrchestratorState,
     mut v: tui.View<OrchestratorMsg>,
@@ -751,14 +812,53 @@ priv fn draw_card_detail(
         }
         used += 1
     }
-    if has_approve_pair && used < body_limit {
+    if item.card.status == "stale" && item.card.mode != "debate" && used < body_limit {
         v.rich(.{ width: .Fill }) { mut v =>
-            v.span("Plan A: ", tui.Style { foreground: th.quiet.foreground })
-            v.span(sanitize_terminal_label(item.plan_a_hash), tui.Style { foreground: th.accent.foreground, bold: true })
-            v.span("  Plan B: ", tui.Style { foreground: th.quiet.foreground })
-            v.span(sanitize_terminal_label(item.plan_b_hash), tui.Style { foreground: th.ok.foreground, bold: true })
+            v.span("Recovery: ", tui.Style { foreground: th.warn.foreground, bold: true })
+            v.span("Resubmit an updated revision via solve_submit to recover without canceling.", tui.Style { foreground: th.text.foreground })
         }
         used += 1
+    }
+    if item.card.mode == "blind" && item.card.status == "blind_planning" && used < body_limit {
+        let blind_msg = if item.plan_a_submitted {
+            "Plan A: submitted (${sanitize_terminal_label(item.plan_a_agent)}) — hidden until Plan B arrives"
+        } else {
+            "Awaiting independent Plan A and Plan B"
+        }
+        v.rich(.{ width: .Fill }) { mut v =>
+            v.span("Blind: ", tui.Style { foreground: th.quiet.foreground })
+            v.span(blind_msg, tui.Style { foreground: th.warn.foreground })
+        }
+        used += 1
+    }
+    let preview_cols: u64 = if width > 46u16 { (width - 42u16).to_u64() } else { 32u64 }
+    if item.card.mode == "blind" && item.card.status != "blind_planning" {
+        if !item.plan_a_hash.is_empty() && used < body_limit {
+            let a_who = if item.plan_a_agent.is_empty() { "" } else { " (${sanitize_terminal_label(item.plan_a_agent)})" }
+            v.rich(.{ width: .Fill }) { mut v =>
+                v.span("Plan A$a_who: ", tui.Style { foreground: th.quiet.foreground })
+                v.span(sanitize_terminal_label(item.plan_a_hash), tui.Style { foreground: th.accent.foreground, bold: true })
+            }
+            used += 1
+            let a_prev = preview_plan_line(item.plan_a_body, preview_cols)
+            if !a_prev.is_empty() && used < body_limit {
+                v.text_untrusted("  $a_prev", .{ width: .Fill, foreground: th.text.foreground })
+                used += 1
+            }
+        }
+        if !item.plan_b_hash.is_empty() && used < body_limit {
+            let b_who = if item.plan_b_agent.is_empty() { "" } else { " (${sanitize_terminal_label(item.plan_b_agent)})" }
+            v.rich(.{ width: .Fill }) { mut v =>
+                v.span("Plan B$b_who: ", tui.Style { foreground: th.quiet.foreground })
+                v.span(sanitize_terminal_label(item.plan_b_hash), tui.Style { foreground: th.ok.foreground, bold: true })
+            }
+            used += 1
+            let b_prev = preview_plan_line(item.plan_b_body, preview_cols)
+            if !b_prev.is_empty() && used < body_limit {
+                v.text_untrusted("  $b_prev", .{ width: .Fill, foreground: th.text.foreground })
+                used += 1
+            }
+        }
     }
     if item.revision is .Some(rev) {
         if used < body_limit {
@@ -2102,8 +2202,10 @@ priv fn load_solve_card_for_transition(
                 approved_plan_hash: rec.plan_hash.clone(),
                 all_checks_exact: mode == .ExactSolo,
                 revision_stale: rec_status == .StaleBlocked || latest_rev_stale,
+                max_reworks: 5,
                 submissions: rev_count,
-                max_turns: if mode == .ExactSolo { 2 } else { 6 },
+                max_submissions: if mode == .ExactSolo { 4 } else { 6 },
+                max_turns: if mode == .ExactSolo { 4 } else { 12 },
             }
         }
     }

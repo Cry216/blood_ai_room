@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Cry216/blood_ai_room/actions/workflows/ci.yml/badge.svg)](https://github.com/Cry216/blood_ai_room/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Cry216/blood_ai_room)](https://github.com/Cry216/blood_ai_room/releases)
-[![Tests](https://img.shields.io/badge/tests-114%2F114%20passing-brightgreen)](#under-the-hood-formal-verification--tests)
+[![Tests](https://img.shields.io/badge/tests-126%2F126%20passing-brightgreen)](#under-the-hood-formal-verification--tests)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **A local coordination room for running multiple AI coding agents (Claude Code, Cursor, Antigravity, Codex, DeepSeek, or shell scripts) on the same Git repository — packed into one single native binary with a built-in dark-mode Web UI and terminal TUI.**
@@ -17,10 +17,10 @@ No Python, no Node.js, no Docker, no cloud account. Download one ~5 MB executabl
 
 When you run two AI tools on the same repo side by side, four things go wrong fast:
 
-- **Agents overwrite each other's files** -> Tasks declare a strict **1–4 file scope** and cooperative **file leases** (`lease_acquire`) so agents claim files before editing.
-- **Agents hallucinate line numbers or review outdated code** -> Every submitted revision requires **verbatim code citations verified against your local Git `HEAD`**. If a new commit edits the cited lines or mutates the enclosing function/symbol, the card is automatically flagged **`stale`** and blocked from acceptance.
-- **One agent rubber-stamps its own work** -> The room enforces **no self-review** (`reviewer != author`) and supports **blind planning** (two agents write independent plans without copying each other, and you approve the better hash with one click).
-- **Decisions vanish across chats and IDEs** -> Every task, review, citation, and room chat message is stored locally in embedded SQLite with instant **full-text search (FTS5)**.
+- **Agents overwrite each other's files** -> Tasks declare a validated **1–32 file scope** and cooperative **file leases** (`lease_acquire`) so agents claim files before editing.
+- **Agents hallucinate line numbers or review outdated code** -> Citations in `solve_submit` are optional when diff review suffices, and every attached citation requires a **non-empty verbatim quote verified against your local Git `HEAD`**. If a new commit edits the cited lines or mutates the enclosing function/symbol, the card is automatically flagged **`stale`** and blocked from acceptance — and agents recover cleanly by resubmitting an updated revision without canceling the card.
+- **One agent rubber-stamps its own work** -> The room enforces **no self-review** (`reviewer != author`) and supports **true blind planning** (two agents submit full independent designs via `solve_plan`, with Plan A masked from `room_status` and `/api/overview` until Plan B arrives, then compared side-by-side in the Web UI).
+- **Decisions vanish across chats and IDEs** -> Every task, review, citation, and room chat message is stored in a **persistent OS data directory** (`AI_ROOM_DATA_DIR`, `%LOCALAPPDATA%\blood_ai_room\rooms`, `$XDG_DATA_HOME/blood_ai_room/rooms`, or `~/.local/share/blood_ai_room/rooms`) with instant **full-text search (FTS5)**.
 
 > **How it works:** Blood AI Room is a **local MCP server (`127.0.0.1`) + visual board**, not an agent spawner. Your existing agents (Claude Code, Cursor, Antigravity, Codex, DeepSeek) connect to it as MCP clients and share one source of truth. Code inspection is strictly **read-only against local Git `HEAD`** (commit edits before submitting a revision).
 
@@ -37,7 +37,7 @@ Grab the latest archive from **[GitHub Releases](https://github.com/Cry216/blood
 
 ### 2. Start a Room for Your Git Repo
 
-Run **one word** inside any Git repository with at least one commit — Blood AI Room automatically places its SQLite database outside your repository (`<TEMP>/blood_ai_room/<repo>_<hash>.db`) so `git status` stays clean:
+Run **one word** inside any Git repository with at least one commit — Blood AI Room automatically places its persistent SQLite database in your OS user data directory (`AI_ROOM_DATA_DIR/rooms`, `%LOCALAPPDATA%\blood_ai_room\rooms`, `$XDG_DATA_HOME/blood_ai_room/rooms`, or `~/.local/share/blood_ai_room/rooms`) so history survives reboots while keeping `git status` clean, and prints `Room DB: <path>` on startup:
 
 **Windows (PowerShell):**
 ```powershell
@@ -131,13 +131,13 @@ echo '{"author":"deepseek","body":"@orchestrator ready to pick up tasks"}' | ./a
 ## Example Walkthrough: Agent A Codes, Agent B Reviews
 
 1. **Create a task in the Web UI (`http://127.0.0.1:8300/`):**
-   Click **`+ New /solve`**, set ID `fix-parser`, goal `"Guard empty input in parser"`, mode **`normal`**, and pick 1–4 files in scope.
+   Click **`+ New /solve`**, set ID `fix-parser`, goal `"Guard empty input in parser"`, mode **`normal`**, filter tracked files, and pick 1–32 files in scope.
 2. **Tell Agent A (e.g., Claude Code or Antigravity):**
-   > Check `room_status` in MCP `blood-ai-room` and take card `fix-parser`. Acquire a lease on the target file (`lease_acquire`), make the fix, commit it to Git, submit it with `solve_submit` including exact `HEAD` line citations, release your lease (`lease_release`), and notify `@reviewer` via `room_post`.
+   > Check `room_status` in MCP `blood-ai-room` and take card `fix-parser`. Acquire a lease on the target file (`lease_acquire`), make the fix, commit it to Git, submit it with `solve_submit` (optionally attaching verbatim `HEAD` line citations), release your lease (`lease_release`), and notify `@reviewer` via `room_post`.
 3. **Tell Agent B (e.g., Cursor or a second chat):**
-   > Check `room_status` and `room_messages` in `blood-ai-room`. Inspect the diff with `evidence_diff`, verify the cited lines, and finish the review with `solve_review` (accept or request rework).
-4. **Automatic staleness protection:**
-   If another commit lands and alters the cited lines or enclosing function before review finishes, `solve_review` automatically rejects acceptance and marks the card **`stale`**.
+   > Check `room_status` and `room_messages` in `blood-ai-room`. Inspect the diff with `evidence_diff`, verify any cited lines, and finish the review with `solve_review` (accept or request rework).
+4. **Automatic staleness protection + zero-cancel recovery:**
+   If another commit lands and alters the cited lines or enclosing function before review finishes, `solve_review` automatically rejects acceptance and marks the card **`stale`**. Agent A can immediately rebase/update and call `solve_submit` again to recover the card without canceling it.
 5. **Searchable decision memory:**
    Switch to **History Search** in the Web UI (or tab `4:History` in TUI) anytime to search past goals, summaries, and citations.
 
@@ -145,16 +145,16 @@ echo '{"author":"deepseek","body":"@orchestrator ready to pick up tasks"}' | ./a
 
 | Mode | When to use it | Flow |
 |---|---|---|
-| `normal` | Everyday feature or bugfix | Author submits with verified citations -> independent reviewer accepts or requests rework (optional arbiter on `dispute: true`). |
-| `blind` | High-risk changes where you want two independent designs | Two agents submit separate plans (`solve_plan`) -> **you approve Plan A or Plan B** in the Web UI or TUI -> author implements & submits -> reviewer verifies. |
-| `exact_solo` | Strict machine-checked tasks | Single agent submits with exact pass/output-hash tracking (stops on repeated identical failure hash or turn limit). |
+| `normal` | Everyday feature or bugfix | Author submits (optional verbatim `HEAD` citations) -> independent reviewer accepts or requests rework (up to 5 reworks / 6 submissions; optional arbiter on `dispute: true`). |
+| `blind` | High-risk changes where you want two independent designs | Two agents submit full independent plans (`solve_plan` with `plan_text` and `edge_cases`, masked until both arrive) -> **you compare Plan A & Plan B side-by-side and approve one** in the Web UI or TUI -> author implements & submits -> reviewer (or arbiter) verifies `edge_cases_checked: true`. |
+| `exact_solo` | Strict machine-checked tasks | Single agent submits with exact pass/output-hash tracking (up to 4 submissions/turns; stops on repeated identical failure hash or turn limit). |
 | `debate` | Architecture or design trade-offs | Two debate rounds (`solve_debate`, optional `HEAD`-verified citations, posted to room chat) -> moderator finalizes via `solve_synthesize` (checking staleness on accept). |
 
 ---
 
 ## Built-in Web UI & 5-Tab TUI
 
-- **Web UI (`http://127.0.0.1:<port>/`):** 100% offline single-file dark-mode app (zero external CDNs). Three columns: `/solve` board + budget/leases on the left; Card Details / Code & Diff (with clickable citation jumps) / History FTS5 search / Chaos Simulator in the center; live `@mention` Room Chat on the right.
+- **Web UI (`http://127.0.0.1:<port>/`):** 100% offline single-file dark-mode app (zero external CDNs). Three columns: `/solve` board + reported usage/leases on the left; 3 clean daily workspace tabs (**Card Details** with side-by-side blind plan comparison, **Code & Diff** with clickable citation jumps, **History Search** with FTS5) in the center; live `@mention` Room Chat on the right.
 - **Native 5-Tab TUI (`--hub-tui` or `--tui <repo> --db <db>`):** Framed panels, theme-colored syntax & diff highlighting, clickable tabs & file list, arrow keys (`↑`/`↓`/`←`/`→`), `PageUp`/`PageDown`, and live instant refresh whenever an agent calls MCP or you click in the Web UI.
 
 ![Blood AI Room Native 5-Tab TUI](docs/tui.png)
@@ -183,13 +183,13 @@ Global keys: `1`–`5` or `←`/`→` or mouse click switch tabs · `r` refresh 
 | | `room_post` | Post `chat` / `handoff` / `review` / `system` message with `@mention` extraction |
 | | `room_messages` | Cursor-based chat feed (`after_id`, `limit`, `card_id`, `only_for_agent`) |
 | | `room_simulate` | Run a read-only deterministic chaos simulation (`seed`, `steps` `1..=2000`) |
-| **`/solve`** | `solve_create` | Create a task card (`normal`, `blind`, `exact_solo`, `debate`) with 1–4 file scope |
-| | `solve_plan` | Submit an independent `blind` plan (`hash`, `edge_cases`) |
+| **`/solve`** | `solve_create` | Create a task card (`normal`, `blind`, `exact_solo`, `debate`) with 1–32 file scope |
+| | `solve_plan` | Submit an independent `blind` plan (`hash`, `plan_text`, `edge_cases`; masked until both arrive) |
 | | `solve_approve` | Approve one `blind` plan hash |
-| | `solve_submit` | Submit revision with `HEAD`-verified 1-based line citations |
+| | `solve_submit` | Submit revision with optional non-empty verbatim `HEAD` citations (also recovers `stale` cards) |
 | | `solve_review` | Begin review, accept (after line + symbol staleness check), or reject |
 | | `solve_dispute` | Escalate to an independent arbiter with a falsifiable `discriminating_test` |
-| | `solve_arbitrate` | Record independent arbiter verdict |
+| | `solve_arbitrate` | Record independent arbiter verdict (`edge_cases_checked: true` required for `blind` accept) |
 | | `solve_debate` | Record a structured `debate` round (up to 2) with optional `HEAD`-verified citations |
 | | `solve_synthesize` | Finalize a `debate` card after 2 rounds (`accept: true|false`, staleness-checked on accept) |
 | | `solve_cancel` | Cancel a non-terminal card, release its leases, and post a notice |
@@ -219,8 +219,8 @@ Every MCP `initialize` / `server/discover` response also carries concise server 
 <summary>Complete CLI Reference (20 Commands & Flags)</summary>
 
 ```text
-ai_room [start [repo_path]] [--port <PORT>] [--tui]                        Zero-friction start (defaults to `.`, port 8300, temp DB outside repo)
-ai_room --version | -V                                                     Print version banner (`blood-ai-room 0.4.1 (blood 0.0.25)`)
+ai_room [start [repo_path]] [--port <PORT>] [--tui]                        Zero-friction start (defaults to `.`, port 8300, persistent OS data dir DB)
+ai_room --version | -V                                                     Print version banner (`blood-ai-room 0.5.0 (blood 0.0.25)`)
 ai_room --web <db_path> <repo_path> [--port <PORT>]                        Start loopback Web UI + MCP hub (default port 8300)
 ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]                    Start 5-tab TUI + Web UI + MCP hub in one process
 ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]                   Same headless HTTP-MCP + Web UI hub as --web
@@ -275,8 +275,8 @@ flowchart LR
     TUI <--> DB
 ```
 
-Every commit is verified across **Ubuntu x86-64**, **Windows x86-64**, and **macOS arm64** CI (**`114/114` tests passing, `0` lint findings**):
-- **Exhaustive Multi-Mode `/solve` Proofs (`pkg/verify`):** Real-engine conformance (`verify.conform`), temporal liveness (`verify.liveness`, zero deadlocks), safety invariants (no stale acceptance, no self-review, no unauthorized arbitration, no budget bypass), and red-green mutant witnesses `PROVED` across **all 4 modes** (`normal` `112` states / `259` edges, plus `blind`, `debate`, and `exact_solo` in `solve_extended_verify_tests.blood`).
+Every commit is verified across **Ubuntu x86-64**, **Windows x86-64**, and **macOS arm64** CI (**`126/126` tests passing, `0` lint findings**):
+- **Exhaustive Multi-Mode `/solve` Proofs (`pkg/verify`):** Real-engine conformance (`verify.conform`), temporal liveness (`verify.liveness`, zero deadlocks), safety invariants (no stale acceptance, `StaleBlocked -> Resubmit` recovery, no self-review, no unauthorized arbitration, blind `edge_cases_checked` gate on both review & arbitration, no budget bypass), and red-green mutant witnesses `PROVED` across **all 4 modes** (`normal` `183` states / `411` edges, plus `blind`, `debate`, and `exact_solo` in `solve_extended_verify_tests.blood`), plus exhaustive `WorktreeCoordinator` isolation, fresh-test-receipt, and cleanup proofs in `worktree_verify_tests.blood`.
 - **Shrinking Property-Based Security Fuzzing (`pbt_fuzz_tests.blood`):** 6 deterministic `verify.property` security suites (`250` shrinking trials each) + 1 fail-closed `verify.check` negative witness verifying zero runtime traps and security invariants across FTS5 sanitization, loopback `Host`/`Origin`/URL guards, terminal escape stripping, `@mention` parsing, 6-language symbol anchors, and `/solve` scope validation.
 - **Concurrent TTL Lease Linearizability & Chaos Simulation:** `verify.linearizable` proof (double-grant mutant rejected) + 50-seed x 120-step deterministic chaos sweep across all 4 modes with zero invariant violations.
 - **Structural Symbol-Aware Staleness:** 6-language lexer-backed anchor engine (Blood, Rust, Python, TypeScript/JS, C, SQL) separating harmless line shifts (`CosmeticShift`) from enclosing function/signature edits (`SymbolMutated`).
@@ -286,7 +286,7 @@ Every commit is verified across **Ubuntu x86-64**, **Windows x86-64**, and **mac
 ## Security & Honest Limits
 
 - **Optional local Bearer auth (`AI_ROOM_TOKEN`) & configurable budgets:** Set `AI_ROOM_TOKEN="your-secret"` before starting to require `Authorization: Bearer <token>` on `/mcp` and `/api/*` (constant-time `std.Redacted` comparison; the Web UI prompts for the token in `sessionStorage` and clears all DOM data on lock). Optionally tune room ceilings via `AI_ROOM_MAX_CALLS` (`1..=10000`, default `64`) and `AI_ROOM_MAX_COST_MICRO_USD` (`1..=1000000000`, default `5000000`; invalid values fail closed with exit `2`).
-- **Loopback-only hardening:** Binds strictly to `127.0.0.1` with DNS-rebinding `Host`/`Origin` checks, strict CSP (`default-src 'none'`, zero external CDNs), XSS-safe `textContent` rendering, single-hop `--mcp-proxy`/`--call` (refuses non-loopback hosts and `3xx` redirects), zero subprocess execution (`std.sys.Process`) in `ai_room.*`, and terminal escape sanitization.
+- **Loopback-only hardening:** Binds strictly to `127.0.0.1` with DNS-rebinding `Host`/`Origin` checks, strict CSP (`default-src 'none'`, zero external CDNs), XSS-safe `textContent` rendering, single-hop `--mcp-proxy`/`--call` (refuses non-loopback hosts and `3xx` redirects), zero subprocess execution (`std.sys.Process`) in all read-only inspection/MCP/Web/TUI modules (with opt-in subprocess execution isolated to `worktree_runner.blood` via direct argv and zero shell invocation), and terminal escape sanitization.
 - **Honest limitations:**
   - **Pre-alpha toolchain:** Blood `0.0.25` and Windows support are experimental. Do not expose `ai_room` directly to the public internet.
   - **Single database owner on Windows:** Keep one `--web` / `--hub-tui` process owning a given `.db` file; connect all additional agents through HTTP MCP, `--mcp-proxy`, or `--call` rather than launching a second process on the same `.db`.

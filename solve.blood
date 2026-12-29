@@ -45,8 +45,11 @@ pub enum SolveError {
     LeaseConflict, Store(StoreError), Evidence(EvidenceError),
 }
 
+pub const MAX_SOLVE_SCOPE_FILES: u64 = 32
+pub const MAX_PLAN_TEXT_BYTES: u64 = 32_768
+
 pub fn validate_solve_scope(scope: [str]) fails { SolveError } {
-    if scope.len() < 1 || scope.len() > 4 { fail SolveError.InvalidScope }
+    if scope.len() < 1 || scope.len() > MAX_SOLVE_SCOPE_FILES { fail SolveError.InvalidScope }
     let seen: Vec<str> = []
     for path in scope {
         if path.is_empty() || path.starts_with("/") || path.starts_with("\\")
@@ -84,14 +87,14 @@ priv fn release_solve_lease(mut leases: SolveLeases, room: str, path: str, agent
 
 @derive(Eq, Show)
 pub enum SolveEvent {
-    Plan { agent: str, hash: str, edge_cases: str },
+    Plan { agent: str, hash: str, plan_text: str = "", edge_cases: str },
     ApprovePlan { plan_hash: str },
     Dispatch { input_tokens: u64, output_tokens: u64, cost_micro_usd: u64 },
     Submit { author: str, plan_hash: str, exact_pass: bool, output_hash: str },
     BeginReview { reviewer: str },
     Review { reviewer: str, accept: bool, edge_cases_checked: bool = false },
     Dispute { arbiter: str, discriminating_test: str, dispute: bool },
-    Arbitrate { arbiter: str, accept: bool },
+    Arbitrate { arbiter: str, accept: bool, edge_cases_checked: bool = false },
     DebateRound, Synthesize { moderator: str, accept: bool },
     MarkStale, Cancel, Timeout,
 }
@@ -108,18 +111,22 @@ pub struct SolveCard {
     pub discriminating_test: str = "",
     pub plan_a_agent: str = "",
     pub plan_a_hash: str = "",
+    pub plan_a_body: str = "",
     pub plan_b_agent: str = "",
     pub plan_b_hash: str = "",
+    pub plan_b_body: str = "",
     pub approved_plan_hash: str = "",
     pub submission_plan_hash: str = "",
     pub all_checks_exact: bool = false,
     pub revision_stale: bool = false,
     pub reworks: u8 = 0,
+    pub max_reworks: u8 = 5,
     pub submissions: u8 = 0,
+    pub max_submissions: u8 = 6,
     pub plan_a_edge_cases: str = "",
     pub plan_b_edge_cases: str = "",
     pub turns: u8 = 0,
-    pub max_turns: u8 = 6,
+    pub max_turns: u8 = 12,
     pub debate_rounds: u8 = 0,
     pub last_failed_output_hash: str = "",
 }
@@ -129,7 +136,9 @@ priv fn new_solve_card(mode: SolveMode, scope: Vec<str>, all_checks_exact: bool)
     SolveCard {
         mode, scope: scope.clone(), all_checks_exact,
         status: if mode == .Blind { .BlindPlanning } else { .Open },
-        max_turns: if mode == .ExactSolo { 2 } else { 6 },
+        max_reworks: 5,
+        max_submissions: if mode == .ExactSolo { 4 } else { 6 },
+        max_turns: if mode == .ExactSolo { 4 } else { 12 },
     }
 }
 
@@ -143,7 +152,7 @@ pub fn SolveCard.apply(mut card: SolveCard, event: SolveEvent, policy: BudgetPol
     if event is .Timeout { card.status = .Rejected; return }
     if event is .MarkStale { card.revision_stale = true; card.status = .StaleBlocked; return }
     if event is .Dispatch { input_tokens, output_tokens, cost_micro_usd } {
-        if card.mode == .Blind && (card.status != .Approved && card.status != .ReworkRequested
+        if card.mode == .Blind && (card.status != .Approved && card.status != .ReworkRequested && card.status != .StaleBlocked
             || card.approved_plan_hash.is_empty()) { fail SolveError.PlanNotApproved }
         if card.mode == .Debate && card.debate_rounds >= 2 { fail SolveError.TurnLimit }
         if card.turns >= card.max_turns { card.status = .BudgetHalted; fail SolveError.TurnLimit }
@@ -163,14 +172,21 @@ pub fn SolveCard.apply(mut card: SolveCard, event: SolveEvent, policy: BudgetPol
         return
     }
     match event {
-        .Plan { agent, hash, edge_cases } => {
+        .Plan { agent, hash, plan_text, edge_cases } => {
             if card.mode != .Blind || card.status != .BlindPlanning || agent.is_empty()
-                || hash.is_empty() || edge_cases.trim().is_empty() { fail SolveError.InvalidTransition }
-            if card.plan_a_agent.is_empty() { card.plan_a_agent = agent.clone(); card.plan_a_hash = hash.clone(); card.plan_a_edge_cases = edge_cases.clone() }
-            else {
+                || hash.is_empty() || plan_text.trim().is_empty()
+                || plan_text.len() > MAX_PLAN_TEXT_BYTES || plan_text.contains("\0")
+                || edge_cases.trim().is_empty() { fail SolveError.InvalidTransition }
+            if card.plan_a_agent.is_empty() {
+                card.plan_a_agent = agent.clone()
+                card.plan_a_hash = hash.clone()
+                card.plan_a_body = plan_text.clone()
+                card.plan_a_edge_cases = edge_cases.clone()
+            } else {
                 if agent == card.plan_a_agent { fail SolveError.InvalidTransition }
                 card.plan_b_agent = agent.clone()
                 card.plan_b_hash = hash.clone()
+                card.plan_b_body = plan_text.clone()
                 card.plan_b_edge_cases = edge_cases.clone()
                 card.status = .PlanReady
             }
@@ -183,14 +199,19 @@ pub fn SolveCard.apply(mut card: SolveCard, event: SolveEvent, policy: BudgetPol
             card.status = .Approved
         }
         .Submit { author, plan_hash, exact_pass, output_hash } => {
-            if author.is_empty() || (card.status != .Open && card.status != .Approved && card.status != .ReworkRequested)
+            if author.is_empty()
+                || (card.status != .Open && card.status != .Approved && card.status != .ReworkRequested && card.status != .StaleBlocked)
                 || card.mode == .Debate { fail SolveError.InvalidTransition }
             if card.mode == .Blind && (card.approved_plan_hash.is_empty() || plan_hash != card.approved_plan_hash) {
                 fail SolveError.PlanNotApproved
             }
             if card.mode == .ExactSolo && !card.all_checks_exact { fail SolveError.InvalidTransition }
-            if card.submissions >= 2 { card.status = .BudgetHalted; fail SolveError.TurnLimit }
+            if card.submissions >= card.max_submissions { card.status = .BudgetHalted; fail SolveError.TurnLimit }
+            let clear_stale = card.status == .StaleBlocked || card.mode != .ExactSolo
             card.submissions += 1
+            if clear_stale {
+                card.revision_stale = false
+            }
             if card.mode == .ExactSolo && !exact_pass && !output_hash.is_empty() && output_hash == card.last_failed_output_hash {
                 card.status = .Rejected
                 return
@@ -198,6 +219,9 @@ pub fn SolveCard.apply(mut card: SolveCard, event: SolveEvent, policy: BudgetPol
             card.author = author.clone()
             card.submission_plan_hash = plan_hash.clone()
             card.reviewer = ""
+            card.arbiter = ""
+            card.dispute = false
+            card.discriminating_test = ""
             if card.mode == .ExactSolo {
                 if exact_pass {
                     if card.revision_stale { card.status = .StaleBlocked; fail SolveError.RevisionStale }
@@ -226,7 +250,7 @@ pub fn SolveCard.apply(mut card: SolveCard, event: SolveEvent, policy: BudgetPol
                     fail SolveError.PlanNotApproved
                 }
                 card.status = .Accepted
-            } else if card.reworks < 1 {
+            } else if card.reworks < card.max_reworks {
                 card.reworks += 1
                 card.status = .ReworkRequested
             } else { card.status = .Disputed }
@@ -241,12 +265,20 @@ pub fn SolveCard.apply(mut card: SolveCard, event: SolveEvent, policy: BudgetPol
             card.arbiter = arbiter.clone()
             card.status = .InArbitration
         }
-        .Arbitrate { arbiter, accept } => {
+        .Arbitrate { arbiter, accept, edge_cases_checked } => {
             if card.status != .InArbitration || !card.dispute || card.discriminating_test.is_empty()
                 || arbiter != card.arbiter || arbiter == card.author || arbiter == card.reviewer {
                 fail SolveError.InvalidArbiter
             }
-            if accept && card.revision_stale { card.status = .StaleBlocked; fail SolveError.RevisionStale }
+            if accept {
+                if card.mode == .Blind && (!edge_cases_checked || card.plan_a_edge_cases.is_empty() || card.plan_b_edge_cases.is_empty()) {
+                    fail SolveError.PlanNotApproved
+                }
+                if card.revision_stale { card.status = .StaleBlocked; fail SolveError.RevisionStale }
+                if card.mode == .Blind && (card.approved_plan_hash.is_empty() || card.submission_plan_hash != card.approved_plan_hash) {
+                    fail SolveError.PlanNotApproved
+                }
+            }
             card.status = if accept { .Accepted } else { .Rejected }
         }
         .DebateRound => {

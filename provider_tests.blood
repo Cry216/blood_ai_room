@@ -118,6 +118,23 @@ test "verify_citations rejects missing files, out-of-range lines, and quote mism
     }
     assert (try verify_citations(bad_quote, files)) is .Err(.InvalidCitation { .. })
 
+    // Empty or whitespace-only quote on valid line range MUST be rejected (no empty-quote bypass)
+    let empty_quote = ModelReply {
+        model: "m",
+        summary: "s",
+        citations: [CodeCitation { path: "src/budget.txt", start_line: 1, end_line: 1, quote: "" }],
+        usage: TokenUsage { input_tokens: 1, output_tokens: 1, cost_micro_usd: 1 },
+    }
+    assert (try verify_citations(empty_quote, files)) is .Err(.InvalidCitation { .. })
+
+    let ws_quote = ModelReply {
+        model: "m",
+        summary: "s",
+        citations: [CodeCitation { path: "src/budget.txt", start_line: 1, end_line: 2, quote: "   \t\n " }],
+        usage: TokenUsage { input_tokens: 1, output_tokens: 1, cost_micro_usd: 1 },
+    }
+    assert (try verify_citations(ws_quote, files)) is .Err(.InvalidCitation { .. })
+
     // Direct call with 0..0 or inverted range and empty quote must still fail
     let zero_empty = ModelReply {
         model: "m",

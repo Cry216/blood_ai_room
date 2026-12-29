@@ -25,10 +25,17 @@ test "Web UI shell is offline and no data or secret leaks before authorization" 
             assert !html.contains("https://") && !html.contains(secret) && !html.contains(fx.commit1_oid)
             assert !html.contains("Minimal local fixture") && !html.contains("innerHTML")
             assert html.contains("sessionStorage") && html.contains("textContent")
-            assert html.contains("steps.max='2000'") && html.contains("S.view==='chaos'")
+            assert html.contains("Card Details") && html.contains("Code &amp; Diff") && html.contains("History Search")
+            assert !html.contains("Chaos Sim") && !html.contains("data-view=\"chaos\"") && !html.contains("renderChaos")
+            assert html.contains("Reported usage") && html.contains("No agent usage reported yet") && !html.contains("Room budget")
             assert html.contains("function newCard(){if(!S.data)")
+            assert html.contains("new-card-scope-filter") && html.contains(" / 32 selected")
+            assert html.contains("Side-by-Side Blind Plan Comparison") && html.contains("plan-compare")
+            assert html.contains("Approve Plan A") && html.contains("Approve Plan B")
+            assert html.contains("submitted (hidden until Plan B arrives)")
+            assert html.contains("resubmit an updated revision via solve_submit to recover")
             assert html.contains("function renderView(force=false){if(!S.data)return;")
-            assert html.contains("function wipeWorkspace()") && html.contains("const seq=++codeSeq,isDiff=S.diff")
+            assert html.contains("function wipeWorkspace()") && html.contains("['board','view','feed','budget','leases','dialog']") && html.contains("const seq=++codeSeq,isDiff=S.diff")
             assert html.contains("const diffCls=isDiff?")
             let evil_host = http.Call.execute(http.ClientRequest.get("http://evil.com/"))?
             assert evil_host.status == 403
@@ -148,17 +155,31 @@ test "Web blind plan workflow persists stale snapshot, synchronizes hub and wake
         provide { McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
             for (name, args) in [
                 ("solve_create", r#"{"card_id":"blind-web","goal":"Guard budget","mode":"blind","scope":["src/budget.txt"]}"#),
-                ("solve_plan", r#"{"card_id":"blind-web","agent":"planner-a","hash":"hash-a","edge_cases":"zero"}"#),
-                ("solve_plan", r#"{"card_id":"blind-web","agent":"planner-b","hash":"hash-b","edge_cases":"overflow"}"#),
+                ("solve_plan", r#"{"card_id":"blind-web","agent":"planner-a","hash":"hash-a","plan_text":"SECRET_PLAN_A_DESIGN","edge_cases":"zero"}"#),
             ] {
                 let resp = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("1", name, args), secret)?)?
                 assert resp.status == 200
                 assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(resp.bytes())?)?)
                 assert ch.try_recv() is .Ok(.Refresh)
             }
+            // True Blind Isolation in /api/overview: Plan A hash, body, and edge_cases MUST be masked before Plan B arrives!
+            let masked_ov = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/api/overview").with_bearer(secret)?)?
+            assert masked_ov.status == 200
+            let masked_txt = masked_ov.text()?
+            assert masked_txt.contains("\"plan_a_submitted\":true") && masked_txt.contains("\"plan_a_agent\":\"planner-a\"")
+            assert !masked_txt.contains("hash-a") && !masked_txt.contains("SECRET_PLAN_A_DESIGN") && !masked_txt.contains("\"plan_a_edge_cases\":\"zero\"")
+
+            let resp_b = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("1", "solve_plan", r#"{"card_id":"blind-web","agent":"planner-b","hash":"hash-b","plan_text":"SECRET_PLAN_B_DESIGN","edge_cases":"overflow"}"#), secret)?)?
+            assert resp_b.status == 200
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(resp_b.bytes())?)?)
+            assert ch.try_recv() is .Ok(.Refresh)
+
             let overview = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/api/overview").with_bearer(secret)?)?
             assert overview.status == 200
-            assert overview.text()?.contains("plan_ready") && overview.text()?.contains("hash-a") && overview.text()?.contains("hash-b")
+            let ov_txt = overview.text()?
+            assert ov_txt.contains("plan_ready") && ov_txt.contains("hash-a") && ov_txt.contains("hash-b")
+            assert ov_txt.contains("SECRET_PLAN_A_DESIGN") && ov_txt.contains("SECRET_PLAN_B_DESIGN")
+            assert ov_txt.contains("\"plan_a_edge_cases\":\"zero\"") && ov_txt.contains("\"plan_b_edge_cases\":\"overflow\"")
             let approved = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("1", "solve_approve", r#"{"card_id":"blind-web","plan_hash":"hash-a"}"#), secret)?)?
             assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(approved.bytes())?)?)
             assert ch.try_recv() is .Ok(.Refresh)

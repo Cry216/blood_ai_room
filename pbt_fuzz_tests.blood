@@ -113,7 +113,15 @@ test "shrinking solve scope property rejects invalid vectors" {
         if !((try validate_solve_scope(scope.view_of())) is .Err(.InvalidScope)) { return false }
         if !((try validate_solve_scope([])) is .Err(.InvalidScope)) { return false }
         if !((try validate_solve_scope(["ok", "ok"])) is .Err(.InvalidScope)) { return false }
-        (try validate_solve_scope(["a", "b", "c", "d", "e"])) is .Err(.InvalidScope)
+        let ok_32: Vec<str> = []
+        let bad_33: Vec<str> = []
+        for i in 0..33u64 {
+            let p = "src/f$i.blood"
+            if i < 32 { ok_32.push(p.clone()) }
+            bad_33.push(p)
+        }
+        if !((try validate_solve_scope(ok_32.view_of())) is .Ok(())) { return false }
+        (try validate_solve_scope(bad_33.view_of())) is .Err(.InvalidScope)
     })
 }
 

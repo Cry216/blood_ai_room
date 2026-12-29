@@ -1,6 +1,6 @@
 namespace ai_room
 
-priv const CLI_VERSION_TEXT: str = "blood-ai-room 0.4.1 (blood 0.0.25)\n"
+priv const CLI_VERSION_TEXT: str = "blood-ai-room 0.5.0 (blood 0.0.25)\n"
 
 priv fn usage_text() -> str {
     "Usage:\n  ai_room [start [repo_path]] [--port <PORT>] [--tui]\n  ai_room --version | -V\n  ai_room --web <db_path> <repo_path> [--port <PORT>]\n  ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]\n  ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]\n  ai_room --mcp-stdio <db_path> <repo_path>\n  ai_room --mcp-proxy <loopback_url>\n  ai_room --mcp-config [--port <PORT> | --url <loopback_url>]\n  ai_room --call <loopback_url> <tool_name> [json_args | - | --stdin | --file <json_path>]\n  ai_room --tui <repo_path> [--db <db_path>]\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --sim-seed <SEED> [--steps <N>]\n  ai_room --symbol-check <repo_path> <base_rev> <head_rev> <rel_path> <start_line> <end_line> [quote]\n  ai_room --help\n"
@@ -864,20 +864,54 @@ priv fn sanitize_repo_slug(name: str) -> str {
     trimmed.to_owned()
 }
 
-priv fn resolve_temp_dir_from_env() -> str needs { std.sys.Env } {
+priv fn valid_env_dir(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || contains_nul(raw) {
+        .None
+    } else {
+        .Some(trimmed)
+    }
+}
+
+priv fn resolve_persistent_data_dir_from_env() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("AI_ROOM_DATA_DIR") is .Some(val) {
+        if valid_env_dir(val) is .Some(dir) {
+            return std.path.join(dir, "rooms")
+        }
+    }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(val) {
+        if valid_env_dir(val) is .Some(dir) {
+            return std.path.join(std.path.join(dir, "blood_ai_room"), "rooms")
+        }
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(val) {
+        if valid_env_dir(val) is .Some(dir) {
+            return std.path.join(std.path.join(dir, "blood_ai_room"), "rooms")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(val) {
+        if valid_env_dir(val) is .Some(dir) {
+            return std.path.join(
+                std.path.join(
+                    std.path.join(std.path.join(dir, ".local"), "share"),
+                    "blood_ai_room",
+                ),
+                "rooms",
+            )
+        }
+    }
     for key in ["TEMP", "TMP", "TMPDIR"] {
         if std.sys.Env.var(key) is .Some(val) {
-            if !val.trim().is_empty() && !contains_nul(val) {
-                return val
+            if valid_env_dir(val) is .Some(dir) {
+                return std.path.join(std.path.join(dir, "blood_ai_room"), "rooms")
             }
         }
     }
-    "/tmp"
+    std.path.join(std.path.join("/tmp", "blood_ai_room"), "rooms")
 }
 
 priv fn compute_start_db_path(repo_name: str, repo_root: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
-    let temp_dir = resolve_temp_dir_from_env()
-    let db_dir = std.path.join(temp_dir, "blood_ai_room")
+    let db_dir = resolve_persistent_data_dir_from_env()
     try {
         std.sys.Fs.make_dir_all(db_dir)?
     } catch {
@@ -970,6 +1004,7 @@ priv fn run_start(req: StartCliArgs) -> u8 needs {
             return 1
         }
     }
+    std.sys.Stdio.eprintln(safe_cli_output("Room DB: $db_path"))
     if req.use_tui {
         return run_hub_tui(db_path, snap.root, req.port)
     }

@@ -962,9 +962,63 @@ test "mcp-stdio handles prompts/list, prompts/get, resources/list, resources/rea
             let .Ok(p1) = compute_start_db_path("sample_repo", repo_dir) else { assert false; return }
             let .Ok(p2) = compute_start_db_path("sample_repo", "$repo_dir/") else { assert false; return }
             assert p1 == p2
-            assert p1.contains("blood_ai_room") && p1.contains("sample_repo_") && p1.ends_with(".db")
+            assert p1.contains("blood_ai_room") && p1.contains("rooms") && p1.contains("sample_repo_") && p1.ends_with(".db")
             assert !p1.starts_with(repo_dir)
         }
+    }
+}
+
+test "resolve_persistent_data_dir_from_env follows exact OS precedence and ignores blank or NUL overrides" {
+    provide { std.sys.Env.Test } {
+        // 5. Fallback when no env vars are set -> /tmp/blood_ai_room/rooms
+        let p_none = resolve_persistent_data_dir_from_env()
+        assert p_none == std.path.join(std.path.join("/tmp", "blood_ai_room"), "rooms")
+
+        // Temp fallbacks (TMPDIR < TMP < TEMP)
+        std.sys.Env.Test.set("TMPDIR", "/var/tmpdir")
+        assert resolve_persistent_data_dir_from_env() == std.path.join(std.path.join("/var/tmpdir", "blood_ai_room"), "rooms")
+        std.sys.Env.Test.set("TMP", "/var/tmp_mid")
+        assert resolve_persistent_data_dir_from_env() == std.path.join(std.path.join("/var/tmp_mid", "blood_ai_room"), "rooms")
+        std.sys.Env.Test.set("TEMP", "/var/temp_top")
+        assert resolve_persistent_data_dir_from_env() == std.path.join(std.path.join("/var/temp_top", "blood_ai_room"), "rooms")
+
+        // 4. HOME overrides TEMP/TMP/TMPDIR -> <HOME>/.local/share/blood_ai_room/rooms
+        std.sys.Env.Test.set("HOME", "/home/alice")
+        assert resolve_persistent_data_dir_from_env() == std.path.join(
+            std.path.join(std.path.join(std.path.join("/home/alice", ".local"), "share"), "blood_ai_room"),
+            "rooms",
+        )
+
+        // 3. XDG_DATA_HOME overrides HOME -> <XDG_DATA_HOME>/blood_ai_room/rooms
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/home/alice/.xdg")
+        assert resolve_persistent_data_dir_from_env() == std.path.join(std.path.join("/home/alice/.xdg", "blood_ai_room"), "rooms")
+
+        // 2. LOCALAPPDATA overrides XDG_DATA_HOME -> <LOCALAPPDATA>/blood_ai_room/rooms
+        std.sys.Env.Test.set("LOCALAPPDATA", "C:/Users/Alice/AppData/Local")
+        assert resolve_persistent_data_dir_from_env() == std.path.join(std.path.join("C:/Users/Alice/AppData/Local", "blood_ai_room"), "rooms")
+
+        // 1. AI_ROOM_DATA_DIR overrides LOCALAPPDATA -> <AI_ROOM_DATA_DIR>/rooms
+        std.sys.Env.Test.set("AI_ROOM_DATA_DIR", "/custom/ai_room_store")
+        assert resolve_persistent_data_dir_from_env() == std.path.join("/custom/ai_room_store", "rooms")
+
+        // Empty, whitespace-only, and NUL values are rejected/ignored cleanly without trapping
+        assert valid_env_dir("") is .None
+        assert valid_env_dir("   \t\r\n ") is .None
+        assert valid_env_dir("/bad\0path") is .None
+        assert valid_env_dir("  /valid/path  ") == .Some("/valid/path")
+
+        std.sys.Env.Test.set("AI_ROOM_DATA_DIR", "   \t  ")
+        assert resolve_persistent_data_dir_from_env() == std.path.join(std.path.join("C:/Users/Alice/AppData/Local", "blood_ai_room"), "rooms")
+        std.sys.Env.Test.unset("AI_ROOM_DATA_DIR")
+        std.sys.Env.Test.set("AI_ROOM_DATA_DIR", "/bad\0path")
+        assert resolve_persistent_data_dir_from_env() == std.path.join(std.path.join("C:/Users/Alice/AppData/Local", "blood_ai_room"), "rooms")
+        std.sys.Env.Test.set("LOCALAPPDATA", "")
+        assert resolve_persistent_data_dir_from_env() == std.path.join(std.path.join("/home/alice/.xdg", "blood_ai_room"), "rooms")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "   ")
+        assert resolve_persistent_data_dir_from_env() == std.path.join(
+            std.path.join(std.path.join(std.path.join("/home/alice", ".local"), "share"), "blood_ai_room"),
+            "rooms",
+        )
     }
 }
 

@@ -42,7 +42,8 @@ priv fn solve_store_submit(
             exact_pass: false, output_hash: "",
         }, policy, mut ledger)?
     } else if card.mode != .ExactSolo || !card.all_checks_exact || submission.author.is_empty()
-        || (card.status != .Open && card.status != .ReworkRequested) || card.submissions >= 2 {
+        || (card.status != .Open && card.status != .ReworkRequested && card.status != .StaleBlocked)
+        || card.submissions >= card.max_submissions {
         fail SolveError.InvalidTransition
     }
     let rev = try {
@@ -96,14 +97,18 @@ priv fn solve_store_accept(
 
 priv fn solve_store_arbitrate_accept(
     mut store: RoomStore, repo_path: str, card_id: str,
-    mut card: SolveCard, arbiter: str, policy: BudgetPolicy, mut ledger: BudgetLedger,
+    mut card: SolveCard, arbiter: str, edge_cases_checked: bool,
+    policy: BudgetPolicy, mut ledger: BudgetLedger,
 ) needs { std.sys.Fs, std.sys.Clock } fails { SolveError } {
     if card.status != .InArbitration || !card.dispute || card.discriminating_test.is_empty()
         || arbiter != card.arbiter || arbiter == card.author || arbiter == card.reviewer {
         fail SolveError.InvalidArbiter
     }
+    if card.mode == .Blind && (!edge_cases_checked || card.plan_a_edge_cases.is_empty() || card.plan_b_edge_cases.is_empty()) {
+        fail SolveError.PlanNotApproved
+    }
     solve_store_refresh_for_accept(mut store, repo_path, card_id, mut card)?
-    card.apply(.Arbitrate { arbiter: arbiter.clone(), accept: true }, policy, mut ledger)?
+    card.apply(.Arbitrate { arbiter: arbiter.clone(), accept: true, edge_cases_checked }, policy, mut ledger)?
     try { store.update_card_status(card_id, card.status.as_str(), .None)? }
     catch { e => fail SolveError.Store(e) }
 }

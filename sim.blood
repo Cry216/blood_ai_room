@@ -62,7 +62,12 @@ priv fn sim_invariants(cards: [SolveCard], ledgers: [BudgetLedger], leases: Solv
 
 priv fn sim_event(card: SolveCard, agent: str, roll: u64) -> SolveEvent {
     match card.status {
-        .BlindPlanning => .Plan { agent: agent.clone(), hash: if agent == "agent-a" { "plan-a" } else { "plan-b" }, edge_cases: "boundary" },
+        .BlindPlanning => .Plan {
+            agent: agent.clone(),
+            hash: if agent == "agent-a" { "plan-a" } else { "plan-b" },
+            plan_text: if agent == "agent-a" { "Plan A: guard call cap before dispatch" } else { "Plan B: enforce bounded lease retries" },
+            edge_cases: "boundary",
+        },
         .PlanReady => .ApprovePlan { plan_hash: if roll % 4 == 0 { "wrong-hash" } else { card.plan_a_hash.clone() } },
         .Open | .Approved | .ReworkRequested => {
             if roll % 5 == 0 { .Dispatch { input_tokens: 2, output_tokens: 1, cost_micro_usd: 1 } }
@@ -78,8 +83,19 @@ priv fn sim_event(card: SolveCard, agent: str, roll: u64) -> SolveEvent {
         }
         .Disputed => .Dispute { arbiter: if roll % 4 == 0 { card.author.clone() } else { "agent-c" },
             discriminating_test: "edge-case", dispute: roll % 5 != 0 },
-        .InArbitration => .Arbitrate { arbiter: card.arbiter.clone(), accept: roll % 2 == 0 },
-        .StaleBlocked => .Cancel,
+        .InArbitration => .Arbitrate { arbiter: card.arbiter.clone(), accept: roll % 2 == 0, edge_cases_checked: roll % 5 != 0 },
+        .StaleBlocked => {
+            if card.mode != .Debate && roll % 2 == 0 {
+                .Submit {
+                    author: agent.clone(),
+                    plan_hash: card.approved_plan_hash.clone(),
+                    exact_pass: roll % 3 == 0,
+                    output_hash: "recovered-output",
+                }
+            } else {
+                .Cancel
+            }
+        }
         _ => .Cancel,
     }
 }
@@ -91,8 +107,15 @@ pub fn run_chaos_simulation(seed: u64, steps: u64) -> SimReport {
     let cards: Vec<SolveCard> = []
     let modes: [SolveMode; 4] = [.Normal, .ExactSolo, .Blind, .Debate]
     for mode in modes {
-        cards.push(SolveCard { mode, status: if mode == .Blind { .BlindPlanning } else { .Open },
-            scope: ["src/room.blood"], all_checks_exact: true, max_turns: if mode == .ExactSolo { 2 } else { 6 } })
+        cards.push(SolveCard {
+            mode,
+            status: if mode == .Blind { .BlindPlanning } else { .Open },
+            scope: ["src/room.blood"],
+            all_checks_exact: true,
+            max_reworks: 1,
+            max_submissions: 3,
+            max_turns: if mode == .ExactSolo { 2 } else { 6 },
+        })
     }
     let ledgers: Vec<BudgetLedger> = [BudgetLedger {}, BudgetLedger {}, BudgetLedger {}, BudgetLedger {}]
     let agents: [str; 4] = ["agent-a", "agent-b", "agent-c", "arbiter-d"]

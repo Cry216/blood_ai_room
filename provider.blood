@@ -280,21 +280,27 @@ pub fn verify_citations(reply: ModelReply, files: Vec<LoadedFile>) fails { Provi
                 reason: "end_line exceeds file line count (${entry.lines.len()})",
             }
         }
-        if !c.quote.trim().is_empty() {
-            let cited_lines = extract_line_range(entry.lines.view_of(), c.start_line, c.end_line)
-            let block_texts: Vec<str> = []
-            for line in cited_lines {
-                block_texts.push(line.text.clone())
+        if c.quote.trim().is_empty() {
+            fail ProviderError.InvalidCitation {
+                path: c.path.clone(),
+                start_line: c.start_line,
+                end_line: c.end_line,
+                reason: "citation quote must be non-empty",
             }
-            let joined_block = std.text.join(block_texts, "\n")
-            let normalized_quote = c.quote.replace("\r\n", "\n")
-            if !joined_block.contains(normalized_quote) {
-                fail ProviderError.InvalidCitation {
-                    path: c.path.clone(),
-                    start_line: c.start_line,
-                    end_line: c.end_line,
-                    reason: "quote not found within cited line range",
-                }
+        }
+        let cited_lines = extract_line_range(entry.lines.view_of(), c.start_line, c.end_line)
+        let block_texts: Vec<str> = []
+        for line in cited_lines {
+            block_texts.push(line.text.clone())
+        }
+        let joined_block = std.text.join(block_texts, "\n")
+        let normalized_quote = c.quote.replace("\r\n", "\n")
+        if !joined_block.contains(normalized_quote) {
+            fail ProviderError.InvalidCitation {
+                path: c.path.clone(),
+                start_line: c.start_line,
+                end_line: c.end_line,
+                reason: "quote not found within cited line range",
             }
         }
     }

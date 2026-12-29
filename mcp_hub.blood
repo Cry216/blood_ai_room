@@ -13,7 +13,7 @@ namespace ai_room
 //   - Protocol / JSON schema errors return standard JSON-RPC errors (`-32602`, `-32700`, etc.).
 
 pub const MCP_SERVER_NAME: str = "blood-ai-room"
-pub const MCP_SERVER_VERSION: str = "0.4.1"
+pub const MCP_SERVER_VERSION: str = "0.5.0"
 pub const MAX_MCP_MESSAGE_BYTES: u64 = 1_048_576
 pub const MAX_EVIDENCE_READ_BYTES: u64 = 65_536
 pub const MAX_EVIDENCE_READ_LINES: u64 = 2_000
@@ -31,9 +31,9 @@ priv const MAX_ROOM_MESSAGES_LIMIT: u64 = 200
 priv const MAX_CANCEL_REASON_BYTES: u64 = 4_096
 priv const MAX_DEBATE_TEXT_BYTES: u64 = MAX_ROOM_MESSAGE_BYTES - 256
 
-priv const MCP_SERVER_INSTRUCTIONS: str = "Blood AI Room — evidence-first multi-agent Git coordination hub.\nWorkflow: room_status -> lease_acquire -> edit & git commit to local HEAD -> solve_submit (with 1-based HEAD citations) -> lease_release -> room_post.\nCitations are strictly verified against local Git HEAD; always commit changes locally before calling solve_submit.\nNo self-review: reviewer must differ from author, and arbiter must differ from both author and reviewer.\nSupported /solve modes: normal, blind (2x solve_plan -> solve_approve -> submit), exact_solo, debate (2x solve_debate -> solve_synthesize).\nBuilt-in MCP prompts: solve-worker, solve-reviewer, solve-blind-planner, solve-arbiter. Resources: airoom://room/status, airoom://room/workflow."
+priv const MCP_SERVER_INSTRUCTIONS: str = "Blood AI Room — evidence-first multi-agent Git coordination hub.\nWorkflow: room_status -> lease_acquire -> edit & git commit to local HEAD -> solve_submit (optional 1-based verbatim HEAD citations) -> lease_release -> room_post.\nAny attached citation must include a non-empty verbatim quote matching local Git HEAD; always commit changes locally before calling solve_submit.\nStale cards recover directly via a fresh solve_submit against updated HEAD without cancelling.\nNo self-review: reviewer must differ from author, and arbiter must differ from both author and reviewer.\nSupported /solve modes: normal, blind (2x solve_plan with plan_text -> solve_approve -> submit -> edge_cases_checked on review/arbitrate), exact_solo, debate (2x solve_debate -> solve_synthesize).\nBuilt-in MCP prompts: solve-worker, solve-reviewer, solve-blind-planner, solve-arbiter. Resources: airoom://room/status, airoom://room/workflow."
 
-priv const WORKFLOW_CHEATSHEET_MD: str = "# Blood AI Room `/solve` Protocol\n\n## Core Execution Loop\n1. Inspect active cards, leases, budget, and `HEAD` via `room_status` (or `airoom://room/status`).\n2. Claim exclusive file leases on the card's 1-4 scoped paths with `lease_acquire` (default TTL 5 min).\n3. Make code edits locally and **`git commit` to local `HEAD` before calling `solve_submit`**.\n4. Read exact 1-based lines with `evidence_read` and submit with verbatim `HEAD` citations via `solve_submit`.\n5. Release leases via `lease_release` and notify peers via `room_post` with `@mentions`.\n\n## Task Modes\n- `normal`: author calls `solve_submit` -> independent reviewer (`reviewer != author`) verifies `evidence_diff` and calls `solve_review` (optional `solve_dispute` + `solve_arbitrate`).\n- `blind`: two distinct agents call `solve_plan` with `hash` and `edge_cases` -> human/orchestrator calls `solve_approve` -> author implements with matching `plan_hash` -> reviewer checks `edge_cases_checked: true`.\n- `exact_solo`: single-agent machine-checked submission (`exact_pass`, `output_hash`).\n- `debate`: two rounds of `solve_debate` (optional `HEAD`-verified citations) -> moderator calls `solve_synthesize`.\n\n## Evidence & Staleness Rules\n- Every citation must match verbatim lines at local Git `HEAD` (`start_line >= 1`, `end_line >= start_line`).\n- If a subsequent commit alters cited lines or mutates the enclosing symbol, acceptance is blocked and the card is marked `stale`.\n- Built-in MCP prompts: `solve-worker`, `solve-reviewer`, `solve-blind-planner`, `solve-arbiter`.\n"
+priv const WORKFLOW_CHEATSHEET_MD: str = "# Blood AI Room `/solve` Protocol\n\n## Core Execution Loop\n1. Inspect active cards, leases, budget, and `HEAD` via `room_status` (or `airoom://room/status`).\n2. Claim exclusive file leases on the card's 1-32 scoped paths with `lease_acquire` (default TTL 5 min).\n3. Make code edits locally and **`git commit` to local `HEAD` before calling `solve_submit`**.\n4. Submit via `solve_submit` (citations are optional when diff review suffices; any attached citation must include a non-empty verbatim quote verified against local `HEAD`).\n5. Release leases via `lease_release` and notify peers via `room_post` with `@mentions`.\n\n## Task Modes\n- `normal`: author calls `solve_submit` -> independent reviewer (`reviewer != author`) verifies `evidence_diff` and calls `solve_review` (optional `solve_dispute` + `solve_arbitrate`).\n- `blind`: two distinct agents call `solve_plan` with `hash`, `plan_text`, and `edge_cases` (Plan A stays masked until Plan B arrives) -> human/orchestrator calls `solve_approve` -> author implements with matching `plan_hash` -> reviewer or arbiter checks `edge_cases_checked: true`.\n- `exact_solo`: single-agent machine-checked submission (`exact_pass`, `output_hash`).\n- `debate`: two rounds of `solve_debate` (optional `HEAD`-verified citations) -> moderator calls `solve_synthesize`.\n\n## Evidence & Staleness Rules\n- Every attached citation must include a non-empty verbatim quote matching local Git `HEAD` (`start_line >= 1`, `end_line >= start_line`).\n- If a subsequent commit alters cited lines or mutates the enclosing symbol, acceptance is blocked and the card is marked `stale`. Resubmit an updated revision via `solve_submit` to recover without canceling.\n- Built-in MCP prompts: `solve-worker`, `solve-reviewer`, `solve-blind-planner`, `solve-arbiter`.\n"
 
 @derive(Eq, Show)
 pub enum McpHubError {
@@ -147,6 +147,7 @@ priv struct SolvePlanArgs {
     pub card_id: str
     pub agent: str
     pub hash: str
+    pub plan_text: str
     pub edge_cases: str
 }
 
@@ -163,7 +164,7 @@ priv struct SolveSubmitArgs {
     pub card_id: str
     pub author: str
     pub summary: str
-    pub citations: Vec<CodeCitation>
+    pub citations: Vec<CodeCitation> = []
     pub plan_hash: Option<str> = .None
     pub exact_pass: Option<bool> = .None
     pub output_hash: Option<str> = .None
@@ -198,6 +199,7 @@ priv struct SolveArbitrateArgs {
     pub card_id: str
     pub arbiter: str
     pub accept: bool
+    pub edge_cases_checked: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -345,6 +347,47 @@ priv struct CardSummaryOut {
     pub base_commit_oid: str
     pub plan_hash: str
     pub scope: Vec<str>
+    pub plan_a_submitted: bool = false
+    pub plan_b_submitted: bool = false
+    pub plan_a_agent: str = ""
+    pub plan_b_agent: str = ""
+    pub plan_a_hash: str = ""
+    pub plan_b_hash: str = ""
+    pub plan_a_body: str = ""
+    pub plan_b_body: str = ""
+    pub plan_a_edge_cases: str = ""
+    pub plan_b_edge_cases: str = ""
+}
+
+priv struct MaskedBlindPlans {
+    pub plan_a_submitted: bool = false
+    pub plan_b_submitted: bool = false
+    pub plan_a_agent: str = ""
+    pub plan_b_agent: str = ""
+    pub plan_a_hash: str = ""
+    pub plan_b_hash: str = ""
+    pub plan_a_body: str = ""
+    pub plan_b_body: str = ""
+    pub plan_a_edge_cases: str = ""
+    pub plan_b_edge_cases: str = ""
+}
+
+priv fn mask_blind_plans(card: SolveCard) -> MaskedBlindPlans {
+    let a_sub = !card.plan_a_agent.is_empty()
+    let b_sub = !card.plan_b_agent.is_empty()
+    let masked = card.mode == .Blind && card.status == .BlindPlanning
+    MaskedBlindPlans {
+        plan_a_submitted: a_sub,
+        plan_b_submitted: b_sub,
+        plan_a_agent: card.plan_a_agent.clone(),
+        plan_b_agent: card.plan_b_agent.clone(),
+        plan_a_hash: if masked { "" } else { card.plan_a_hash.clone() },
+        plan_b_hash: if masked { "" } else { card.plan_b_hash.clone() },
+        plan_a_body: if masked { "" } else { card.plan_a_body.clone() },
+        plan_b_body: if masked { "" } else { card.plan_b_body.clone() },
+        plan_a_edge_cases: if masked { "" } else { card.plan_a_edge_cases.clone() },
+        plan_b_edge_cases: if masked { "" } else { card.plan_b_edge_cases.clone() },
+    }
 }
 
 @derive(std.Json)
@@ -577,19 +620,19 @@ priv fn state_tool_annotations(title: str) -> mcp.Tool.Annotations {
 pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     let empty_obj_schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#
 
-    let solve_create_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"goal":{"type":"string","minLength":1},"mode":{"type":"string","enum":["normal","exact_solo","blind","debate"]},"scope":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":4},"all_checks_exact":{"type":"boolean"}},"required":["card_id","goal","mode","scope"],"additionalProperties":false}"#
+    let solve_create_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"goal":{"type":"string","minLength":1},"mode":{"type":"string","enum":["normal","exact_solo","blind","debate"]},"scope":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":32},"all_checks_exact":{"type":"boolean"}},"required":["card_id","goal","mode","scope"],"additionalProperties":false}"#
 
-    let solve_plan_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"agent":{"type":"string","minLength":1},"hash":{"type":"string","minLength":1},"edge_cases":{"type":"string","minLength":1}},"required":["card_id","agent","hash","edge_cases"],"additionalProperties":false}"#
+    let solve_plan_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"agent":{"type":"string","minLength":1},"hash":{"type":"string","minLength":1},"plan_text":{"type":"string","minLength":1,"maxLength":32768},"edge_cases":{"type":"string","minLength":1}},"required":["card_id","agent","hash","plan_text","edge_cases"],"additionalProperties":false}"#
 
     let solve_approve_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"plan_hash":{"type":"string","minLength":1}},"required":["card_id","plan_hash"],"additionalProperties":false}"#
 
-    let solve_submit_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"author":{"type":"string","minLength":1},"summary":{"type":"string","minLength":1},"citations":{"type":"array","minItems":1,"items":{"type":"object","properties":{"path":{"type":"string","minLength":1},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"quote":{"type":"string"}},"required":["path","start_line","end_line","quote"],"additionalProperties":false}},"plan_hash":{"type":"string"},"exact_pass":{"type":"boolean"},"output_hash":{"type":"string"},"model":{"type":"string"},"input_tokens":{"type":"integer","minimum":0},"output_tokens":{"type":"integer","minimum":0},"cost_micro_usd":{"type":"integer","minimum":0}},"required":["card_id","author","summary","citations"],"additionalProperties":false}"#
+    let solve_submit_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"author":{"type":"string","minLength":1},"summary":{"type":"string","minLength":1},"citations":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string","minLength":1},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"quote":{"type":"string"}},"required":["path","start_line","end_line","quote"],"additionalProperties":false}},"plan_hash":{"type":"string"},"exact_pass":{"type":"boolean"},"output_hash":{"type":"string"},"model":{"type":"string"},"input_tokens":{"type":"integer","minimum":0},"output_tokens":{"type":"integer","minimum":0},"cost_micro_usd":{"type":"integer","minimum":0}},"required":["card_id","author","summary"],"additionalProperties":false}"#
 
     let solve_review_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"reviewer":{"type":"string","minLength":1},"action":{"type":"string","enum":["begin","claim","accept","reject","review"]},"accept":{"type":"boolean"},"edge_cases_checked":{"type":"boolean"}},"required":["card_id","reviewer"],"additionalProperties":false}"#
 
     let solve_dispute_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"arbiter":{"type":"string","minLength":1},"discriminating_test":{"type":"string","minLength":1},"dispute":{"type":"boolean"}},"required":["card_id","arbiter","discriminating_test","dispute"],"additionalProperties":false}"#
 
-    let solve_arbitrate_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"arbiter":{"type":"string","minLength":1},"accept":{"type":"boolean"}},"required":["card_id","arbiter","accept"],"additionalProperties":false}"#
+    let solve_arbitrate_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"arbiter":{"type":"string","minLength":1},"accept":{"type":"boolean"},"edge_cases_checked":{"type":"boolean"}},"required":["card_id","arbiter","accept"],"additionalProperties":false}"#
 
     let evidence_read_schema = r#"{"type":"object","properties":{"path":{"type":"string","minLength":1},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}"#
 
@@ -616,19 +659,19 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     let tools: Vec<mcp.Tool> = [
         mcp.Tool.new("room_status", "Inspect room status, active /solve cards, active leases, budget ledger, and HEAD commit.", mcp.Schema.parse(empty_obj_schema)?)
             .with_annotations(read_only_annotations("Room Status")),
-        mcp.Tool.new("solve_create", "Create a new /solve card anchored at HEAD with validated 1..4 file scope.", mcp.Schema.parse(solve_create_schema)?)
+        mcp.Tool.new("solve_create", "Create a new /solve card anchored at HEAD with validated 1..32 file scope.", mcp.Schema.parse(solve_create_schema)?)
             .with_annotations(state_tool_annotations("Create Solve Card")),
-        mcp.Tool.new("solve_plan", "Submit an independent blind-mode plan with hash and edge cases.", mcp.Schema.parse(solve_plan_schema)?)
+        mcp.Tool.new("solve_plan", "Submit an independent blind-mode plan with hash, full plan_text, and edge cases (masked until both plans arrive).", mcp.Schema.parse(solve_plan_schema)?)
             .with_annotations(state_tool_annotations("Submit Blind Plan")),
         mcp.Tool.new("solve_approve", "Explicitly approve one blind-mode plan by plan_hash.", mcp.Schema.parse(solve_approve_schema)?)
             .with_annotations(state_tool_annotations("Approve Blind Plan")),
-        mcp.Tool.new("solve_submit", "Submit a revision with HEAD-verified code citations and budget accounting.", mcp.Schema.parse(solve_submit_schema)?)
+        mcp.Tool.new("solve_submit", "Submit a revision with optional HEAD-verified verbatim code citations and budget accounting (also recovers stale cards).", mcp.Schema.parse(solve_submit_schema)?)
             .with_annotations(state_tool_annotations("Submit Solve Revision")),
         mcp.Tool.new("solve_review", "Begin review, accept (after staleness verification), or reject a submitted revision.", mcp.Schema.parse(solve_review_schema)?)
             .with_annotations(state_tool_annotations("Review Solve Revision")),
         mcp.Tool.new("solve_dispute", "Escalate a disputed normal or blind card to an independent arbiter with a discriminating test.", mcp.Schema.parse(solve_dispute_schema)?)
             .with_annotations(state_tool_annotations("Dispute Solve Card")),
-        mcp.Tool.new("solve_arbitrate", "Record an independent arbiter verdict (verifying staleness before accept).", mcp.Schema.parse(solve_arbitrate_schema)?)
+        mcp.Tool.new("solve_arbitrate", "Record an independent arbiter verdict (verifying staleness and blind edge_cases_checked before accept).", mcp.Schema.parse(solve_arbitrate_schema)?)
             .with_annotations(state_tool_annotations("Arbitrate Solve Card")),
         mcp.Tool.new("evidence_list", "List read-only HEAD-tracked repository files.", mcp.Schema.parse(empty_obj_schema)?)
             .with_annotations(read_only_annotations("List Evidence Files")),
@@ -702,18 +745,22 @@ priv struct SolveCardStateSnapshot {
     discriminating_test: str
     plan_a_agent: str
     plan_a_hash: str
+    plan_a_body: str = ""
     plan_b_agent: str
     plan_b_hash: str
+    plan_b_body: str = ""
     approved_plan_hash: str
     submission_plan_hash: str
     all_checks_exact: bool
     revision_stale: bool
     reworks: u8
+    max_reworks: u8 = 5
     submissions: u8
+    max_submissions: u8 = 6
     plan_a_edge_cases: str
     plan_b_edge_cases: str
     turns: u8
-    max_turns: u8
+    max_turns: u8 = 12
     debate_rounds: u8
     last_failed_output_hash: str
 }
@@ -730,14 +777,18 @@ priv fn card_to_snapshot(card: SolveCard) -> SolveCardStateSnapshot {
         discriminating_test: card.discriminating_test.clone(),
         plan_a_agent: card.plan_a_agent.clone(),
         plan_a_hash: card.plan_a_hash.clone(),
+        plan_a_body: card.plan_a_body.clone(),
         plan_b_agent: card.plan_b_agent.clone(),
         plan_b_hash: card.plan_b_hash.clone(),
+        plan_b_body: card.plan_b_body.clone(),
         approved_plan_hash: card.approved_plan_hash.clone(),
         submission_plan_hash: card.submission_plan_hash.clone(),
         all_checks_exact: card.all_checks_exact,
         revision_stale: card.revision_stale,
         reworks: card.reworks,
+        max_reworks: card.max_reworks,
         submissions: card.submissions,
+        max_submissions: card.max_submissions,
         plan_a_edge_cases: card.plan_a_edge_cases.clone(),
         plan_b_edge_cases: card.plan_b_edge_cases.clone(),
         turns: card.turns,
@@ -761,14 +812,18 @@ priv fn snapshot_to_card(move snap: SolveCardStateSnapshot) -> Option<SolveCard>
         discriminating_test: snap.discriminating_test,
         plan_a_agent: snap.plan_a_agent,
         plan_a_hash: snap.plan_a_hash,
+        plan_a_body: snap.plan_a_body,
         plan_b_agent: snap.plan_b_agent,
         plan_b_hash: snap.plan_b_hash,
+        plan_b_body: snap.plan_b_body,
         approved_plan_hash: snap.approved_plan_hash,
         submission_plan_hash: snap.submission_plan_hash,
         all_checks_exact: snap.all_checks_exact,
         revision_stale: snap.revision_stale,
         reworks: snap.reworks,
+        max_reworks: snap.max_reworks,
         submissions: snap.submissions,
+        max_submissions: snap.max_submissions,
         plan_a_edge_cases: snap.plan_a_edge_cases,
         plan_b_edge_cases: snap.plan_b_edge_cases,
         turns: snap.turns,
@@ -840,8 +895,10 @@ priv fn hydrate_existing_cards(
                     approved_plan_hash: rec.plan_hash.clone(),
                     all_checks_exact: mode == .ExactSolo,
                     revision_stale: rec_status == .StaleBlocked || latest_rev_stale,
+                    max_reworks: 5,
                     submissions: rev_count,
-                    max_turns: if mode == .ExactSolo { 2 } else { 6 },
+                    max_submissions: if mode == .ExactSolo { 4 } else { 6 },
+                    max_turns: if mode == .ExactSolo { 4 } else { 12 },
                 }
             }
         }
@@ -976,7 +1033,7 @@ priv fn tool_domain_error(code: str, detail: str) -> mcp.Tool.Result {
 
 priv fn map_solve_error(err: SolveError) -> mcp.Tool.Result {
     match err {
-        .InvalidScope => tool_domain_error("InvalidScope", "scope must contain 1..=4 unique safe relative paths")
+        .InvalidScope => tool_domain_error("InvalidScope", "scope must contain 1..=32 unique safe relative paths")
         .InvalidTransition => tool_domain_error("InvalidTransition", "invalid /solve state transition")
         .TerminalState => tool_domain_error("TerminalState", "card is already in a terminal state")
         .SelfReview => tool_domain_error("SelfReview", "reviewer cannot review own submission or review out of turn")
@@ -1101,14 +1158,30 @@ priv fn build_room_status_out(mut hub: McpHub) -> Result<RoomStatusOut, mcp.Tool
     let cards_out: Vec<CardSummaryOut> = Vec.with_capacity(card_recs.len())
     for rec in card_recs {
         let scope: Vec<str> = (try std.json.decode<Vec<str>>(rec.scope_json)).ok() ?? []
+        let bp = if hub.cards.get_view(rec.id) is .Some(card) {
+            mask_blind_plans(card)
+        } else {
+            MaskedBlindPlans {}
+        }
+        let masked_plan_hash = if rec.mode == "blind" && rec.status == "blind_planning" { "" } else { rec.plan_hash.clone() }
         cards_out.push(CardSummaryOut {
             id: rec.id.clone(),
             goal: rec.goal.clone(),
             mode: rec.mode.clone(),
             status: rec.status.clone(),
             base_commit_oid: rec.base_commit_oid.clone(),
-            plan_hash: rec.plan_hash.clone(),
+            plan_hash: masked_plan_hash,
             scope,
+            plan_a_submitted: bp.plan_a_submitted,
+            plan_b_submitted: bp.plan_b_submitted,
+            plan_a_agent: bp.plan_a_agent,
+            plan_b_agent: bp.plan_b_agent,
+            plan_a_hash: bp.plan_a_hash,
+            plan_b_hash: bp.plan_b_hash,
+            plan_a_body: bp.plan_a_body,
+            plan_b_body: bp.plan_b_body,
+            plan_a_edge_cases: bp.plan_a_edge_cases,
+            plan_b_edge_cases: bp.plan_b_edge_cases,
         })
     }
 
@@ -1203,6 +1276,18 @@ priv fn tool_solve_create(
 }
 
 priv fn tool_solve_plan(mut hub: McpHub, args: SolvePlanArgs) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    if args.agent.trim().is_empty() || contains_nul(args.agent) {
+        return tool_domain_error("InvalidInput", "agent must be non-empty without NUL bytes")
+    }
+    if args.hash.trim().is_empty() || contains_nul(args.hash) {
+        return tool_domain_error("InvalidInput", "hash must be non-empty without NUL bytes")
+    }
+    if args.plan_text.trim().is_empty() || args.plan_text.len() > MAX_PLAN_TEXT_BYTES || contains_nul(args.plan_text) {
+        return tool_domain_error("InvalidInput", "plan_text must be non-empty (<= $MAX_PLAN_TEXT_BYTES bytes) without NUL bytes")
+    }
+    if args.edge_cases.trim().is_empty() || contains_nul(args.edge_cases) {
+        return tool_domain_error("InvalidInput", "edge_cases must be non-empty without NUL bytes")
+    }
     let .Some(card) = hub.cards.get_cloned_str(args.card_id) else {
         return tool_domain_error("NotFound", "solve_card '${args.card_id}' not found")
     }
@@ -1215,6 +1300,7 @@ priv fn tool_solve_plan(mut hub: McpHub, args: SolvePlanArgs) -> mcp.Tool.Result
         .Plan {
             agent: args.agent.clone(),
             hash: args.hash.clone(),
+            plan_text: args.plan_text.clone(),
             edge_cases: args.edge_cases.clone(),
         },
         hub.policy,
@@ -1283,18 +1369,18 @@ priv fn precheck_submit_transition(
     if solve_terminal(card.status) { fail SolveError.TerminalState }
     if author.is_empty() || card.mode == .Debate { fail SolveError.InvalidTransition }
     if card.mode == .Blind {
-        if card.status != .Approved && card.status != .ReworkRequested {
+        if card.status != .Approved && card.status != .ReworkRequested && card.status != .StaleBlocked {
             fail SolveError.PlanNotApproved
         }
         if card.approved_plan_hash.is_empty() || plan_hash != card.approved_plan_hash {
             fail SolveError.PlanNotApproved
         }
-    } else if card.status != .Open && card.status != .ReworkRequested {
+    } else if card.status != .Open && card.status != .ReworkRequested && card.status != .StaleBlocked {
         fail SolveError.InvalidTransition
     }
     if card.mode == .ExactSolo && !card.all_checks_exact { fail SolveError.InvalidTransition }
     if exact_pass && card.mode != .ExactSolo { fail SolveError.InvalidTransition }
-    if card.submissions >= 2 { fail SolveError.TurnLimit }
+    if card.submissions >= card.max_submissions { fail SolveError.TurnLimit }
 }
 
 priv fn load_cited_files_at_head(
@@ -1342,9 +1428,6 @@ priv fn tool_solve_submit(mut hub: McpHub, args: SolveSubmitArgs) -> mcp.Tool.Re
     }
     if args.summary.trim().is_empty() || contains_nul(args.summary) {
         return tool_domain_error("InvalidInput", "summary must be non-empty without NUL bytes")
-    }
-    if args.citations.is_empty() {
-        return tool_domain_error("InvalidCitation", "at least one verified code citation is required")
     }
 
     let plan_hash = args.plan_hash ?? ""
@@ -1395,51 +1478,52 @@ priv fn tool_solve_submit(mut hub: McpHub, args: SolveSubmitArgs) -> mcp.Tool.Re
         return map_solve_error(e)
     }
 
-    // Verify every citation against HEAD read-only via `verify_citations`.
+    // Verify any attached citations against HEAD read-only via `verify_citations`.
     let (snap, git_store, tree_oid) = try {
         open_repo_bundle(hub.repo_path)?
     } catch {
         e => return map_repo_error(e)
     }
-    let loaded_files = load_cited_files_at_head(snap, mut git_store, tree_oid, args.citations.view_of())
-    let reply = ModelReply {
-        model: model.clone(),
-        summary: args.summary.clone(),
-        citations: args.citations.clone(),
-        usage: TokenUsage { input_tokens: in_tok, output_tokens: out_tok, cost_micro_usd: cost },
-    }
-    let verify_res = try verify_citations(reply, loaded_files)
-    if verify_res is .Err(pe) {
-        // Charge the dispatched call and persist incremented `turns` even on invalid citations.
-        if (try hub.store.record_budget_event(NewBudgetEvent {
-            room_id: hub.room_id.clone(),
-            card_id: .Some(args.card_id.clone()),
-            model: model.clone(),
-            calls_delta: 1,
-            input_tokens: in_tok,
-            output_tokens: out_tok,
-            cost_micro_usd: cost,
-            outcome: "invalid_citation",
-        })) is .Err(se) {
-            return map_store_error(se)
-        }
-        if (try persist_card_state(mut hub.store, args.card_id, dispatch_card)) is .Err(se) {
-            return map_store_error(se)
-        }
-        hub.cards.insert(args.card_id.clone(), move dispatch_card)
-        return map_provider_error(pe)
-    }
-
     let new_cites: Vec<NewCitation> = Vec.with_capacity(args.citations.len())
-    for c in args.citations {
-        new_cites.push(NewCitation {
-            path: c.path.clone(),
-            start_line: c.start_line,
-            end_line: c.end_line,
-            quote: c.quote.clone(),
-            verified: true,
-            blob_oid: lookup_loaded_blob_oid(loaded_files.view_of(), c.path),
-        })
+    if !args.citations.is_empty() {
+        let loaded_files = load_cited_files_at_head(snap, mut git_store, tree_oid, args.citations.view_of())
+        let reply = ModelReply {
+            model: model.clone(),
+            summary: args.summary.clone(),
+            citations: args.citations.clone(),
+            usage: TokenUsage { input_tokens: in_tok, output_tokens: out_tok, cost_micro_usd: cost },
+        }
+        let verify_res = try verify_citations(reply, loaded_files)
+        if verify_res is .Err(pe) {
+            // Charge the dispatched call and persist incremented `turns` even on invalid citations.
+            if (try hub.store.record_budget_event(NewBudgetEvent {
+                room_id: hub.room_id.clone(),
+                card_id: .Some(args.card_id.clone()),
+                model: model.clone(),
+                calls_delta: 1,
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+                cost_micro_usd: cost,
+                outcome: "invalid_citation",
+            })) is .Err(se) {
+                return map_store_error(se)
+            }
+            if (try persist_card_state(mut hub.store, args.card_id, dispatch_card)) is .Err(se) {
+                return map_store_error(se)
+            }
+            hub.cards.insert(args.card_id.clone(), move dispatch_card)
+            return map_provider_error(pe)
+        }
+        for c in args.citations {
+            new_cites.push(NewCitation {
+                path: c.path.clone(),
+                start_line: c.start_line,
+                end_line: c.end_line,
+                quote: c.quote.clone(),
+                verified: true,
+                blob_oid: lookup_loaded_blob_oid(loaded_files.view_of(), c.path),
+            })
+        }
     }
 
     let budget_ev = NewBudgetEvent {
@@ -1732,6 +1816,7 @@ priv fn tool_solve_arbitrate(mut hub: McpHub, args: SolveArbitrateArgs) -> mcp.T
     } catch {
         e => return map_store_error(e)
     }
+    let edge_ok = args.edge_cases_checked ?? false
     if args.accept {
         let acc_res = try solve_store_arbitrate_accept(
             mut hub.store,
@@ -1739,6 +1824,7 @@ priv fn tool_solve_arbitrate(mut hub: McpHub, args: SolveArbitrateArgs) -> mcp.T
             args.card_id,
             mut card,
             args.arbiter,
+            edge_ok,
             hub.policy,
             mut ledger,
         )
@@ -1758,7 +1844,7 @@ priv fn tool_solve_arbitrate(mut hub: McpHub, args: SolveArbitrateArgs) -> mcp.T
         }
     } else {
         let rej_res = try card.apply(
-            .Arbitrate { arbiter: args.arbiter.clone(), accept: false },
+            .Arbitrate { arbiter: args.arbiter.clone(), accept: false, edge_cases_checked: edge_ok },
             hub.policy,
             mut ledger,
         )
@@ -2515,7 +2601,7 @@ priv fn handle_get_prompt(mut session: mcp.Session, req: mcp.Prompt.Get) {
     let (desc, text) = match req.name {
         "solve-worker" => (
             "Worker role instructions for implementing and submitting a /solve card.",
-            "You are the implementation worker in Blood AI Room. $target_clause\n1. Call `room_status` to confirm the card scope (1-4 files), mode, and `HEAD` commit.\n2. Call `lease_acquire` on every file you plan to edit.\n3. Implement the fix cleanly within scope and run tests.\n4. Run `git commit` locally so your changes are present in local Git `HEAD` (citations are strictly verified against `HEAD`).\n5. Inspect exact 1-based lines via `evidence_read` and call `solve_submit` with verbatim `HEAD` citations.\n6. Call `lease_release` on your files and post a handoff note to `@reviewer` via `room_post`.",
+            "You are the implementation worker in Blood AI Room. $target_clause\n1. Call `room_status` to confirm the card scope (1-32 files), mode, and `HEAD` commit.\n2. Call `lease_acquire` on every file you plan to edit.\n3. Implement the fix cleanly within scope and run tests.\n4. Run `git commit` locally so your changes are present in local Git `HEAD`.\n5. Call `solve_submit` (citations are optional when diff review suffices; any attached citation must include a non-empty verbatim `HEAD` quote). If a card becomes `stale`, resubmit an updated revision via `solve_submit` to recover without canceling.\n6. Call `lease_release` on your files and post a handoff note to `@reviewer` via `room_post`.",
         )
         "solve-reviewer" => (
             "Independent reviewer role instructions for verifying a submitted /solve revision.",
@@ -2523,11 +2609,11 @@ priv fn handle_get_prompt(mut session: mcp.Session, req: mcp.Prompt.Get) {
         )
         "solve-blind-planner" => (
             "Independent planner role instructions for blind-mode planning.",
-            "You are an independent planner in Blood AI Room `blind` mode. $target_clause\n1. Read the card goal and inspect only the scoped repository files via `evidence_read` — do NOT peek at or copy any peer agent's plan.\n2. Design a minimal, testable solution and list concrete failure modes and boundary conditions in `edge_cases`.\n3. Submit your plan via `solve_plan` with a unique `hash` and non-empty `edge_cases`, then wait for explicit `solve_approve` before implementing.",
+            "You are an independent planner in Blood AI Room `blind` mode. $target_clause\n1. Read the card goal and inspect only the scoped repository files via `evidence_read` — peer plans stay masked until both Plan A and Plan B are submitted.\n2. Design a minimal, testable solution in `plan_text` and list concrete failure modes and boundary conditions in `edge_cases`.\n3. Submit your plan via `solve_plan` with a unique `hash`, non-empty `plan_text`, and non-empty `edge_cases`, then wait for explicit `solve_approve` before implementing.",
         )
         "solve-arbiter" => (
             "Independent arbiter role instructions for resolving a disputed /solve card.",
-            "You are the independent arbiter in Blood AI Room (`arbiter != author` and `arbiter != reviewer`). $target_clause\n1. Confirm the card is in `in_arbitration` and read its falsifiable `discriminating_test`.\n2. Inspect the diff (`evidence_diff`) and cited lines (`evidence_read`) objectively against the `discriminating_test`.\n3. Record your binding verdict with `solve_arbitrate` (`accept: true` or `accept: false`) and post the rationale via `room_post`.",
+            "You are the independent arbiter in Blood AI Room (`arbiter != author` and `arbiter != reviewer`). $target_clause\n1. Confirm the card is in `in_arbitration` and read its falsifiable `discriminating_test`.\n2. Inspect the diff (`evidence_diff`) and cited lines (`evidence_read`) objectively against the `discriminating_test`.\n3. Record your binding verdict with `solve_arbitrate` (`accept: true` or `accept: false`; for `blind` mode `accept: true`, verify both plans' edge cases and pass `edge_cases_checked: true`) and post the rationale via `room_post`.",
         )
         other => {
             let _ = session.reply_error(req.id, jsonrpc.RpcError.invalid_params("unknown prompt: $other"))

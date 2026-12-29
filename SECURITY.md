@@ -4,7 +4,7 @@
 
 | Version | Security updates |
 | --- | --- |
-| 0.4.x / latest release | Supported |
+| 0.5.x / latest release | Supported |
 | Earlier pre-alpha builds | Unsupported; upgrade to the latest release |
 
 ## Report a vulnerability privately

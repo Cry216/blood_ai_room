@@ -76,14 +76,19 @@ if [ -z "$path_json" ]; then
     echo 'No unleased nonempty HEAD-tracked UTF-8 text file with a valid scope path; try again when a lease expires.' >&2
     exit 1
 fi
-# A plain first-line word is verbatim; empty quotes still verify HEAD path and
-# 1-based bounds when a line is blank, escaped, or otherwise complex.
+# A plain first-line word produces a verbatim HEAD citation; otherwise omit
+# citations (empty-quote citations are rejected).
 quote=$(printf '%s\n' "$read_result" | awk '
     match($0, /"content":"   1 \| [A-Za-z0-9_]+/) {
         word = substr($0, RSTART + length("\"content\":\"   1 | "), RLENGTH - length("\"content\":\"   1 | "))
         print word
     }
 ')
+if [ -n "$quote" ]; then
+    cites_json="[{\"path\":$path_json,\"start_line\":1,\"end_line\":1,\"quote\":\"$quote\"}]"
+else
+    cites_json="[]"
+fi
 id="$(date +%s)-$$"
 fix="demo-fix-$id"
 blind="demo-blind-$id"
@@ -91,13 +96,13 @@ step 'Room connected' room_status '{}'
 step 'Kickoff posted' room_post '{"author":"orchestrator","body":"@claude @cursor Demo kickoff: inspect HEAD evidence and review the handoff."}'
 step 'Review card opened' solve_create "{\"card_id\":\"$fix\",\"goal\":\"Demonstrate verified HEAD evidence and independent review\",\"mode\":\"normal\",\"scope\":[$path_json]}"
 step 'Claude acquired file lease' lease_acquire "{\"card_id\":\"$fix\",\"path\":$path_json,\"agent\":\"claude\",\"ttl_ms\":120000}"
-step 'Verified revision submitted (budget charged)' solve_submit "{\"card_id\":\"$fix\",\"author\":\"claude\",\"summary\":\"Read the tracked source at HEAD and documented its first line for review; no repository files were changed.\",\"citations\":[{\"path\":$path_json,\"start_line\":1,\"end_line\":1,\"quote\":\"$quote\"}],\"model\":\"demo-claude\",\"input_tokens\":1200,\"output_tokens\":350,\"cost_micro_usd\":4200}"
+step 'Verified revision submitted (budget charged)' solve_submit "{\"card_id\":\"$fix\",\"author\":\"claude\",\"summary\":\"Read the tracked source at HEAD and documented its first line for review; no repository files were changed.\",\"citations\":$cites_json,\"model\":\"demo-claude\",\"input_tokens\":1200,\"output_tokens\":350,\"cost_micro_usd\":4200}"
 step 'Handoff posted' room_post "{\"author\":\"claude\",\"to_agent\":\"cursor\",\"kind\":\"handoff\",\"card_id\":\"$fix\",\"body\":\"@cursor Please independently review the HEAD-verified citation.\"}"
 step 'Cursor accepted revision' solve_review "{\"card_id\":\"$fix\",\"reviewer\":\"cursor\",\"accept\":true,\"edge_cases_checked\":true}"
 step 'Claude released file lease' lease_release "{\"path\":$path_json,\"agent\":\"claude\"}"
 step 'Blind card opened' solve_create "{\"card_id\":\"$blind\",\"goal\":\"Compare independent approaches to the tracked file\",\"mode\":\"blind\",\"scope\":[$path_json]}"
-step 'Claude proposed a blind plan' solve_plan "{\"card_id\":\"$blind\",\"agent\":\"claude\",\"hash\":\"claude-$id\",\"edge_cases\":\"Empty and short files; validate HEAD line bounds\"}"
-step 'Codex proposed an independent blind plan' solve_plan "{\"card_id\":\"$blind\",\"agent\":\"codex\",\"hash\":\"codex-$id\",\"edge_cases\":\"Unusual filenames and binary blobs; avoid unverified citations\"}"
+step 'Claude proposed a blind plan' solve_plan "{\"card_id\":\"$blind\",\"agent\":\"claude\",\"hash\":\"claude-$id\",\"plan_text\":\"1. Validate HEAD line bounds before reading.\\n2. Verify non-empty verbatim quotes against the tracked blob.\\n3. Add regression tests for empty and single-line files.\",\"edge_cases\":\"Empty and short files; validate HEAD line bounds\"}"
+step 'Codex proposed an independent blind plan' solve_plan "{\"card_id\":\"$blind\",\"agent\":\"codex\",\"hash\":\"codex-$id\",\"plan_text\":\"1. Reject binary and non-UTF-8 blobs up front.\\n2. Anchor diff review cleanly when citations are omitted.\\n3. Guard unusual paths against traversal and NUL bytes.\",\"edge_cases\":\"Unusual filenames and binary blobs; avoid unverified citations\"}"
 step 'Cursor holds a live 120-second lease' lease_acquire "{\"card_id\":\"$blind\",\"path\":$path_json,\"agent\":\"cursor\",\"ttl_ms\":120000}"
 step 'Chaos simulation passed' room_simulate '{"seed":42,"steps":60}'
 printf 'Demo ready: open http://127.0.0.1:8300/ (or your server port) and click Approve Plan on %s.\n' "$blind"

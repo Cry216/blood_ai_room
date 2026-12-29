@@ -6,6 +6,7 @@ priv struct ProtocolState {
     stale: bool = false,
     calls: u8 = 0,
     reworks: u8 = 0,
+    submissions: u8 = 0,
     reviewer: bool = false,
     arbiter: bool = false,
     dispute: bool = false,
@@ -17,7 +18,7 @@ priv enum ProtocolAction {
     RejectArbitration, Stale, Drift, Cancel, Idle,
 }
 @derive(Copy)
-priv struct ProtocolModel { stale_bug: bool = false, review_bug: bool = false }
+priv struct ProtocolModel { stale_bug: bool = false, review_bug: bool = false, stale_recover_bug: bool = false }
 
 priv fn protocol_next(m: ProtocolModel, s: ProtocolState, a: ProtocolAction) -> Option<ProtocolState> {
     let n = s
@@ -33,9 +34,17 @@ priv fn protocol_next(m: ProtocolModel, s: ProtocolState, a: ProtocolAction) -> 
     }
     match a {
         .Submit => {
-            if s.status is .Open | .ReworkRequested {
+            if s.status is .Open | .ReworkRequested | .StaleBlocked {
+                if s.submissions >= 2 {
+                    n.status = .BudgetHalted
+                    return .Some(n)
+                }
+                n.submissions += 1
+                if !m.stale_recover_bug { n.stale = false }
                 n.status = .Submitted
                 n.reviewer = false
+                n.arbiter = false
+                n.dispute = false
                 return .Some(n)
             }
         }
@@ -99,6 +108,8 @@ impl verify.Model<ProtocolState, ProtocolAction> for ProtocolModel {
             broken.push(verify.FailureId.invariant("INV-S3", .Custom("arbiter-gate")))
         }
         if s.calls > 2 { broken.push(verify.FailureId.invariant("INV-S6", .Custom("budget"))) }
+        if s.submissions > 2 { broken.push(verify.FailureId.invariant("INV-S7", .Custom("submission-cap"))) }
+        if s.status == .Submitted && s.stale { broken.push(verify.FailureId.invariant("INV-S8", .Custom("stale-recover-leak"))) }
     }
 }
 impl verify.Symmetric<ProtocolState> for ProtocolModel {
@@ -130,7 +141,7 @@ impl verify.Temporal<ProtocolState, ProtocolAction, ProtocolGoal, ProtocolLaw> f
 priv struct ProtocolSut { card: SolveCard, ledger: BudgetLedger, policy: BudgetPolicy }
 impl verify.Sut<ProtocolState, ProtocolAction> for ProtocolSut {
     fn reset(mut sut: Self) {
-        sut.card = solve_card(.Normal)
+        sut.card = compact_solve_card(.Normal)
         sut.ledger = BudgetLedger {}
     }
     fn apply(mut sut: Self, a: ProtocolAction) fails { verify.Refused } {
@@ -147,12 +158,13 @@ impl verify.Sut<ProtocolState, ProtocolAction> for ProtocolSut {
             .Idle => return,
         }
         let result = try sut.card.apply(event, sut.policy, mut sut.ledger)
-        if result is .Err(e) && !(e is .Budget { .. } | .RevisionStale) { fail verify.Refused {} }
+        if result is .Err(e) && !(e is .Budget { .. } | .TurnLimit | .RevisionStale) { fail verify.Refused {} }
     }
     fn observe(sut: Self) -> ProtocolState {
         ProtocolState {
             status: sut.card.status, stale: sut.card.revision_stale,
             calls: sut.ledger.calls_used.to_u8(), reworks: sut.card.reworks,
+            submissions: sut.card.submissions,
             reviewer: !sut.card.reviewer.is_empty(), arbiter: !sut.card.arbiter.is_empty(),
             dispute: sut.card.dispute, self_review: sut.card.author == sut.card.reviewer && !sut.card.reviewer.is_empty(),
         }
@@ -176,7 +188,7 @@ test "exhaustive normal protocol safety, liveness, and real-engine conformance" 
     if live is .Proved { stats: .Graph { states, edges, depth, .. } } {
         std.sys.Stdio.eprintln("solve-live states=$states edges=$edges depth=$depth")
     } else { assert false }
-    let sut = ProtocolSut { card: solve_card(.Normal), ledger: BudgetLedger {}, policy: solve_policy(2) }
+    let sut = ProtocolSut { card: compact_solve_card(.Normal), ledger: BudgetLedger {}, policy: solve_policy(2) }
     let conform = sp.try_conform(full.space, mut sut, .{ name: "solve-conform" })
     if conform is .Proved { stats: .Graph { states, edges, depth, .. } } {
         std.sys.Stdio.eprintln("solve-conform states=$states edges=$edges depth=$depth")
@@ -184,10 +196,13 @@ test "exhaustive normal protocol safety, liveness, and real-engine conformance" 
     }
 }
 
-test "verifier catches stale acceptance and self-review mutants with witnesses" {
+test "verifier catches stale acceptance, stale recovery leak, and self-review mutants with witnesses" {
     let stale = verify.spec<ProtocolModel, ProtocolState, ProtocolAction>(ProtocolModel { stale_bug: true })
         .try_explore(.{ name: "solve-stale-mutant" })
     assert stale.verdict is .Violated { witness: .Trace { .. }, .. }
+    let stale_rec = verify.spec<ProtocolModel, ProtocolState, ProtocolAction>(ProtocolModel { stale_recover_bug: true })
+        .try_explore(.{ name: "solve-stale-recover-mutant" })
+    assert stale_rec.verdict is .Violated { witness: .Trace { .. }, .. }
     let review = verify.spec<ProtocolModel, ProtocolState, ProtocolAction>(ProtocolModel { review_bug: true })
         .try_explore(.{ name: "solve-review-mutant" })
     assert review.verdict is .Violated { witness: .Trace { .. }, .. }
