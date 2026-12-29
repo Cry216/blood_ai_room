@@ -1,0 +1,122 @@
+namespace ai_room
+
+priv fn working_diff_fixture_entries(
+    mut store: git.object.Store, tree_oid: git.Oid, prefix: str,
+    mut paths: Vec<str>, mut oids: Vec<git.Oid>, mut modes: Vec<u32>, repo_dir: str,
+) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let tree = store.read_tree(tree_oid)?
+    for entry in tree.entries {
+        let path = "$prefix${entry.name}"
+        if (entry.mode & 0xF000u32) == 0x4000u32 {
+            working_diff_fixture_entries(mut store, entry.oid, "$path/", mut paths, mut oids, mut modes, repo_dir)?
+        } else {
+            paths.push(path.clone())
+            oids.push(entry.oid)
+            modes.push(entry.mode)
+            let bytes = store.read_blob(entry.oid)?
+            let abs = std.path.join(repo_dir, path)
+            let parent = std.path.join(repo_dir, prefix)
+            std.sys.Fs.make_dir_all(parent)?
+            std.sys.Fs.write(abs, bytes)?
+        }
+    }
+}
+
+priv fn working_diff_fixture_index_with(repo_dir: str, head: str, staged_path: str, staged_oid: Option<git.Oid>) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo = git.open(repo_dir)?
+    let store = git.object.Store.open(repo)?
+    let oid = git.Oid.from_hex(head)?
+    let commit = store.read_commit(oid)?
+    let paths: Vec<str> = []
+    let oids: Vec<git.Oid> = []
+    let modes: Vec<u32> = []
+    working_diff_fixture_entries(mut store, commit.tree, "", mut paths, mut oids, mut modes, repo_dir)?
+    for i in 0..paths.len() {
+        if paths[i] == staged_path && staged_oid is .Some(oid) { oids[i] = oid }
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("DIRC")
+    bytes.push_u32_be(2)
+    bytes.push_u32_be(paths.len().to_u32())
+    for i in 0..paths.len() {
+        for _ in 0..6 { bytes.push_u32_be(0) }
+        bytes.push_u32_be(modes[i])
+        bytes.push_u32_be(0)
+        bytes.push_u32_be(0)
+        bytes.push_u32_be(0)
+        for j in 0..20 { bytes.push_byte(oids[i].byte(j)) }
+        bytes.push_u16_be(paths[i].len().to_u16())
+        bytes.push_str(paths[i])
+        bytes.push_byte(0u8)
+        while (bytes.len() - 12) % 8 != 0 { bytes.push_byte(0u8) }
+    }
+    let checksum = std.crypto.sha1(bytes.view_of())
+    bytes.push_bytes(checksum[0..])
+    std.sys.Fs.write(std.path.join(repo.git_dir, "index"), std.bytes.Bytes.into_vec(move bytes))?
+}
+
+priv fn working_diff_fixture_index(repo_dir: str, head: str) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    working_diff_fixture_index_with(repo_dir, head, "", .None)?
+}
+
+test "working tree diff clean, unstaged hunk and section switches" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fixture = create_two_commit_fixture_repo(tmp.path())?
+        working_diff_fixture_index(fixture.repo_dir, fixture.commit2_oid)?
+        let clean = diff_working_tree(fixture.repo_dir, true, true)?
+        assert clean.files.is_empty() && clean.staged_count == 0 && clean.unstaged_count == 0
+        let path = std.path.join(fixture.repo_dir, "src/untouched.txt")
+        std.sys.write_text(path, "module untouched\nconst STABLE_SENTINEL = 43\n")?
+        let changed = diff_working_tree(fixture.repo_dir, true, true)?
+        assert changed.staged_count == 0 && changed.unstaged_count == 1
+        assert changed.files.len() == 1 && changed.files[0].section == "unstaged"
+        assert changed.files[0].unified_patch.contains("-const STABLE_SENTINEL = 42")
+        assert changed.files[0].unified_patch.contains("+const STABLE_SENTINEL = 43")
+        assert diff_working_tree(fixture.repo_dir, true, false)?.files.is_empty()
+        assert diff_working_tree(fixture.repo_dir, false, true)?.files.len() == 1
+    }
+}
+
+test "working tree diff never renders binary or malformed UTF-8 bytes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fixture = create_two_commit_fixture_repo(tmp.path())?
+        working_diff_fixture_index(fixture.repo_dir, fixture.commit2_oid)?
+        let path = std.path.join(fixture.repo_dir, "src/untouched.txt")
+        std.sys.Fs.write(path, [0xFFu8, 0xFEu8, 0x0Au8])?
+        let changed = diff_working_tree(fixture.repo_dir, false, true)?
+        assert changed.files.len() == 1 && changed.files[0].is_binary
+        assert changed.files[0].unified_patch.contains("Binary files differ")
+        std.sys.Fs.write(path, [0u8, 1u8, 2u8])?
+        let nul = diff_working_tree(fixture.repo_dir, false, true)?
+        assert nul.files.len() == 1 && nul.files[0].is_binary
+    }
+}
+
+
+test "working tree diff isolates staged changes from unstaged changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fixture = create_two_commit_fixture_repo(tmp.path())?
+        let blob = write_loose_object(std.path.join(fixture.repo_dir, ".git"), .Blob,
+            std.bytes.of_str("module untouched\nconst STABLE_SENTINEL = 44\n").view_of())?
+        working_diff_fixture_index_with(fixture.repo_dir, fixture.commit2_oid, "src/untouched.txt", .Some(blob))?
+        let staged = diff_working_tree(fixture.repo_dir, true, false)?
+        assert staged.staged_count == 1 && staged.unstaged_count == 0
+        assert staged.files.len() == 1 && staged.files[0].section == "staged"
+        assert staged.files[0].unified_patch.contains("+const STABLE_SENTINEL = 44")
+        let unstaged = diff_working_tree(fixture.repo_dir, false, true)?
+        assert unstaged.staged_count == 0 && unstaged.unstaged_count == 1
+        assert unstaged.files.len() == 1 && unstaged.files[0].section == "unstaged"
+        assert unstaged.files[0].unified_patch.contains("-const STABLE_SENTINEL = 44")
+    }
+}
+
+test "working diff display path replaces terminal controls" {
+    assert working_diff_display_path("src/escape\u{1b}[31m.txt") == "src/escape?[31m.txt"
+    assert working_diff_display_path("src/line\nname") == "src/line?name"
+}
