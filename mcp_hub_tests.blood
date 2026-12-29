@@ -114,7 +114,7 @@ test "MCP dual-era lifecycle: 2025-11-25 handshake and 2026-07-28 stateless disc
         let list_resp = mcp_test_send_one(mut hub, mut s2025, mcp_test_rpc_req("2", "tools/list", "{}"))?
         let list_val = mcp_test_result_val(list_resp)?
         let .Some(tools_arr) = list_val.get_view("tools") else { assert false; return }
-        assert tools_arr.len() == 21
+        assert tools_arr.len() == 22
 
         let call_resp = mcp_test_send_one(mut hub, mut s2025, mcp_test_legacy_tool_call("3", "evidence_list", "{}"))?
         let call_val = mcp_test_result_val(call_resp)?
@@ -814,11 +814,12 @@ test "MCP semantic evidence and deterministic room simulation expose validated s
         let session = new_mcp_session()?
         let list = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_req("1", "tools/list", ""))?)?
         let .Some(tools) = list.get_view("tools") else { assert false; return }
-        assert tools.len() == 21
+        assert tools.len() == 22
         let symbol_tool = false
         let simulate_tool = false
         let debate_tool = false
         let synthesize_tool = false
+        let working_diff_tool = false
         for i in 0..tools.len() {
             let .Some(item) = tools.at_view(i) else { assert false; return }
             let .Some(name) = item.get_view("name") else { assert false; return }
@@ -826,8 +827,9 @@ test "MCP semantic evidence and deterministic room simulation expose validated s
             if name.as_str() == .Some("room_simulate") { simulate_tool = true }
             if name.as_str() == .Some("solve_debate") { debate_tool = true }
             if name.as_str() == .Some("solve_synthesize") { synthesize_tool = true }
+            if name.as_str() == .Some("evidence_working_diff") { working_diff_tool = true }
         }
-        assert symbol_tool && simulate_tool && debate_tool && synthesize_tool
+        assert symbol_tool && simulate_tool && debate_tool && synthesize_tool && working_diff_tool
 
         let heads: [str; 3] = [fx.base.clone(), fx.shifted.clone(), fx.mutated.clone()]
         let expected: [str; 3] = ["exact_fresh", "cosmetic_shift", "symbol_mutated"]
@@ -1232,5 +1234,160 @@ test "MCP v0.5.0: true blind isolation, 32-file scope, optional citations, empty
         let .Some(card) = snapshot_to_card(move decoded) else { assert false; return }
         assert card.plan_a_body == "" && card.plan_b_body == ""
         assert card.max_reworks == 5 && card.max_submissions == 6 && card.max_turns == 6
+    }
+}
+
+test "MCP tool #22 evidence_working_diff, read-only annotations, prompt docs, and room_status test_cmd plumbing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_mcp_wdiff_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        working_diff_fixture_index(fx.repo_dir, fx.commit2_oid)?
+        let db_path = std.path.join(tmp.path(), "wdiff.db")
+
+        // Fail-closed runtime config checks on McpHub.open
+        let bad_configs: Vec<(str, Vec<str>)> = [
+            ("   ", []),
+            ("/bad\0wt", []),
+            ("", ["   "]),
+            ("", ["blood", "a\0b"]),
+        ]
+        for cfg_pair in bad_configs {
+            match try McpHub.open(db_path, fx.repo_dir, default_mcp_budget_policy(), cfg_pair.0, cfg_pair.1) {
+                .Ok(h) => { McpHub.close(move h); assert false }
+                .Err(.InvalidConfig { .. }) => ()
+                .Err(_) => { assert false }
+            }
+        }
+
+        // Default hub (test_cmd disabled): room_status reports test_cmd_enabled=false, test_cmd_display=""
+        {
+            let hub = McpHub.open(db_path, fx.repo_dir)?
+            defer McpHub.close(move hub)
+            let s = new_mcp_session()?
+
+            let st0 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("1", "room_status", "{}"))?)?
+            let .Some(sc0) = st0.get_view("structuredContent") else { assert false; return }
+            assert sc0.get_view("test_cmd_enabled") is .Some(e) && e.as_bool() == .Some(false)
+            assert sc0.get_view("test_cmd_display") is .Some(d) && d.as_str() == .Some("")
+        }
+
+        // Hub with opt-in worktrees_dir + test_cmd enabled
+        let wt_dir = std.path.join(tmp.path(), "wt_root")
+        let hub = McpHub.open(db_path, fx.repo_dir, default_mcp_budget_policy(), wt_dir, ["blood", "test", "--show-output"])?
+        defer McpHub.close(move hub)
+        let s = new_mcp_session()?
+        mcp_test_handshake_2025(mut hub, mut s)?
+
+        // 1. tools/list has 22 tools and evidence_working_diff carries read-only annotations
+        let tl = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_rpc_req("2", "tools/list", "{}"))?)?
+        let .Some(tools) = tl.get_view("tools") else { assert false; return }
+        assert tools.len() == 22
+        let found_ro = false
+        for i in 0..tools.len() {
+            let .Some(item) = tools.at_view(i) else { assert false; return }
+            if item.get_view("name") is .Some(n) && n.as_str() == .Some("evidence_working_diff") {
+                if item.get_view("annotations") is .Some(ann) {
+                    let ro = ann.get_view("readOnlyHint") is .Some(v) && v.as_bool() == .Some(true)
+                    let non_destr = ann.get_view("destructiveHint") is .Some(v) && v.as_bool() == .Some(false)
+                    let idem = ann.get_view("idempotentHint") is .Some(v) && v.as_bool() == .Some(true)
+                    let closed_world = ann.get_view("openWorldHint") is .Some(v) && v.as_bool() == .Some(false)
+                    found_ro = ro && non_destr && idem && closed_world
+                }
+            }
+        }
+        assert found_ro
+
+        // 2. Clean working tree returns empty files and zero counts
+        let clean = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_legacy_tool_call("3", "evidence_working_diff", "{}"))?)?
+        assert !mcp_test_is_tool_error(clean)
+        let .Some(c_sc) = clean.get_view("structuredContent") else { assert false; return }
+        assert c_sc.get_view("base_commit_oid") is .Some(b) && b.as_str() == .Some(fx.commit2_oid.clone())
+        assert c_sc.get_view("staged_count") is .Some(sc) && sc.as_u64() == .Some(0)
+        assert c_sc.get_view("unstaged_count") is .Some(uc) && uc.as_u64() == .Some(0)
+        assert c_sc.get_view("truncated") is .Some(tr) && tr.as_bool() == .Some(false)
+        assert c_sc.get_view("files") is .Some(fs) && fs.len() == 0
+
+        // 3. Modify tracked file in working tree -> unstaged diff hunk returned, staged/unstaged toggles respected
+        std.sys.write_text(std.path.join(fx.repo_dir, "src/untouched.txt"), "module untouched\nconst STABLE_SENTINEL = 99\n")?
+
+        let dirty = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_legacy_tool_call("4", "evidence_working_diff", "{}"))?)?
+        assert !mcp_test_is_tool_error(dirty)
+        let .Some(d_sc) = dirty.get_view("structuredContent") else { assert false; return }
+        assert d_sc.get_view("staged_count") is .Some(sc2) && sc2.as_u64() == .Some(0)
+        assert d_sc.get_view("unstaged_count") is .Some(uc2) && uc2.as_u64() == .Some(1)
+        let .Some(d_files) = d_sc.get_view("files") else { assert false; return }
+        assert d_files.len() == 1
+        let .Some(f0) = d_files.at_view(0) else { assert false; return }
+        assert f0.get_view("path") is .Some(p) && p.as_str() == .Some("src/untouched.txt")
+        assert f0.get_view("section") is .Some(sec) && sec.as_str() == .Some("unstaged")
+        assert f0.get_view("kind") is .Some(k) && k.as_str() == .Some("modified")
+        assert f0.get_view("is_binary") is .Some(ib) && ib.as_bool() == .Some(false)
+        assert f0.get_view("unified_patch") is .Some(up)
+            && (up.as_str() ?? "").contains("-const STABLE_SENTINEL = 42")
+            && (up.as_str() ?? "").contains("+const STABLE_SENTINEL = 99")
+
+        // Staged-only returns 0 files when only unstaged exists
+        let staged_only = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_legacy_tool_call("5", "evidence_working_diff", r#"{"staged":true,"unstaged":false}"#))?)?
+        assert !mcp_test_is_tool_error(staged_only)
+        let .Some(so_sc) = staged_only.get_view("structuredContent") else { assert false; return }
+        assert so_sc.get_view("files") is .Some(sfs) && sfs.len() == 0
+
+        // Unstaged-only returns the 1 unstaged file
+        let unstaged_only = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_legacy_tool_call("6", "evidence_working_diff", r#"{"staged":false,"unstaged":true}"#))?)?
+        assert !mcp_test_is_tool_error(unstaged_only)
+        let .Some(uo_sc) = unstaged_only.get_view("structuredContent") else { assert false; return }
+        assert uo_sc.get_view("files") is .Some(ufs) && ufs.len() == 1
+
+        // Both false rejected with InvalidInput
+        let both_false = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_legacy_tool_call("7", "evidence_working_diff", r#"{"staged":false,"unstaged":false}"#))?)?
+        assert mcp_test_is_tool_error(both_false)
+        assert mcp_test_first_text(both_false).contains("InvalidInput")
+
+        // Unknown field denied with JSON-RPC -32602
+        let unknown_field = mcp_test_send_one(mut hub, mut s, mcp_test_legacy_tool_call("8", "evidence_working_diff", r#"{"extra":true}"#))?
+        assert unknown_field.is_err()
+        assert unknown_field.error() is .Some(ue) && ue.code == jsonrpc.ERR_INVALID_PARAMS
+
+        // 4. Staged diff isolation AND combined staged+unstaged default call via staged index entry
+        let blob = write_loose_object(std.path.join(fx.repo_dir, ".git"), .Blob,
+            std.bytes.of_str("module untouched\nconst STABLE_SENTINEL = 55\n").view_of())?
+        working_diff_fixture_index_with(fx.repo_dir, fx.commit2_oid, "src/untouched.txt", .Some(blob))?
+        let staged_hit = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_legacy_tool_call("9", "evidence_working_diff", r#"{"staged":true,"unstaged":false}"#))?)?
+        assert !mcp_test_is_tool_error(staged_hit)
+        let .Some(sh_sc) = staged_hit.get_view("structuredContent") else { assert false; return }
+        assert sh_sc.get_view("staged_count") is .Some(ssc) && ssc.as_u64() == .Some(1)
+        assert sh_sc.get_view("unstaged_count") is .Some(suc) && suc.as_u64() == .Some(0)
+        assert sh_sc.get_view("files") is .Some(shf) && shf.len() == 1
+            && shf.at_view(0) is .Some(sf0)
+            && sf0.get_view("section") is .Some(ssec) && ssec.as_str() == .Some("staged")
+            && sf0.get_view("unified_patch") is .Some(sup) && (sup.as_str() ?? "").contains("+const STABLE_SENTINEL = 55")
+
+        // Default {} returns BOTH staged (HEAD -> index = 55) and unstaged (index = 55 -> worktree = 42)
+        let both_hit = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_legacy_tool_call("91", "evidence_working_diff", "{}"))?)?
+        assert !mcp_test_is_tool_error(both_hit)
+        let .Some(bh_sc) = both_hit.get_view("structuredContent") else { assert false; return }
+        assert bh_sc.get_view("staged_count") is .Some(bsc) && bsc.as_u64() == .Some(1)
+        assert bh_sc.get_view("unstaged_count") is .Some(buc) && buc.as_u64() == .Some(1)
+        assert bh_sc.get_view("files") is .Some(bhf) && bhf.len() == 2
+            && bhf.at_view(0) is .Some(bf0) && bf0.get_view("section") is .Some(bs0) && bs0.as_str() == .Some("staged")
+            && bhf.at_view(1) is .Some(bf1) && bf1.get_view("section") is .Some(bs1) && bs1.as_str() == .Some("unstaged")
+
+        // 5. room_status & airoom://room/status surface test_cmd_enabled and test_cmd_display
+        let st1 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_legacy_tool_call("10", "room_status", "{}"))?)?
+        let .Some(sc1) = st1.get_view("structuredContent") else { assert false; return }
+        assert sc1.get_view("test_cmd_enabled") is .Some(e1) && e1.as_bool() == .Some(true)
+        assert sc1.get_view("test_cmd_display") is .Some(d1) && d1.as_str() == .Some("blood test --show-output")
+
+        let res_st = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_rpc_req("11", "resources/read", r#"{"uri":"airoom://room/status"}"#))?)?
+        assert std.json.encode(res_st).contains("blood test --show-output")
+
+        // 6. Instructions, workflow cheatsheet, solve-worker, and solve-reviewer mention evidence_working_diff
+        assert MCP_SERVER_INSTRUCTIONS.contains("evidence_working_diff")
+        assert WORKFLOW_CHEATSHEET_MD.contains("evidence_working_diff")
+        for pname in ["solve-worker", "solve-reviewer"] {
+            let p_res = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_rpc_req("12", "prompts/get", "{\"name\":\"$pname\"}"))?)?
+            assert std.json.encode(p_res).contains("evidence_working_diff")
+        }
     }
 }

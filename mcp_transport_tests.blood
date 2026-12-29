@@ -135,7 +135,7 @@ test "HTTP-MCP loopback security fence: health, 401 auth, 403 Host/Origin, 413 b
                 let tl1 = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_rpc_req("11", "tools/list", "{}"), secret, sid1, "")?)?
                 assert tl1.status == 200
                 let tl1_val = mcp_test_result_val(jsonrpc.parse_response_bytes(tl1.bytes())?)?
-                assert tl1_val.get_view("tools") is .Some(ts) && ts.len() == 21
+                assert tl1_val.get_view("tools") is .Some(ts) && ts.len() == 22
 
                 let mk_card = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_legacy_tool_call("12", "solve_create", r#"{"card_id":"c-shared","goal":"Shared lease test","mode":"normal","scope":["src/budget.txt"]}"#), secret, sid1, "")?)?
                 assert mk_card.status == 200
@@ -1070,6 +1070,130 @@ test "HTTP-MCP enforces auth and serves prompts/resources in 2026-07-28 stateles
             assert miss_rpc.is_err()
             assert miss_rpc.error() is .Some(err) && err.code == jsonrpc.ERR_INVALID_PARAMS
             assert missing.text()?.contains("airoom://room/nope")
+        }
+    }
+}
+
+test "CLI --working-diff parser, runner, and opt-in --test-cmd / --worktrees-dir fail-closed validation" {
+    // 1. --working-diff arg parsing (default / --staged / --unstaged / reject missing, conflicting, unknown)
+    let .Ok(wd_def) = parse_working_diff_cli_args(["--working-diff", "/repo"]) else { assert false; return }
+    assert wd_def.repo_path == "/repo" && wd_def.include_staged && wd_def.include_unstaged
+
+    let .Ok(wd_st) = parse_working_diff_cli_args(["--working-diff", "/repo", "--staged"]) else { assert false; return }
+    assert wd_st.repo_path == "/repo" && wd_st.include_staged && !wd_st.include_unstaged
+
+    let .Ok(wd_un) = parse_working_diff_cli_args(["--working-diff", "/repo", "--unstaged"]) else { assert false; return }
+    assert wd_un.repo_path == "/repo" && !wd_un.include_staged && wd_un.include_unstaged
+
+    assert parse_working_diff_cli_args(["--working-diff"]) is .Err(_)
+    assert parse_working_diff_cli_args(["--working-diff", "--staged"]) is .Err(_)
+    assert parse_working_diff_cli_args(["--working-diff", "   "]) is .Err(_)
+    assert parse_working_diff_cli_args(["--working-diff", "/bad\0repo"]) is .Err(_)
+    assert parse_working_diff_cli_args(["--working-diff", "/repo", "--bad-flag"]) is .Err(_)
+    assert parse_working_diff_cli_args(["--working-diff", "/repo", "--staged", "--unstaged"]) is .Err(_)
+    assert parse_working_diff_cli_args(["--working-diff", "/repo", "--staged", "--staged"]) is .Err(_)
+    assert usage_text().contains("--working-diff <repo_path> [--staged | --unstaged]")
+    assert usage_text().contains("--worktrees-dir <DIR>")
+    assert usage_text().contains("--test-cmd [--] <PROG> [ARGS...]")
+
+    // 2. --test-cmd terminal flag parsing (PowerShell without "--" AND POSIX with leading "--")
+    let .Ok(s_ps) = parse_start_cli_args(["start", "/repo", "--port", "8310", "--worktrees-dir", "  /wt/root  ", "--test-cmd", "blood", "test", "--show-output"], 1) else { assert false; return }
+    assert s_ps.repo_path == "/repo" && s_ps.port == 8310 && s_ps.runtime.worktrees_dir == "/wt/root"
+    assert s_ps.runtime.test_cmd == ["blood", "test", "--show-output"]
+
+    let .Ok(s_posix) = parse_start_cli_args(["start", "/repo", "--port", "8311", "--test-cmd", "--", "blood", "test", "--", "--nocapture"], 1) else { assert false; return }
+    assert s_posix.port == 8311
+    assert s_posix.runtime.test_cmd == ["blood", "test", "--", "--nocapture"]
+
+    // Terminal --test-cmd consumes subsequent --port without mutating server port
+    let .Ok(w_term) = parse_mcp_http_cli_args("--web", ["--web", "room.db", "/repo", "--port", "9001", "--worktrees-dir", "/wt", "--test-cmd", "cargo", "test", "--port", "9999"]) else { assert false; return }
+    assert w_term.db_path == "room.db" && w_term.repo_path == "/repo" && w_term.port == 9001
+    assert w_term.runtime.worktrees_dir == "/wt"
+    assert w_term.runtime.test_cmd == ["cargo", "test", "--port", "9999"]
+
+    let .Ok(h_posix) = parse_mcp_http_cli_args("--hub-tui", ["--hub-tui", "room.db", "/repo", "--test-cmd", "--", "pytest", "-q"]) else { assert false; return }
+    assert h_posix.port == DEFAULT_MCP_HTTP_PORT && h_posix.runtime.test_cmd == ["pytest", "-q"]
+
+    let .Ok(m_ps) = parse_mcp_http_cli_args("--mcp-http", ["--mcp-http", "room.db", "/repo", "--worktrees-dir", "/wt2", "--test-cmd", "blood", "test"]) else { assert false; return }
+    assert m_ps.runtime.worktrees_dir == "/wt2" && m_ps.runtime.test_cmd == ["blood", "test"]
+
+    // 3. Fail-closed --test-cmd validation (empty, "--" only, blank prog, NUL byte, >32 args)
+    assert parse_start_cli_args(["start", ".", "--test-cmd"], 1) is .Err(_)
+    assert parse_start_cli_args(["start", ".", "--test-cmd", "--"], 1) is .Err(_)
+    assert parse_start_cli_args(["start", ".", "--test-cmd", "   "], 1) is .Err(_)
+    assert parse_start_cli_args(["start", ".", "--test-cmd", "blood", "bad\0arg"], 1) is .Err(_)
+    assert parse_mcp_http_cli_args("--web", ["--web", "a.db", ".", "--test-cmd"]) is .Err(_)
+    assert parse_mcp_http_cli_args("--mcp-http", ["--mcp-http", "a.db", ".", "--test-cmd", "--"]) is .Err(_)
+    assert parse_mcp_http_cli_args("--hub-tui", ["--hub-tui", "a.db", ".", "--test-cmd", "a\0b"]) is .Err(_)
+
+    let too_many: Vec<str> = ["start", ".", "--test-cmd"]
+    for i in 0..33u64 { too_many.push("arg$i") }
+    assert parse_start_cli_args(too_many, 1) is .Err(_)
+
+    // 4. Fail-closed --worktrees-dir validation (missing, blank, whitespace, NUL, adjacent flag swallowing)
+    assert parse_start_cli_args(["start", ".", "--worktrees-dir"], 1) is .Err(_)
+    assert parse_start_cli_args(["start", ".", "--worktrees-dir", ""], 1) is .Err(_)
+    assert parse_start_cli_args(["start", ".", "--worktrees-dir", "   \t "], 1) is .Err(_)
+    assert parse_start_cli_args(["start", ".", "--worktrees-dir", "/bad\0dir"], 1) is .Err(_)
+    assert parse_start_cli_args(["start", ".", "--worktrees-dir", "--tui"], 1) is .Err(_)
+    assert parse_start_cli_args(["start", ".", "--worktrees-dir", "--test-cmd"], 1) is .Err(_)
+    assert parse_start_cli_args(["start", "--worktrees-dir", "--test-cmd"], 1) is .Err(_)
+    assert parse_mcp_http_cli_args("--web", ["--web", "a.db", ".", "--worktrees-dir"]) is .Err(_)
+    assert parse_mcp_http_cli_args("--web", ["--web", "a.db", ".", "--worktrees-dir", "  "]) is .Err(_)
+    assert parse_mcp_http_cli_args("--web", ["--web", "a.db", ".", "--worktrees-dir", "--test-cmd"]) is .Err(_)
+    assert parse_mcp_http_cli_args("--hub-tui", ["--hub-tui", "a.db", ".", "--worktrees-dir", "/bad\0wt"]) is .Err(_)
+    assert parse_mcp_http_cli_args("--hub-tui", ["--hub-tui", "a.db", ".", "--worktrees-dir", "--port", "8300"]) is .Err(_)
+
+    // 5. Stderr runtime config logger sanitizes escapes and stays silent when disabled
+    provide { std.sys.Stdio.Capture } {
+        log_runtime_config(McpHubRuntimeConfig {})
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+
+        log_runtime_config(McpHubRuntimeConfig {
+            worktrees_dir: "/tmp/wt\x1b[31m",
+            test_cmd: ["blood", "test", "ok\x1b]2;pwn\x07"],
+        })
+        let err_out = std.sys.Stdio.Capture.stderr_text()?
+        assert err_out.contains("Worktrees dir: /tmp/wt")
+        assert err_out.contains("Test cmd: blood test ok")
+        assert !err_out.contains("\x1b") && !err_out.contains("\x07")
+    }
+
+    // 6. run_working_diff end-to-end on real fixture repo (clean + dirty + non-git exit 1)
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cli_wdiff_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        working_diff_fixture_index(fx.repo_dir, fx.commit2_oid)?
+
+        provide { std.sys.Stdio.Capture } {
+            assert run_working_diff(WorkingDiffCliArgs {
+                repo_path: fx.repo_dir.clone(),
+                include_staged: true,
+                include_unstaged: true,
+            }) == 0
+            let clean_out = std.sys.Stdio.Capture.stdout_text()?
+            assert clean_out.contains("Working Tree Diff") && clean_out.contains("staged: 0, unstaged: 0")
+        }
+
+        std.sys.write_text(std.path.join(fx.repo_dir, "src/untouched.txt"), "module untouched\nconst STABLE_SENTINEL = 77\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert run_working_diff(WorkingDiffCliArgs {
+                repo_path: fx.repo_dir.clone(),
+                include_staged: false,
+                include_unstaged: true,
+            }) == 0
+            let dirty_out = std.sys.Stdio.Capture.stdout_text()?
+            assert dirty_out.contains("[unstaged] src/untouched.txt")
+            assert dirty_out.contains("+const STABLE_SENTINEL = 77")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            assert run_working_diff(WorkingDiffCliArgs {
+                repo_path: tmp.path().clone(),
+                include_staged: true,
+                include_unstaged: true,
+            }) == 1
         }
     }
 }

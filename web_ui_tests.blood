@@ -35,7 +35,7 @@ test "Web UI shell is offline and no data or secret leaks before authorization" 
             assert html.contains("submitted (hidden until Plan B arrives)")
             assert html.contains("resubmit an updated revision via solve_submit to recover")
             assert html.contains("function renderView(force=false){if(!S.data)return;")
-            assert html.contains("function wipeWorkspace()") && html.contains("['board','view','feed','budget','leases','dialog']") && html.contains("const seq=++codeSeq,isDiff=S.diff")
+            assert html.contains("function wipeWorkspace()") && html.contains("['board','view','feed','budget','leases','dialog']") && html.contains("const seq=++codeSeq,mode=S.codeMode,isDiff=mode!=='file'")
             assert html.contains("const diffCls=isDiff?")
             let evil_host = http.Call.execute(http.ClientRequest.get("http://evil.com/"))?
             assert evil_host.status == 403
@@ -320,6 +320,82 @@ test "Web UI v0.4.1 ships offline SVG brand avatars, inline favicon, a11y focus 
             assert html.contains("posLbl.htmlFor='debate-position'") && html.contains("sumLbl.htmlFor='synth-summary'")
             assert html.contains(r#"for="unlock-token""#)
             assert !html.contains(".repo-meta{display:none}")
+        }
+    }
+}
+
+test "Web UI v0.6.0 Wave 1: 3-mode Working Tree diff, post-approval View Plans modal, and /api/overview test_cmd indicator" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("web_v060_w1_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        working_diff_fixture_index(fx.repo_dir, fx.commit2_oid)?
+
+        // 1. Default hub (test_cmd disabled): /api/overview reports test_cmd_enabled:false, test_cmd_display:""
+        {
+            let state = open_mcp_http_state(std.path.join(tmp.path(), "w1_off.db"), fx.repo_dir)?
+            let cfg = McpHttpConfig {}
+            provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+                let ov = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/api/overview"))?
+                assert ov.status == 200
+                let val = std.json.Value.parse(ov.text()?)?
+                assert val.get_view("test_cmd_enabled") is .Some(e) && e.as_bool() == .Some(false)
+                assert val.get_view("test_cmd_display") is .Some(d) && d.as_str() == .Some("")
+            }
+        }
+
+        // 2. Hub with opt-in test_cmd: /api/overview exposes test_cmd_enabled:true & sanitized test_cmd_display,
+        //    and HTML ships Working Tree mode, View Plans modal, test-cmd pill, zero innerHTML, zero external URLs
+        let state = open_mcp_http_state(
+            std.path.join(tmp.path(), "w1_on.db"),
+            fx.repo_dir,
+            default_mcp_budget_policy(),
+            std.path.join(tmp.path(), "wt"),
+            ["blood", "test", "--show-output"],
+        )?
+        let cfg = McpHttpConfig {}
+        provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+            let shell = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/"))?
+            assert shell.status == 200
+            let html = shell.text()?
+            assert !html.contains("innerHTML")
+            assert !html.contains("https://")
+            assert !html.contains("src=\"http://") && !html.contains("href=\"http://")
+
+            // 3-mode Code & Diff (File / Commit Diff / Working Tree) + race guard + truncation & clean text
+            assert html.contains("codeMode:'file'")
+            assert html.contains("button('Working Tree'")
+            assert html.contains("call('evidence_working_diff',{staged:true,unstaged:true})")
+            assert html.contains("'# ['+f.section+'] '+f.path")
+            assert html.contains("Working tree is clean.")
+            assert html.contains("Working tree diff truncated")
+            assert html.contains("if(seq!==codeSeq||!$('code-output')||output!==$('code-output'))return;")
+
+            // Post-approval read-only View Plans modal (no approval buttons, Approved badge, single Close button)
+            assert html.contains("c.mode==='blind'&&c.status!=='blind_planning'&&c.status!=='plan_ready'&&(c.plan_a_hash||c.plan_b_hash)")
+            assert html.contains("button('View Plans',()=>viewPlans(c),'btn')")
+            assert html.contains("function viewPlans(c)")
+            assert html.contains("Blind Plans · Read-Only")
+            assert html.contains("E('span','status','Approved')")
+            assert html.contains("button('Close',closeModal,'btn primary')")
+
+            // Test-cmd pill hidden by default, populated when enabled, cleared on wipeWorkspace
+            assert html.contains("id=\"test-cmd-badge\" hidden")
+            assert html.contains("Test cmd: '+d.test_cmd_display")
+
+            let ov = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/api/overview"))?
+            assert ov.status == 200
+            let val = std.json.Value.parse(ov.text()?)?
+            assert val.get_view("test_cmd_enabled") is .Some(e) && e.as_bool() == .Some(true)
+            assert val.get_view("test_cmd_display") is .Some(d) && d.as_str() == .Some("blood test --show-output")
+
+            // End-to-end /mcp call to evidence_working_diff works from Web UI transport
+            std.sys.write_text(std.path.join(fx.repo_dir, "src/untouched.txt"), "module untouched\nconst STABLE_SENTINEL = 88\n")?
+            let wd = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("1", "evidence_working_diff", r#"{"staged":true,"unstaged":true}"#), "")?)?
+            assert wd.status == 200
+            let wd_val = mcp_test_result_val(jsonrpc.parse_response_bytes(wd.bytes())?)?
+            assert !mcp_test_is_tool_error(wd_val)
+            assert wd.text()?.contains("+const STABLE_SENTINEL = 88")
         }
     }
 }

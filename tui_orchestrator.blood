@@ -5,6 +5,9 @@ pub enum OrchestratorMsg {
     Tab(u64)
     Select(u64)
     SelectFile(u64)
+    EvidenceFile
+    EvidenceCommitDiff
+    EvidenceWorkingDiff
     StartSearch
     StartChatCompose
     ApproveRequest
@@ -58,6 +61,8 @@ pub struct OrchestratorState {
     pub scroll: u64 = 0
     pub show_diff: bool = false
     pub diff_text: str = ""
+    pub show_working_diff: bool = false
+    pub working_diff_text: str = ""
     pub confirming: bool = false
     pub pending_approve_hash: str = ""
     pub confirming_cancel: bool = false
@@ -530,9 +535,9 @@ pub fn draw_orchestrator(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>)
             }
         }
         let hints = if width >= 115u16 {
-            "1-5/←→ tabs  ↑↓/jk nav  PgUp/Dn pg  n/x/g card  m chat  v diff  / find  r sync  q quit"
+            "1-5/←→ tabs  ↑↓/jk nav  PgUp/Dn pg  n/x/g card  m chat  v/w diff  / find  r sync  q quit"
         } else if width >= 90u16 {
-            "1-5/←→ tabs  ↑↓ nav  n/x/g card  m chat  v diff  / find  q quit"
+            "1-5/←→ tabs  ↑↓ nav  n/x/g card  m chat  v/w diff  / find  q quit"
         } else {
             "1-5 tabs  ↑↓ nav  / find  r sync  q quit"
         }
@@ -967,6 +972,98 @@ priv fn draw_card_detail(
     }
 }
 
+priv fn load_commit_diff_into(mut s: OrchestratorState) needs { std.sys.Fs } {
+    s.diff_text = "Select a /solve card with a valid base commit to view its diff."
+    if s.snapshot.cards.get_view(s.selected) is .Some(item) {
+        let result = try diff_commits(s.repo_path, item.card.base_commit_oid, s.screen.commit_oid)
+        s.diff_text = match result {
+            .Ok(diff) => format_commit_diff(diff)
+            .Err(_) => "Diff unavailable for this base commit."
+        }
+    }
+}
+
+priv fn load_working_diff_into(mut s: OrchestratorState) needs { std.sys.Fs } {
+    let result = try diff_working_tree(s.repo_path, true, true)
+    s.working_diff_text = match result {
+        .Ok(diff) => {
+            if diff.files.is_empty() && !diff.truncated {
+                "Working tree is clean."
+            } else {
+                format_working_diff(diff)
+            }
+        }
+        .Err(_) => "Working tree diff unavailable."
+    }
+}
+
+priv fn draw_evidence_mode_bar(
+    s: OrchestratorState,
+    mut v: tui.View<OrchestratorMsg>,
+    th: tui.Theme,
+    width: u16,
+) {
+    let mode_name = if s.show_working_diff {
+        "Working Tree"
+    } else if s.show_diff {
+        "Commit Diff"
+    } else {
+        "File"
+    }
+    let wide = width >= 74u16
+    let pad = if width >= 94u16 { tui.Insets { left: 1, right: 1 } } else { tui.Insets.zero() }
+    let file_active = !s.show_diff && !s.show_working_diff
+    let commit_active = s.show_diff
+    let work_active = s.show_working_diff
+    v.row_keyed(
+        "evidence_modes",
+        tui.Box {
+            width: .Fill,
+            height: .Fixed { cells: 1 },
+            gap: 1,
+            background: th.raised,
+            padding: tui.Insets { left: 1, right: 1 },
+        },
+    ) { mut v =>
+        if wide {
+            v.text_untrusted("Mode: $mode_name", .{ foreground: th.title.foreground, background: th.raised, bold: true })
+        }
+        v.button(
+            "ev_mode_file",
+            "File",
+            .EvidenceFile,
+            .{
+                foreground: if file_active { th.accent.foreground } else { th.quiet.foreground },
+                background: if file_active { th.selected } else { th.raised },
+                padding: pad,
+                bold: file_active,
+            },
+        )
+        v.button(
+            "ev_mode_commit",
+            if wide { "Commit Diff (v)" } else { "Commit" },
+            .EvidenceCommitDiff,
+            .{
+                foreground: if commit_active { th.accent.foreground } else { th.quiet.foreground },
+                background: if commit_active { th.selected } else { th.raised },
+                padding: pad,
+                bold: commit_active,
+            },
+        )
+        v.button(
+            "ev_mode_working",
+            if wide { "Working Tree (w)" } else { "Work" },
+            .EvidenceWorkingDiff,
+            .{
+                foreground: if work_active { th.accent.foreground } else { th.quiet.foreground },
+                background: if work_active { th.selected } else { th.raised },
+                padding: pad,
+                bold: work_active,
+            },
+        )
+    }
+}
+
 priv fn draw_evidence(
     s: OrchestratorState,
     mut v: tui.View<OrchestratorMsg>,
@@ -975,8 +1072,37 @@ priv fn draw_evidence(
     content_h: u64,
     compact: bool,
 ) {
+    if content_h == 0 {
+        return
+    }
+    let show_mode_bar = content_h >= 2
+    if show_mode_bar {
+        draw_evidence_mode_bar(s, mut v, th, width)
+    }
+    let body_h = if show_mode_bar { content_h - 1 } else { content_h }
     let panel_chrome: u64 = if compact { 1 } else { 4 }
-    let inner_h = content_h.saturating_sub(panel_chrome)
+    let inner_h = body_h.saturating_sub(panel_chrome)
+    if s.show_working_diff {
+        v.col(panel_box(th, compact, .Fill, .Fill, false)) { mut v =>
+            emit_panel_header(mut v, "Working Tree diff (staged + unstaged); w returns to files", th, compact, false)
+            if inner_h == 0 { return }
+            let text = if s.working_diff_text.is_empty() { "Working tree is clean." } else { s.working_diff_text }
+            if text == "Working tree is clean." {
+                v.text_untrusted("Working tree is clean.", .{ width: .Fill, foreground: th.ok.foreground, bold: true })
+                return
+            }
+            let lines = std.text.lines(text)
+            let start = if lines.is_empty() { 0 } else if s.scroll < lines.len() { s.scroll } else { lines.len() - 1 }
+            let end = if start + inner_h < lines.len() { start + inner_h } else { lines.len() }
+            let lexer = syntax.start("diff")
+            if start < end {
+                for i in start..end {
+                    render_source_line(mut v, mut lexer, lines[i], i + 1)
+                }
+            }
+        }
+        return
+    }
     if s.show_diff {
         v.col(panel_box(th, compact, .Fill, .Fill, false)) { mut v =>
             emit_panel_header(mut v, "Commit diff (selected card base -> HEAD); v returns to files", th, compact, false)
@@ -1627,15 +1753,27 @@ priv fn classify_orchestrator_key(mut s: OrchestratorState, ev: terminal.Event) 
         }
     }
     if tui.matches_chord(tui.chord('v', 0), ev) && s.tab == 1 {
-        s.show_diff = !s.show_diff
-        s.scroll = 0
         if s.show_diff {
-            s.diff_text = "Select a /solve card with a valid base commit to view its diff."
-            if s.snapshot.cards.get_view(s.selected) is .Some(item) {
-                let result = try diff_commits(s.repo_path, item.card.base_commit_oid, s.screen.commit_oid)
-                s.diff_text = match result { .Ok(diff) => format_commit_diff(diff), .Err(_) => "Diff unavailable for this base commit." }
-            }
+            s.show_diff = false
+            s.show_working_diff = false
+        } else {
+            s.show_diff = true
+            s.show_working_diff = false
+            load_commit_diff_into(mut s)
         }
+        s.scroll = 0
+        return .Done(.Redraw)
+    }
+    if tui.matches_chord(tui.chord('w', 0), ev) && s.tab == 1 {
+        if s.show_working_diff {
+            s.show_working_diff = false
+            s.show_diff = false
+        } else {
+            s.show_working_diff = true
+            s.show_diff = false
+            load_working_diff_into(mut s)
+        }
+        s.scroll = 0
         return .Done(.Redraw)
     }
     if tui.matches_chord(tui.chord('r', 0), ev) { return .Dispatch(.Refresh) }
@@ -1672,7 +1810,7 @@ priv fn classify_orchestrator_key(mut s: OrchestratorState, ev: terminal.Event) 
     }
     if tui.matches_chord(tui.chord('j', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) {
         if s.tab == 1 {
-            if s.show_diff {
+            if s.show_diff || s.show_working_diff {
                 let cap = max_scroll_offset(s)
                 if s.scroll < cap { s.scroll += 1 }
             } else if s.screen.selected_index + 1 < s.screen.files.len() {
@@ -1695,7 +1833,7 @@ priv fn classify_orchestrator_key(mut s: OrchestratorState, ev: terminal.Event) 
     }
     if tui.matches_chord(tui.chord('k', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) {
         if s.tab == 1 {
-            if s.show_diff {
+            if s.show_diff || s.show_working_diff {
                 if s.scroll > 0 { s.scroll -= 1 }
             } else if s.screen.selected_index > 0 {
                 s.screen.selected_index -= 1
@@ -1745,6 +1883,10 @@ priv fn max_scroll_offset(s: OrchestratorState) -> u64 {
     if s.tab == 1 {
         if s.show_diff {
             let n = std.text.lines(s.diff_text).len()
+            return if n > 1 { n - 1 } else { 0 }
+        }
+        if s.show_working_diff {
+            let n = std.text.lines(s.working_diff_text).len()
             return if n > 1 { n - 1 } else { 0 }
         }
         if s.screen.files.get_view(s.screen.selected_index) is .Some(f) && f.lines.len() > 1 {
@@ -1809,6 +1951,9 @@ priv fn refresh_orchestrator_snapshot(mut s: OrchestratorState, mut store: RoomS
         s.history_selected = 0
     } else if s.history_selected >= s.snapshot.history.len() {
         s.history_selected = s.snapshot.history.len() - 1
+    }
+    if s.show_working_diff {
+        load_working_diff_into(mut s)
     }
     let scroll_cap = max_scroll_offset(s)
     if s.scroll > scroll_cap {
@@ -1986,6 +2131,7 @@ priv fn jump_to_selected_citation(mut s: OrchestratorState) {
     }
     s.tab = 1
     s.show_diff = false
+    s.show_working_diff = false
     s.screen.selected_index = idx
     let target_line = if cite.start_line > 0 { cite.start_line - 1 } else { 0 }
     let max_off = if s.screen.files[idx].lines.len() > 1 { s.screen.files[idx].lines.len() - 1 } else { 0 }
@@ -2019,6 +2165,29 @@ pub fn update_orchestrator(mut s: OrchestratorState, msg: OrchestratorMsg, mut s
                 s.scroll = 0
                 clear_citation_highlight(mut s)
             }
+            .Redraw
+        }
+        .EvidenceFile => {
+            s.tab = 1
+            s.show_diff = false
+            s.show_working_diff = false
+            s.scroll = 0
+            .Redraw
+        }
+        .EvidenceCommitDiff => {
+            s.tab = 1
+            s.show_diff = true
+            s.show_working_diff = false
+            s.scroll = 0
+            load_commit_diff_into(mut s)
+            .Redraw
+        }
+        .EvidenceWorkingDiff => {
+            s.tab = 1
+            s.show_diff = false
+            s.show_working_diff = true
+            s.scroll = 0
+            load_working_diff_into(mut s)
             .Redraw
         }
         .StartSearch => {
@@ -2405,7 +2574,13 @@ pub fn serve_live_mcp_on(
     match served { .Some(_) => 0, .None => { std.sys.Stdio.eprintln("hub-tui serve failed"); 1 } }
 }
 
-pub fn run_hub_tui(db_path: str, repo_path: str, port: u16) -> u8 needs {
+pub fn run_hub_tui(
+    db_path: str,
+    repo_path: str,
+    port: u16,
+    worktrees_dir: str = "",
+    test_cmd: Vec<str> = [],
+) -> u8 needs {
     std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Net,
     std.sys.Poll, std.os.Libc, std.os.ExitCleanup, terminal.HostSys,
     terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks,
@@ -2418,8 +2593,9 @@ pub fn run_hub_tui(db_path: str, repo_path: str, port: u16) -> u8 needs {
         .Ok(p) => p
         .Err(msg) => { std.sys.Stdio.eprintln(safe_cli_output("hub-tui config error: $msg")); return 2 }
     }
+    log_runtime_config(McpHubRuntimeConfig { worktrees_dir: worktrees_dir.clone(), test_cmd: test_cmd.clone() })
     let has_auth = token is .Some(_)
-    let server_mutex = try { open_mcp_http_state(db_path, repo_path, policy)? }
+    let server_mutex = try { open_mcp_http_state(db_path, repo_path, policy, worktrees_dir, test_cmd)? }
     catch { e => { std.sys.Stdio.eprintln(safe_cli_output("hub-tui open failed: $e")); return 1 } }
     let state = std.sync.Shared.new_mutex<McpHttpState>(std.sync.Mutex.into_inner<McpHttpState>(move server_mutex))
     defer close_live_state(move state)

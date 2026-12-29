@@ -3,7 +3,7 @@ namespace ai_room
 priv const CLI_VERSION_TEXT: str = "blood-ai-room 0.5.0 (blood 0.0.25)\n"
 
 priv fn usage_text() -> str {
-    "Usage:\n  ai_room [start [repo_path]] [--port <PORT>] [--tui]\n  ai_room --version | -V\n  ai_room --web <db_path> <repo_path> [--port <PORT>]\n  ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]\n  ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]\n  ai_room --mcp-stdio <db_path> <repo_path>\n  ai_room --mcp-proxy <loopback_url>\n  ai_room --mcp-config [--port <PORT> | --url <loopback_url>]\n  ai_room --call <loopback_url> <tool_name> [json_args | - | --stdin | --file <json_path>]\n  ai_room --tui <repo_path> [--db <db_path>]\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --sim-seed <SEED> [--steps <N>]\n  ai_room --symbol-check <repo_path> <base_rev> <head_rev> <rel_path> <start_line> <end_line> [quote]\n  ai_room --help\n"
+    "Usage:\n  ai_room [start [repo_path]] [--port <PORT>] [--tui] [--worktrees-dir <DIR>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --version | -V\n  ai_room --web <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --hub-tui <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --mcp-http <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --mcp-stdio <db_path> <repo_path>\n  ai_room --mcp-proxy <loopback_url>\n  ai_room --mcp-config [--port <PORT> | --url <loopback_url>]\n  ai_room --call <loopback_url> <tool_name> [json_args | - | --stdin | --file <json_path>]\n  ai_room --tui <repo_path> [--db <db_path>]\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --working-diff <repo_path> [--staged | --unstaged]\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --sim-seed <SEED> [--steps <N>]\n  ai_room --symbol-check <repo_path> <base_rev> <head_rev> <rel_path> <start_line> <end_line> [quote]\n  ai_room --help\n"
 }
 
 priv fn print_version() -> u8 needs { std.sys.Stdio } {
@@ -198,6 +198,69 @@ priv fn run_diff(
         }
     }
     let rendered = format_commit_diff(cd)
+    try {
+        std.sys.Stdio.write_out(safe_cli_output(rendered))?
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln(safe_cli_output("stdout write failed: $e"))
+            1
+        }
+    }
+}
+
+priv struct WorkingDiffCliArgs {
+    pub repo_path: str
+    pub include_staged: bool
+    pub include_unstaged: bool
+}
+
+priv fn parse_working_diff_cli_args(args: Vec<str>) -> Result<WorkingDiffCliArgs, str> {
+    let usage = "usage: ai_room --working-diff <repo_path> [--staged | --unstaged]"
+    let .Some(repo_path) = args.get_view(1) else {
+        return .Err("missing <repo_path> for --working-diff\n$usage")
+    }
+    if repo_path.trim().is_empty() || contains_nul(repo_path) || repo_path.starts_with("-") {
+        return .Err("invalid or missing <repo_path> for --working-diff\n$usage")
+    }
+    if args.len() == 2 {
+        return .Ok(WorkingDiffCliArgs {
+            repo_path: repo_path.to_owned(),
+            include_staged: true,
+            include_unstaged: true,
+        })
+    }
+    if args.len() == 3 {
+        let .Some(flag) = args.get_view(2) else { return .Err(usage) }
+        if flag == "--staged" {
+            return .Ok(WorkingDiffCliArgs {
+                repo_path: repo_path.to_owned(),
+                include_staged: true,
+                include_unstaged: false,
+            })
+        }
+        if flag == "--unstaged" {
+            return .Ok(WorkingDiffCliArgs {
+                repo_path: repo_path.to_owned(),
+                include_staged: false,
+                include_unstaged: true,
+            })
+        }
+        return .Err("unknown option for --working-diff: $flag\n$usage")
+    }
+    .Err("too many or conflicting options for --working-diff\n$usage")
+}
+
+priv fn run_working_diff(req: WorkingDiffCliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let d = try {
+        diff_working_tree(req.repo_path, req.include_staged, req.include_unstaged)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln(safe_cli_output("working-diff failed: $e"))
+            return 1
+        }
+    }
+    let rendered = format_working_diff(d)
     try {
         std.sys.Stdio.write_out(safe_cli_output(rendered))?
         0
@@ -774,49 +837,98 @@ priv struct McpHttpCliArgs {
     pub db_path: str
     pub repo_path: str
     pub port: u16
+    pub runtime: McpHubRuntimeConfig = McpHubRuntimeConfig {}
+}
+
+priv fn parse_test_cmd_tail(args: Vec<str>, after_flag_idx: u64) -> Result<Vec<str>, str> {
+    let idx = after_flag_idx
+    if idx < args.len() && args[idx] == "--" {
+        idx += 1
+    }
+    let cmd: Vec<str> = []
+    while idx < args.len() {
+        cmd.push(args[idx].clone())
+        idx += 1
+    }
+    if cmd.is_empty() || cmd[0].trim().is_empty() {
+        return .Err("--test-cmd requires a program and optional arguments (e.g. --test-cmd blood test)")
+    }
+    if (try validate_test_argv(cmd.view_of())) is .Err(_) {
+        return .Err("invalid --test-cmd argv (1..=32 args, <= 4096 bytes each, non-empty program, no NUL bytes)")
+    }
+    .Ok(cmd)
+}
+
+priv fn log_runtime_config(runtime: McpHubRuntimeConfig) needs { std.sys.Stdio } {
+    if !runtime.worktrees_dir.is_empty() {
+        std.sys.Stdio.eprintln(safe_cli_output("Worktrees dir: ${runtime.worktrees_dir}"))
+    }
+    if !runtime.test_cmd.is_empty() {
+        let display = format_test_cmd_display(runtime.test_cmd.view_of())
+        std.sys.Stdio.eprintln(safe_cli_output("Test cmd: $display"))
+    }
 }
 
 priv fn parse_mcp_http_cli_args(
     cmd: str,
     args: Vec<str>,
-) -> Option<McpHttpCliArgs> needs { std.sys.Stdio } {
+) -> Result<McpHttpCliArgs, str> {
+    let usage = "usage: ai_room $cmd <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--test-cmd [--] <PROG> [ARGS...]]"
     let .Some(db_path) = args.get_view(1) else {
-        std.sys.Stdio.eprintln("missing <db_path> <repo_path> for $cmd")
-        return .None
+        return .Err("missing <db_path> <repo_path> for $cmd\n$usage")
     }
     let .Some(repo_path) = args.get_view(2) else {
-        std.sys.Stdio.eprintln("missing <repo_path> for $cmd")
-        return .None
+        return .Err("missing <repo_path> for $cmd\n$usage")
     }
     let port: u16 = DEFAULT_MCP_HTTP_PORT
-    if args.len() == 5 {
-        let .Some(flag) = args.get_view(3) else { return .None }
-        let .Some(port_str) = args.get_view(4) else { return .None }
-        if flag != "--port" {
-            std.sys.Stdio.eprintln(safe_cli_output("unknown option for $cmd: $flag"))
-            return .None
-        }
-        let parsed_u64 = try {
-            std.num.parse_u64(port_str)?
-        } catch {
-            _ => {
-                std.sys.Stdio.eprintln(safe_cli_output("invalid port for $cmd: $port_str"))
-                return .None
+    let worktrees_dir = ""
+    let test_cmd: Vec<str> = []
+    let i: u64 = 3
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--port" {
+            if i + 1 >= args.len() {
+                return .Err("missing <PORT> after --port for $cmd")
             }
+            let port_str = args[i + 1]
+            let parsed_u64 = try {
+                std.num.parse_u64(port_str)?
+            } catch {
+                _ => return .Err("invalid port for $cmd: $port_str")
+            }
+            if parsed_u64 > 65_535 {
+                return .Err("port out of range (0..=65535): $port_str")
+            }
+            port = parsed_u64.to_u16()
+            i += 2
+        } else if flag == "--worktrees-dir" {
+            if i + 1 >= args.len() {
+                return .Err("missing <DIR> after --worktrees-dir for $cmd")
+            }
+            let .Some(dir) = valid_env_dir(args[i + 1]) else {
+                return .Err("invalid --worktrees-dir for $cmd: directory must be non-empty without NUL bytes")
+            }
+            if dir.starts_with("-") {
+                return .Err("missing or invalid <DIR> after --worktrees-dir for $cmd: $dir")
+            }
+            worktrees_dir = dir
+            i += 2
+        } else if flag == "--test-cmd" {
+            let parsed_cmd = match parse_test_cmd_tail(args, i + 1) {
+                .Ok(c) => c
+                .Err(msg) => return .Err(msg)
+            }
+            test_cmd = parsed_cmd
+            break
+        } else {
+            return .Err("unknown option for $cmd: $flag\n$usage")
         }
-        if parsed_u64 > 65_535 {
-            std.sys.Stdio.eprintln(safe_cli_output("port out of range (0..=65535): $port_str"))
-            return .None
-        }
-        port = parsed_u64.to_u16()
-    } else if args.len() != 3 {
-        std.sys.Stdio.eprintln("usage: ai_room $cmd <db_path> <repo_path> [--port <PORT>]")
-        return .None
     }
-    .Some(McpHttpCliArgs {
+    .Ok(McpHttpCliArgs {
         db_path: db_path.to_owned(),
         repo_path: repo_path.to_owned(),
         port,
+        runtime: McpHubRuntimeConfig { worktrees_dir, test_cmd },
     })
 }
 
@@ -824,6 +936,7 @@ priv struct StartCliArgs {
     pub repo_path: str
     pub port: u16
     pub use_tui: bool
+    pub runtime: McpHubRuntimeConfig = McpHubRuntimeConfig {}
 }
 
 priv fn sanitize_repo_slug(name: str) -> str {
@@ -933,6 +1046,8 @@ priv fn parse_start_cli_args(args: Vec<str>, start_idx: u64) -> Result<StartCliA
     let repo_path = "."
     let port: u16 = DEFAULT_MCP_HTTP_PORT
     let use_tui = false
+    let worktrees_dir = ""
+    let test_cmd: Vec<str> = []
     let seen_repo = false
     let i = start_idx
     while i < args.len() {
@@ -955,18 +1070,42 @@ priv fn parse_start_cli_args(args: Vec<str>, start_idx: u64) -> Result<StartCliA
             }
             port = parsed_u64.to_u16()
             i += 2
+        } else if arg == "--worktrees-dir" {
+            if i + 1 >= args.len() {
+                return .Err("missing <DIR> after --worktrees-dir")
+            }
+            let .Some(dir) = valid_env_dir(args[i + 1]) else {
+                return .Err("invalid --worktrees-dir: directory must be non-empty without NUL bytes")
+            }
+            if dir.starts_with("-") {
+                return .Err("missing or invalid <DIR> after --worktrees-dir: $dir")
+            }
+            worktrees_dir = dir
+            i += 2
+        } else if arg == "--test-cmd" {
+            let parsed_cmd = match parse_test_cmd_tail(args, i + 1) {
+                .Ok(c) => c
+                .Err(msg) => return .Err(msg)
+            }
+            test_cmd = parsed_cmd
+            break
         } else if arg.starts_with("-") {
             return .Err("unknown option: $arg (try ai_room --help)")
         } else {
             if seen_repo {
-                return .Err("usage: ai_room [start [repo_path]] [--port <PORT>] [--tui]")
+                return .Err("usage: ai_room [start [repo_path]] [--port <PORT>] [--tui] [--worktrees-dir <DIR>] [--test-cmd [--] <PROG> [ARGS...]]")
             }
             repo_path = arg.clone()
             seen_repo = true
             i += 1
         }
     }
-    .Ok(StartCliArgs { repo_path, port, use_tui })
+    .Ok(StartCliArgs {
+        repo_path,
+        port,
+        use_tui,
+        runtime: McpHubRuntimeConfig { worktrees_dir, test_cmd },
+    })
 }
 
 priv fn run_start(req: StartCliArgs) -> u8 needs {
@@ -1006,11 +1145,12 @@ priv fn run_start(req: StartCliArgs) -> u8 needs {
     }
     std.sys.Stdio.eprintln(safe_cli_output("Room DB: $db_path"))
     if req.use_tui {
-        return run_hub_tui(db_path, snap.root, req.port)
+        return run_hub_tui(db_path, snap.root, req.port, req.runtime.worktrees_dir, req.runtime.test_cmd)
     }
+    log_runtime_config(req.runtime)
     let has_auth = token is .Some(_)
     let state = try {
-        open_mcp_http_state(db_path, snap.root, policy)?
+        open_mcp_http_state(db_path, snap.root, policy, req.runtime.worktrees_dir, req.runtime.test_cmd)?
     } catch {
         e => {
             std.sys.Stdio.eprintln(safe_cli_output("start open failed: $e"))
@@ -1052,7 +1192,7 @@ pub fn main() -> u8 {
         if cmd == "--help" || cmd == "-h" {
             return print_usage()
         }
-        if cmd == "start" || cmd == "--port" {
+        if cmd == "start" || cmd == "--port" || cmd == "--worktrees-dir" || cmd == "--test-cmd" {
             let start_idx: u64 = if cmd == "start" { 1 } else { 0 }
             let parsed = match parse_start_cli_args(args, start_idx) {
                 .Ok(v) => v
@@ -1134,6 +1274,16 @@ pub fn main() -> u8 {
             }
             return run_diff(repo_path, base_rev, head_rev)
         }
+        if cmd == "--working-diff" {
+            let parsed = match parse_working_diff_cli_args(args) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln(safe_cli_output(msg))
+                    return 2
+                }
+            }
+            return run_working_diff(parsed)
+        }
         if cmd == "--history" {
             let .Some(db_path) = args.get_view(1) else {
                 std.sys.Stdio.eprintln("missing <db_path> <query> for --history")
@@ -1213,7 +1363,13 @@ pub fn main() -> u8 {
             return run_status(db_path)
         }
         if cmd == "--mcp-http" || cmd == "--web" {
-            let .Some(parsed) = parse_mcp_http_cli_args(cmd, args) else { return 2 }
+            let parsed = match parse_mcp_http_cli_args(cmd, args) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln(safe_cli_output(msg))
+                    return 2
+                }
+            }
             let token = match read_env_bearer_token() {
                 .Ok(t) => t
                 .Err(msg) => {
@@ -1228,9 +1384,10 @@ pub fn main() -> u8 {
                     return 2
                 }
             }
+            log_runtime_config(parsed.runtime)
             let has_auth = token is .Some(_)
             let state = try {
-                open_mcp_http_state(parsed.db_path, parsed.repo_path, policy)?
+                open_mcp_http_state(parsed.db_path, parsed.repo_path, policy, parsed.runtime.worktrees_dir, parsed.runtime.test_cmd)?
             } catch {
                 e => {
                     std.sys.Stdio.eprintln(safe_cli_output("mcp-http open failed: $e"))
@@ -1381,7 +1538,7 @@ pub fn main() -> u8 {
             return run_mcp_call(url_owned, tool_owned, args_owned, token)
         }
         if cmd == "--tui" {
-            if args.len() == 1 || (args.len() == 3 && args[1] == "--port") {
+            if args.len() == 1 || args[1] == "--port" || args[1] == "--worktrees-dir" || args[1] == "--test-cmd" {
                 let parsed = match parse_start_cli_args(args, 0) {
                     .Ok(v) => v
                     .Err(msg) => {
@@ -1401,25 +1558,14 @@ pub fn main() -> u8 {
             return 2
         }
         if cmd == "--hub-tui" {
-            let .Some(db_path) = args.get_view(1) else {
-                std.sys.Stdio.eprintln("missing <db_path> <repo_path> for --hub-tui")
-                return 2
+            let parsed = match parse_mcp_http_cli_args(cmd, args) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln(safe_cli_output(msg))
+                    return 2
+                }
             }
-            let .Some(repo_path) = args.get_view(2) else {
-                std.sys.Stdio.eprintln("missing <repo_path> for --hub-tui")
-                return 2
-            }
-            let port: u16 = DEFAULT_MCP_HTTP_PORT
-            if args.len() == 5 && args[3] == "--port" {
-                let parsed: Option<u64> = try std.num.parse_u64(args[4])
-                let .Some(n) = parsed else { std.sys.Stdio.eprintln("invalid hub port"); return 2 }
-                if n > 65_535 { std.sys.Stdio.eprintln("hub port out of range"); return 2 }
-                port = n.to_u16()
-            } else if args.len() != 3 {
-                std.sys.Stdio.eprintln("usage: ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]")
-                return 2
-            }
-            return run_hub_tui(db_path.to_owned(), repo_path.to_owned(), port)
+            return run_hub_tui(parsed.db_path, parsed.repo_path, parsed.port, parsed.runtime.worktrees_dir, parsed.runtime.test_cmd)
         }
         if cmd.starts_with("-") {
             std.sys.Stdio.eprintln(safe_cli_output("unknown option: $cmd (try ai_room --help)"))

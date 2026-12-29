@@ -1758,3 +1758,82 @@ test "TUI card list fits UTF-8 IDs and never clips closing [status] bracket acro
         assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
     }
 }
+
+test "TUI 2:Evidence Working Tree mode renders clean/dirty diffs with colors, sanitization, clicks, and clean layout/focus at 80x24..160x40" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room_ui_wdiff_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        working_diff_fixture_index(fx.repo_dir, fx.commit2_oid)?
+        let store = RoomStore.open(std.path.join(tmp.path(), "wdiff_tui.db"))?
+        defer RoomStore.close(move store)
+        let state = new_orchestrator(fx.repo_dir, "LOCAL DB", mut store)?
+        state.tab = 1
+
+        // 1. Clean working tree via 'w' key -> shows "Working tree is clean." and passes all audits across 4 viewports
+        assert handle_orchestrator_key(mut state, terminal.Event.Key { code: 'w', mods: 0, kind: terminal.KEY_PRESS }, mut store) == .Redraw
+        assert state.show_working_diff && !state.show_diff
+        assert state.working_diff_text == "Working tree is clean."
+        for size in [(80u16, 24u16), (100u16, 24u16), (120u16, 30u16), (160u16, 40u16)] {
+            let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
+            let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+            assert app.contains("Working tree is clean.")
+            assert app.contains("Mode: Working Tree")
+            assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+            assert tui.audit_focus(app.rt).is_empty()
+            assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+        }
+
+        // Toggle 'w' again returns to File mode
+        assert handle_orchestrator_key(mut state, terminal.Event.Key { code: 'w', mods: 0, kind: terminal.KEY_PRESS }, mut store) == .Redraw
+        assert !state.show_working_diff && !state.show_diff
+
+        // 2. Dirty working tree with terminal escape injection attempt -> hunks colored (+, -, @@) and sanitized
+        std.sys.write_text(
+            std.path.join(fx.repo_dir, "src/untouched.txt"),
+            "module untouched\nconst STABLE_SENTINEL = 99 // \x1b[31mevil\x1b]2;pwn\x07\n",
+        )?
+
+        // Click "Working Tree (w)" mode button in Evidence header
+        let click_app = tui.TestApp.new<OrchestratorMsg>(120, 30)
+        let _ = click_app.draw { mut v => draw_orchestrator(state, mut v) }
+        let .Some(w_btn) = find_button_center(click_app, "Working Tree (w)") else { assert false; return }
+        assert orch_store_click(mut click_app, mut state, w_btn.0, w_btn.1, mut store) == .Some(.EvidenceWorkingDiff)
+        assert state.show_working_diff && !state.show_diff
+
+        for size in [(80u16, 24u16), (100u16, 24u16), (120u16, 30u16), (160u16, 40u16)] {
+            let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
+            let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+            assert app.contains("[unstaged] src/untouched.txt")
+            assert app.contains("-const STABLE_SENTINEL = 42")
+            assert app.contains("+const STABLE_SENTINEL = 99")
+            assert !app.contains("\x1b") && !app.contains("\x07")
+            assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+            assert tui.audit_focus(app.rt).is_empty()
+            assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+            if size.0 >= 120u16 {
+                let .Some(fg_hunk) = grid_fg_anywhere(app, "@@") else { assert false; return }
+                let .Some(fg_del) = grid_fg_anywhere(app, "-const STABLE_SENTINEL") else { assert false; return }
+                let .Some(fg_add) = grid_fg_anywhere(app, "+const STABLE_SENTINEL") else { assert false; return }
+                assert fg_hunk != 0u32 && fg_del != 0u32 && fg_add != 0u32
+                assert fg_add != fg_del && fg_add != fg_hunk && fg_del != fg_hunk
+            }
+        }
+
+        // Scroll clamp in Working Tree mode + switching to Commit Diff ('v') and back to File via click
+        for _i in 0..20u64 {
+            let _ = handle_orchestrator_key(mut state, terminal.Event.Key { code: 'd', mods: 0, kind: terminal.KEY_PRESS }, mut store)
+        }
+        let wd_lines = std.text.lines(state.working_diff_text)
+        assert wd_lines.len() > 1 && state.scroll <= wd_lines.len() - 1
+
+        assert handle_orchestrator_key(mut state, terminal.Event.Key { code: 'v', mods: 0, kind: terminal.KEY_PRESS }, mut store) == .Redraw
+        assert state.show_diff && !state.show_working_diff && state.scroll == 0
+
+        let back_app = tui.TestApp.new<OrchestratorMsg>(120, 30)
+        let _ = back_app.draw { mut v => draw_orchestrator(state, mut v) }
+        let .Some(f_btn) = find_button_center(back_app, "File") else { assert false; return }
+        assert orch_store_click(mut back_app, mut state, f_btn.0, f_btn.1, mut store) == .Some(.EvidenceFile)
+        assert !state.show_diff && !state.show_working_diff
+    }
+}

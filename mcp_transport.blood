@@ -597,18 +597,20 @@ pub layer McpHttpLiveApp(
 // ---------------------------------------------------------------------------
 
 /// Opens a single-owner `Mutex<McpHttpState>` for `McpHttpApp` with `policy` (defaulting to
-/// `default_mcp_budget_policy()`).
+/// `default_mcp_budget_policy()`) and optional opt-in worktree/test runtime configuration.
 pub fn open_mcp_http_state(
     db_path: str,
     repo_path: str,
     policy: BudgetPolicy = default_mcp_budget_policy(),
+    worktrees_dir: str = "",
+    test_cmd: Vec<str> = [],
 ) -> std.sync.Mutex<McpHttpState> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { McpHubError } {
     let sip_key = try {
         std.crypto.SipKey.random()?
     } catch {
         e => fail McpHubError.Random(e)
     }
-    let hub = McpHub.open(db_path, repo_path, policy)?
+    let hub = McpHub.open(db_path, repo_path, policy, worktrees_dir, test_cmd)?
     let http_state = McpHttpState.new(move hub, sip_key)
     std.sync.Mutex.new<McpHttpState>(move http_state)
 }

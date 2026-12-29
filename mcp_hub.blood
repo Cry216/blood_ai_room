@@ -31,9 +31,9 @@ priv const MAX_ROOM_MESSAGES_LIMIT: u64 = 200
 priv const MAX_CANCEL_REASON_BYTES: u64 = 4_096
 priv const MAX_DEBATE_TEXT_BYTES: u64 = MAX_ROOM_MESSAGE_BYTES - 256
 
-priv const MCP_SERVER_INSTRUCTIONS: str = "Blood AI Room — evidence-first multi-agent Git coordination hub.\nWorkflow: room_status -> lease_acquire -> edit & git commit to local HEAD -> solve_submit (optional 1-based verbatim HEAD citations) -> lease_release -> room_post.\nAny attached citation must include a non-empty verbatim quote matching local Git HEAD; always commit changes locally before calling solve_submit.\nStale cards recover directly via a fresh solve_submit against updated HEAD without cancelling.\nNo self-review: reviewer must differ from author, and arbiter must differ from both author and reviewer.\nSupported /solve modes: normal, blind (2x solve_plan with plan_text -> solve_approve -> submit -> edge_cases_checked on review/arbitrate), exact_solo, debate (2x solve_debate -> solve_synthesize).\nBuilt-in MCP prompts: solve-worker, solve-reviewer, solve-blind-planner, solve-arbiter. Resources: airoom://room/status, airoom://room/workflow."
+priv const MCP_SERVER_INSTRUCTIONS: str = "Blood AI Room — evidence-first multi-agent Git coordination hub.\nWorkflow: room_status -> lease_acquire -> edit & inspect uncommitted changes with evidence_working_diff -> git commit to local HEAD -> solve_submit (optional 1-based verbatim HEAD citations) -> lease_release -> room_post.\nAny attached citation must include a non-empty verbatim quote matching local Git HEAD; always commit changes locally before calling solve_submit.\nUse evidence_working_diff for read-only uncommitted staged/unstaged diffs and evidence_diff for commit-to-commit diffs.\nStale cards recover directly via a fresh solve_submit against updated HEAD without cancelling.\nNo self-review: reviewer must differ from author, and arbiter must differ from both author and reviewer.\nSupported /solve modes: normal, blind (2x solve_plan with plan_text -> solve_approve -> submit -> edge_cases_checked on review/arbitrate), exact_solo, debate (2x solve_debate -> solve_synthesize).\nBuilt-in MCP prompts: solve-worker, solve-reviewer, solve-blind-planner, solve-arbiter. Resources: airoom://room/status, airoom://room/workflow."
 
-priv const WORKFLOW_CHEATSHEET_MD: str = "# Blood AI Room `/solve` Protocol\n\n## Core Execution Loop\n1. Inspect active cards, leases, budget, and `HEAD` via `room_status` (or `airoom://room/status`).\n2. Claim exclusive file leases on the card's 1-32 scoped paths with `lease_acquire` (default TTL 5 min).\n3. Make code edits locally and **`git commit` to local `HEAD` before calling `solve_submit`**.\n4. Submit via `solve_submit` (citations are optional when diff review suffices; any attached citation must include a non-empty verbatim quote verified against local `HEAD`).\n5. Release leases via `lease_release` and notify peers via `room_post` with `@mentions`.\n\n## Task Modes\n- `normal`: author calls `solve_submit` -> independent reviewer (`reviewer != author`) verifies `evidence_diff` and calls `solve_review` (optional `solve_dispute` + `solve_arbitrate`).\n- `blind`: two distinct agents call `solve_plan` with `hash`, `plan_text`, and `edge_cases` (Plan A stays masked until Plan B arrives) -> human/orchestrator calls `solve_approve` -> author implements with matching `plan_hash` -> reviewer or arbiter checks `edge_cases_checked: true`.\n- `exact_solo`: single-agent machine-checked submission (`exact_pass`, `output_hash`).\n- `debate`: two rounds of `solve_debate` (optional `HEAD`-verified citations) -> moderator calls `solve_synthesize`.\n\n## Evidence & Staleness Rules\n- Every attached citation must include a non-empty verbatim quote matching local Git `HEAD` (`start_line >= 1`, `end_line >= start_line`).\n- If a subsequent commit alters cited lines or mutates the enclosing symbol, acceptance is blocked and the card is marked `stale`. Resubmit an updated revision via `solve_submit` to recover without canceling.\n- Built-in MCP prompts: `solve-worker`, `solve-reviewer`, `solve-blind-planner`, `solve-arbiter`.\n"
+priv const WORKFLOW_CHEATSHEET_MD: str = "# Blood AI Room `/solve` Protocol\n\n## Core Execution Loop\n1. Inspect active cards, leases, budget, and `HEAD` via `room_status` (or `airoom://room/status`).\n2. Claim exclusive file leases on the card's 1-32 scoped paths with `lease_acquire` (default TTL 5 min).\n3. Make code edits locally, optionally inspect uncommitted staged/unstaged changes via `evidence_working_diff`, and **`git commit` to local `HEAD` before calling `solve_submit`**.\n4. Submit via `solve_submit` (citations are optional when diff review suffices; any attached citation must include a non-empty verbatim quote verified against local `HEAD`).\n5. Release leases via `lease_release` and notify peers via `room_post` with `@mentions`.\n\n## Task Modes\n- `normal`: author calls `solve_submit` -> independent reviewer (`reviewer != author`) verifies commit changes via `evidence_diff` (and any local working-tree edits via `evidence_working_diff`) and calls `solve_review` (optional `solve_dispute` + `solve_arbitrate`).\n- `blind`: two distinct agents call `solve_plan` with `hash`, `plan_text`, and `edge_cases` (Plan A stays masked until Plan B arrives) -> human/orchestrator calls `solve_approve` -> author implements with matching `plan_hash` -> reviewer or arbiter checks `edge_cases_checked: true`.\n- `exact_solo`: single-agent machine-checked submission (`exact_pass`, `output_hash`).\n- `debate`: two rounds of `solve_debate` (optional `HEAD`-verified citations) -> moderator calls `solve_synthesize`.\n\n## Evidence & Staleness Rules\n- Use `evidence_diff` for commit-to-commit diffs (`base_commit_oid..HEAD`) and `evidence_working_diff` for read-only uncommitted working-tree diffs (`staged` / `unstaged`).\n- Every attached citation must include a non-empty verbatim quote matching local Git `HEAD` (`start_line >= 1`, `end_line >= start_line`).\n- If a subsequent commit alters cited lines or mutates the enclosing symbol, acceptance is blocked and the card is marked `stale`. Resubmit an updated revision via `solve_submit` to recover without canceling.\n- Built-in MCP prompts: `solve-worker`, `solve-reviewer`, `solve-blind-planner`, `solve-arbiter`.\n"
 
 @derive(Eq, Show)
 pub enum McpHubError {
@@ -114,12 +114,32 @@ pub fn read_env_budget_policy() -> Result<BudgetPolicy, str> needs { std.sys.Env
     .Ok(policy)
 }
 
+priv struct McpHubRuntimeConfig {
+    pub worktrees_dir: str = ""
+    pub test_cmd: Vec<str> = []
+}
+
+priv fn format_test_cmd_display(argv: [str]) -> str {
+    if argv.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..argv.len() {
+        if i > 0 {
+            out.push_byte(' ')
+        }
+        out.push_str(sanitize_terminal_label(argv[i].clone()))
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 /// Transport-agnostic MCP hub owning the single-owner `RoomStore` handle and live `/solve` cards.
 pub linear struct McpHub {
     priv store: RoomStore
     priv repo_path: str
     priv room_id: str
     priv policy: BudgetPolicy
+    priv runtime: McpHubRuntimeConfig
     priv cards: std.SecureMap<str, SolveCard>
 }
 
@@ -215,6 +235,13 @@ priv struct EvidenceReadArgs {
 priv struct EvidenceDiffArgs {
     pub base_rev: str
     pub head_rev: str
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct EvidenceWorkingDiffArgs {
+    pub staged: Option<bool> = .None
+    pub unstaged: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -407,6 +434,8 @@ priv struct RoomStatusOut {
     pub branch: str
     pub head_commit_oid: str
     pub short_commit: str
+    pub test_cmd_enabled: bool = false
+    pub test_cmd_display: str = ""
     pub cards: Vec<CardSummaryOut>
     pub active_leases: Vec<LeaseOut>
     pub budget: BudgetLedgerOut
@@ -514,6 +543,24 @@ priv struct EvidenceDiffOut {
 }
 
 @derive(std.Json)
+priv struct WorkingDiffFileOut {
+    pub path: str
+    pub section: str
+    pub kind: str
+    pub is_binary: bool
+    pub unified_patch: str
+}
+
+@derive(std.Json)
+priv struct EvidenceWorkingDiffOut {
+    pub base_commit_oid: str
+    pub staged_count: u64
+    pub unstaged_count: u64
+    pub truncated: bool
+    pub files: Vec<WorkingDiffFileOut>
+}
+
+@derive(std.Json)
 priv struct LeaseReleaseOut {
     pub room_id: str
     pub path: str
@@ -615,7 +662,7 @@ priv fn state_tool_annotations(title: str) -> mcp.Tool.Annotations {
     }
 }
 
-/// Builds the validated MCP tool catalog for Blood AI Room (21 tools with strict JSON Schemas,
+/// Builds the validated MCP tool catalog for Blood AI Room (22 tools with strict JSON Schemas,
 /// plus dynamic prompts and resources).
 pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     let empty_obj_schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#
@@ -637,6 +684,8 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     let evidence_read_schema = r#"{"type":"object","properties":{"path":{"type":"string","minLength":1},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}"#
 
     let evidence_diff_schema = r#"{"type":"object","properties":{"base_rev":{"type":"string","minLength":1},"head_rev":{"type":"string","minLength":1}},"required":["base_rev","head_rev"],"additionalProperties":false}"#
+
+    let evidence_working_diff_schema = r#"{"type":"object","properties":{"staged":{"type":"boolean"},"unstaged":{"type":"boolean"}},"additionalProperties":false}"#
 
     let evidence_symbol_schema = r#"{"type":"object","properties":{"base_rev":{"type":"string","minLength":1,"maxLength":256},"head_rev":{"type":"string","minLength":1,"maxLength":256},"path":{"type":"string","minLength":1},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"quote":{"type":"string"}},"required":["base_rev","head_rev","path","start_line","end_line"],"additionalProperties":false}"#
     let room_simulate_schema = r#"{"type":"object","properties":{"seed":{"type":"integer","minimum":0},"steps":{"type":"integer","minimum":0}},"required":["seed"],"additionalProperties":false}"#
@@ -679,6 +728,8 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
             .with_annotations(read_only_annotations("Read Evidence Lines")),
         mcp.Tool.new("evidence_diff", "Compute a read-only Git commit diff between base_rev and head_rev.", mcp.Schema.parse(evidence_diff_schema)?)
             .with_annotations(read_only_annotations("Diff Commits")),
+        mcp.Tool.new("evidence_working_diff", "Compute a read-only Git working-tree diff of uncommitted staged and/or unstaged changes.", mcp.Schema.parse(evidence_working_diff_schema)?)
+            .with_annotations(read_only_annotations("Diff Working Tree")),
         mcp.Tool.new("evidence_symbol_check", "Check semantic staleness of a cited symbol across Git revisions.", mcp.Schema.parse(evidence_symbol_schema)?)
             .with_annotations(read_only_annotations("Check Symbol Citation")),
         mcp.Tool.new("room_simulate", "Run a seeded read-only multi-agent chaos simulation.", mcp.Schema.parse(room_simulate_schema)?)
@@ -910,9 +961,30 @@ priv fn open_mcp_hub_with_policy(
     db_path: str,
     repo_path: str,
     policy: BudgetPolicy,
+    runtime: McpHubRuntimeConfig = McpHubRuntimeConfig {},
 ) -> McpHub needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { McpHubError } {
     if db_path.trim().is_empty() || repo_path.trim().is_empty() {
         fail McpHubError.InvalidConfig { detail: "db_path and repo_path must be non-empty" }
+    }
+    let clean_worktrees_dir = if runtime.worktrees_dir.is_empty() {
+        ""
+    } else {
+        let .Some(dir) = valid_env_dir(runtime.worktrees_dir) else {
+            fail McpHubError.InvalidConfig { detail: "worktrees_dir must be non-empty without NUL bytes" }
+        }
+        dir
+    }
+    if !runtime.test_cmd.is_empty() {
+        if runtime.test_cmd[0].trim().is_empty() {
+            fail McpHubError.InvalidConfig { detail: "test_cmd program must be non-empty" }
+        }
+        if (try validate_test_argv(runtime.test_cmd.view_of())) is .Err(_) {
+            fail McpHubError.InvalidConfig { detail: "invalid test_cmd argv" }
+        }
+    }
+    let validated_runtime = McpHubRuntimeConfig {
+        worktrees_dir: clean_worktrees_dir,
+        test_cmd: runtime.test_cmd.clone(),
     }
     let (snap, _, _) = try {
         open_repo_bundle(repo_path)?
@@ -944,6 +1016,7 @@ priv fn open_mcp_hub_with_policy(
             repo_path: repo_path.clone(),
             room_id,
             policy,
+            runtime: validated_runtime,
             cards,
         }
         .Err(e) => {
@@ -954,13 +1027,20 @@ priv fn open_mcp_hub_with_policy(
 }
 
 /// Opens a single-owner `McpHub` bound to `db_path` and `repo_path` with `policy` (defaulting
-/// to `default_mcp_budget_policy()`).
+/// to `default_mcp_budget_policy()`) and optional opt-in worktree/test runtime configuration.
 pub fn McpHub.open(
     db_path: str,
     repo_path: str,
     policy: BudgetPolicy = default_mcp_budget_policy(),
+    worktrees_dir: str = "",
+    test_cmd: Vec<str> = [],
 ) -> McpHub needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { McpHubError } {
-    open_mcp_hub_with_policy(db_path, repo_path, policy)?
+    open_mcp_hub_with_policy(
+        db_path,
+        repo_path,
+        policy,
+        McpHubRuntimeConfig { worktrees_dir: worktrees_dir.clone(), test_cmd: test_cmd.clone() },
+    )?
 }
 
 /// Deterministically closes the underlying single-owner `RoomStore` (checkpointing WAL and
@@ -1120,6 +1200,15 @@ priv fn change_kind_name(k: ChangeKind) -> str {
     }
 }
 
+priv fn delta_kind_name(k: git.diff.DeltaKind) -> str {
+    match k {
+        .Added => "added"
+        .Deleted => "deleted"
+        .Modified => "modified"
+        .TypeChanged => "type_changed"
+    }
+}
+
 priv fn sync_card_status(mut store: RoomStore, card_id: str, card: SolveCard) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     store.update_card_status_and_state(
         card_id,
@@ -1203,6 +1292,8 @@ priv fn build_room_status_out(mut hub: McpHub) -> Result<RoomStatusOut, mcp.Tool
         branch: snap.branch,
         head_commit_oid: snap.commit_oid,
         short_commit: snap.short_commit,
+        test_cmd_enabled: !hub.runtime.test_cmd.is_empty(),
+        test_cmd_display: format_test_cmd_display(hub.runtime.test_cmd.view_of()),
         cards: move cards_out,
         active_leases: move leases_out,
         budget: ledger_to_out(ledger),
@@ -2015,6 +2106,36 @@ priv fn tool_evidence_diff(hub: McpHub, args: EvidenceDiffArgs) -> mcp.Tool.Resu
     })
 }
 
+priv fn tool_evidence_working_diff(hub: McpHub, args: EvidenceWorkingDiffArgs) -> mcp.Tool.Result needs { std.sys.Fs } {
+    let staged = args.staged ?? true
+    let unstaged = args.unstaged ?? true
+    if !staged && !unstaged {
+        return tool_domain_error("InvalidInput", "at least one of staged or unstaged must be true")
+    }
+    let wd = try {
+        diff_working_tree(hub.repo_path, staged, unstaged)?
+    } catch {
+        e => return map_evidence_error(e)
+    }
+    let files_out: Vec<WorkingDiffFileOut> = Vec.with_capacity(wd.files.len())
+    for f in wd.files {
+        files_out.push(WorkingDiffFileOut {
+            path: f.path.clone(),
+            section: f.section.clone(),
+            kind: delta_kind_name(f.kind),
+            is_binary: f.is_binary,
+            unified_patch: f.unified_patch.clone(),
+        })
+    }
+    structured_ok(EvidenceWorkingDiffOut {
+        base_commit_oid: wd.base_commit_oid,
+        staged_count: wd.staged_count,
+        unstaged_count: wd.unstaged_count,
+        truncated: wd.truncated,
+        files: move files_out,
+    })
+}
+
 priv fn tool_evidence_symbol_check(hub: McpHub, args: EvidenceSymbolCheckArgs) -> mcp.Tool.Result needs { std.sys.Fs } {
     if args.base_rev.trim().is_empty() || args.head_rev.trim().is_empty()
         || args.base_rev.len() > MAX_REVSPEC_BYTES || args.head_rev.len() > MAX_REVSPEC_BYTES
@@ -2601,11 +2722,11 @@ priv fn handle_get_prompt(mut session: mcp.Session, req: mcp.Prompt.Get) {
     let (desc, text) = match req.name {
         "solve-worker" => (
             "Worker role instructions for implementing and submitting a /solve card.",
-            "You are the implementation worker in Blood AI Room. $target_clause\n1. Call `room_status` to confirm the card scope (1-32 files), mode, and `HEAD` commit.\n2. Call `lease_acquire` on every file you plan to edit.\n3. Implement the fix cleanly within scope and run tests.\n4. Run `git commit` locally so your changes are present in local Git `HEAD`.\n5. Call `solve_submit` (citations are optional when diff review suffices; any attached citation must include a non-empty verbatim `HEAD` quote). If a card becomes `stale`, resubmit an updated revision via `solve_submit` to recover without canceling.\n6. Call `lease_release` on your files and post a handoff note to `@reviewer` via `room_post`.",
+            "You are the implementation worker in Blood AI Room. $target_clause\n1. Call `room_status` to confirm the card scope (1-32 files), mode, and `HEAD` commit.\n2. Call `lease_acquire` on every file you plan to edit.\n3. Implement the fix cleanly within scope, inspect uncommitted changes with `evidence_working_diff` as needed, and run tests.\n4. Run `git commit` locally so your changes are present in local Git `HEAD`.\n5. Call `solve_submit` (citations are optional when diff review suffices; any attached citation must include a non-empty verbatim `HEAD` quote). If a card becomes `stale`, resubmit an updated revision via `solve_submit` to recover without canceling.\n6. Call `lease_release` on your files and post a handoff note to `@reviewer` via `room_post`.",
         )
         "solve-reviewer" => (
             "Independent reviewer role instructions for verifying a submitted /solve revision.",
-            "You are the independent reviewer in Blood AI Room (`reviewer != author`). $target_clause\n1. Call `room_status` and `room_messages` to inspect the submitted card and handoff context.\n2. Run `evidence_diff` between `base_commit_oid` and `HEAD`, and inspect cited lines with `evidence_read` and `evidence_symbol_check`.\n3. Verify that all citations are accurate at `HEAD` and that edge cases are covered (for `blind` mode, check both plans' edge cases and pass `edge_cases_checked: true`).\n4. Complete the review with `solve_review` (`accept: true` or `accept: false`) and post concise feedback via `room_post`.",
+            "You are the independent reviewer in Blood AI Room (`reviewer != author`). $target_clause\n1. Call `room_status` and `room_messages` to inspect the submitted card and handoff context.\n2. Run `evidence_diff` between `base_commit_oid` and `HEAD` (and `evidence_working_diff` if checking for uncommitted local edits), and inspect cited lines with `evidence_read` and `evidence_symbol_check`.\n3. Verify that all citations are accurate at `HEAD` and that edge cases are covered (for `blind` mode, check both plans' edge cases and pass `edge_cases_checked: true`).\n4. Complete the review with `solve_review` (`accept: true` or `accept: false`) and post concise feedback via `room_post`.",
         )
         "solve-blind-planner" => (
             "Independent planner role instructions for blind-mode planning.",
@@ -2766,6 +2887,12 @@ pub fn McpHub.dispatch_tool_call(
         "evidence_diff" => {
             match try call.decode<EvidenceDiffArgs>() {
                 .Ok(args) => { let _ = session.reply_tool(id, tool_evidence_diff(hub, args)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "evidence_working_diff" => {
+            match try call.decode<EvidenceWorkingDiffArgs>() {
+                .Ok(args) => { let _ = session.reply_tool(id, tool_evidence_working_diff(hub, args)) }
                 .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
             }
         }
