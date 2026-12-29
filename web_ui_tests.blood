@@ -1,0 +1,158 @@
+namespace ai_room
+
+priv fn web_test_post(url: str, body: str, token: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let req = http.ClientRequest.post(url).with_header("Content-Type", "application/json")?.with_text_body(body)
+    if token.is_empty() { req } else { req.with_bearer(token)? }
+}
+
+test "Web UI shell is offline and no data or secret leaks before authorization" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("web_shell_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        let secret = "web-ui-sentinel-secret-abc"
+        let state = open_mcp_http_state(std.path.join(tmp.path(), "shell.db"), fx.repo_dir)?
+        let cfg = McpHttpConfig { bearer_token: .Some(std.Redacted.new<str>(secret.clone())) }
+        provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+            let shell = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/"))?
+            assert shell.status == 200
+            assert shell.header("content-type") == .Some("text/html; charset=utf-8")
+            assert shell.header("content-security-policy") is .Some(csp) && csp.contains("default-src 'none'") && csp.contains("frame-ancestors 'none'")
+            assert shell.header("x-frame-options") == .Some("DENY")
+            assert shell.header("x-content-type-options") == .Some("nosniff")
+            assert shell.header("cache-control") == .Some("no-store")
+            let html = shell.text()?
+            assert !html.contains("https://") && !html.contains(secret) && !html.contains(fx.commit1_oid)
+            assert !html.contains("Minimal local fixture") && !html.contains("innerHTML")
+            assert html.contains("sessionStorage") && html.contains("textContent")
+            let evil_host = http.Call.execute(http.ClientRequest.get("http://evil.com/"))?
+            assert evil_host.status == 403
+            let evil_origin = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/").with_header("Origin", "https://evil.com")?)?
+            assert evil_origin.status == 403
+        }
+    }
+}
+
+test "Web JSON routes fail closed before body or SQLite and sanitize hostile FTS queries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("web_auth_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        set_repo_head(fx.repo_dir, fx.commit1_oid)?
+        let db_path = std.path.join(tmp.path(), "auth.db")
+        let secret = "web-test-secret-0815"
+        {
+            let state = open_mcp_http_state(db_path, fx.repo_dir)?
+            let cfg = McpHttpConfig { bearer_token: .Some(std.Redacted.new<str>(secret.clone())) }
+            provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+                for route in ["/api/overview", "/api/history", "/api/check-stale"] {
+                    let url = "http://127.0.0.1:8300$route"
+                    let no_auth = if route == "/api/overview" { http.ClientRequest.get(url) }
+                        else { web_test_post(url, "{malformed", "")? }
+                    let denied = http.Call.execute(no_auth)?
+                    assert denied.status == 401
+                    assert denied.header("www-authenticate") == .Some("Bearer")
+                    let wrong = if route == "/api/overview" { http.ClientRequest.get(url).with_bearer("wrong")? }
+                        else { web_test_post(url, "{malformed", "wrong")? }
+                    assert http.Call.execute(wrong)?.status == 401
+                    let evil = if route == "/api/overview" { http.ClientRequest.get("http://evil.com$route").with_bearer(secret)? }
+                        else { web_test_post("http://evil.com$route", "{}", secret)? }
+                    assert http.Call.execute(evil)?.status == 403
+                    let origin = if route == "/api/overview" { http.ClientRequest.get(url).with_bearer(secret)?.with_header("Origin", "http://evil.com")? }
+                        else { web_test_post(url, "{}", secret)?.with_header("Origin", "http://evil.com")? }
+                    assert http.Call.execute(origin)?.status == 403
+                }
+                let overview = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/api/overview").with_bearer(secret)?)?
+                assert overview.status == 200 && !overview.text()?.contains(secret)
+                let val = std.json.Value.parse(overview.text()?)?
+                assert val.get_view("repo") is .Some(repo) && repo.get_view("commit_oid") is .Some(_)
+                assert val.get_view("auth_enabled") is .Some(enabled) && enabled.as_bool() == .Some(true)
+                assert val.get_view("mcp_config_json") is .Some(config) && config.get_view("token_placeholder") is .Some(_)
+
+                let created = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("1", "solve_create", r#"{"card_id":"fts-web","goal":"UniqueHistoryGoal","mode":"normal","scope":["src/budget.txt"]}"#), secret)?)?
+                assert created.status == 200
+                let history = http.Call.execute(web_test_post("http://127.0.0.1:8300/api/history", r#"{"query":"UniqueHistoryGoal","limit":10}"#, secret)?)?
+                assert history.status == 200 && history.text()?.contains("fts-web") && !history.text()?.contains(secret)
+                let hostile = http.Call.execute(web_test_post("http://127.0.0.1:8300/api/history", r#"{"query":"\" ) OR NEAR/0","limit":100}"#, secret)?)?
+                assert hostile.status == 200 && !hostile.text()?.contains(secret)
+                let limit = http.Call.execute(web_test_post("http://127.0.0.1:8300/api/history", r#"{"query":"test","limit":101}"#, secret)?)?
+                assert limit.status == 400
+                let missing = http.Call.execute(web_test_post("http://127.0.0.1:8300/api/check-stale", r#"{"card_id":"missing"}"#, secret)?)?
+                assert missing.status == 404
+            }
+        }
+        let store = RoomStore.open(db_path)?
+        defer RoomStore.close(move store)
+        assert store.get_card("fts-web")? is .Some(_)
+    }
+}
+
+test "Web blind plan workflow persists stale snapshot, synchronizes hub and wakes live TUI" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let tmp = std.r#test.TempDir.with_prefix("web_stale_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        set_repo_head(fx.repo_dir, fx.commit1_oid)?
+        let db_path = std.path.join(tmp.path(), "stale.db")
+        let state_mutex = open_mcp_http_state(db_path, fx.repo_dir)?
+        let state = std.sync.Shared.new_mutex<McpHttpState>(std.sync.Mutex.into_inner<McpHttpState>(move state_mutex))
+        defer std.sync.Shared.release_mutex_with<McpHttpState>(move state) { move inner => McpHttpState.close(move inner) }
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let ch = std.sync.Channel.new<OrchestratorMsg>(16)
+        defer std.sync.Channel.release(ch)
+        let sink = std.sync.Channel.sink(ch)
+        defer std.sync.Sink.release(move sink)
+        let secret = "web-stale-test-token"
+        let cfg = McpHttpConfig { bearer_token: .Some(std.Redacted.new<str>(secret.clone())) }
+        provide { McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
+            for (name, args) in [
+                ("solve_create", r#"{"card_id":"blind-web","goal":"Guard budget","mode":"blind","scope":["src/budget.txt"]}"#),
+                ("solve_plan", r#"{"card_id":"blind-web","agent":"planner-a","hash":"hash-a","edge_cases":"zero"}"#),
+                ("solve_plan", r#"{"card_id":"blind-web","agent":"planner-b","hash":"hash-b","edge_cases":"overflow"}"#),
+            ] {
+                let resp = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("1", name, args), secret)?)?
+                assert resp.status == 200
+                assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(resp.bytes())?)?)
+                assert ch.try_recv() is .Ok(.Refresh)
+            }
+            let overview = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/api/overview").with_bearer(secret)?)?
+            assert overview.status == 200
+            assert overview.text()?.contains("plan_ready") && overview.text()?.contains("hash-a") && overview.text()?.contains("hash-b")
+            let approved = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("1", "solve_approve", r#"{"card_id":"blind-web","plan_hash":"hash-a"}"#), secret)?)?
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(approved.bytes())?)?)
+            assert ch.try_recv() is .Ok(.Refresh)
+            let submitted = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("1", "solve_submit", r#"{"card_id":"blind-web","author":"agent-a","plan_hash":"hash-a","summary":"Check call budget","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#), secret)?)?
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(submitted.bytes())?)?)
+            assert ch.try_recv() is .Ok(.Refresh)
+            set_repo_head(fx.repo_dir, fx.commit2_oid)?
+            let checked = http.Call.execute(web_test_post("http://127.0.0.1:8300/api/check-stale", r#"{"card_id":"blind-web"}"#, secret)?)?
+            assert checked.status == 200 && checked.text()?.contains("\"is_stale\":true")
+            assert ch.try_recv() is .Ok(.Refresh)
+            let server_stale = std.sync.Shared.with_mutex<McpHttpState, bool>(state) { mut st =>
+                let .Some(card) = st.hub.cards.get_view("blind-web") else { return false }
+                let .Some(rec) = st.hub.store.get_card("blind-web")? else { return false }
+                card.status == .StaleBlocked && card.revision_stale && rec.status == "stale"
+            }
+            assert server_stale
+            let stale_overview = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/api/overview").with_bearer(secret)?)?
+            assert stale_overview.text()?.contains("\"status\":\"stale\"")
+            let state_json = std.sync.Shared.with_mutex<McpHttpState, Option<str>>(state) { mut st => st.hub.store.get_card_state("blind-web")? }
+            assert state_json is .Some(snapshot) && snapshot.contains("\"revision_stale\":true")
+
+            let accepted = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("1", "solve_create", r#"{"card_id":"terminal-web","goal":"Already accepted","mode":"normal","scope":["src/untouched.txt"]}"#), secret)?)?
+            assert accepted.status == 200
+            assert ch.try_recv() is .Ok(.Refresh)
+            let _ = std.sync.Shared.with_mutex<McpHttpState, ()>(state) { mut st =>
+                let .Some(card) = st.hub.cards.get_cloned_str("terminal-web") else { return }
+                card.status = .Accepted
+                st.hub.store.update_card_status_and_state("terminal-web", "accepted", .None, std.json.encode(web_snapshot(card)))?
+                st.hub.cards.insert("terminal-web", move card)
+            }
+            let denied = http.Call.execute(web_test_post("http://127.0.0.1:8300/api/check-stale", r#"{"card_id":"terminal-web"}"#, secret)?)?
+            assert denied.status == 409
+            let unchanged = std.sync.Shared.with_mutex<McpHttpState, str>(state) { mut st => (st.hub.store.get_card("terminal-web")? ?? fail StoreError.NotFound { entity: "card", id: "terminal-web" }).status }
+            assert unchanged == "accepted"
+        }
+    }
+}

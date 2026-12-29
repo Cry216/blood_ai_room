@@ -1,0 +1,378 @@
+namespace ai_room
+
+@derive(std.Json)
+priv struct WebRepo {
+    pub name: str
+    pub branch: str
+    pub commit_oid: str
+    pub short_commit: str
+    pub tracked_files: Vec<str>
+}
+
+@derive(std.Json)
+priv struct WebRevision {
+    pub id: i64
+    pub commit_oid: str
+    pub author_agent: str
+    pub summary: str
+    pub is_stale: bool
+    pub stale_reason: str
+}
+
+@derive(std.Json)
+priv struct WebCitation {
+    pub path: str
+    pub start_line: u64
+    pub end_line: u64
+    pub quote: str
+}
+
+@derive(std.Json)
+priv struct WebCard {
+    pub id: str
+    pub goal: str
+    pub mode: str
+    pub status: str
+    pub scope: Vec<str>
+    pub base_commit_oid: str
+    pub author: str
+    pub reviewer: str
+    pub arbiter: str
+    pub plan_a_hash: str
+    pub plan_b_hash: str
+    pub approved_plan_hash: str
+    pub latest_revision: Option<WebRevision>
+    pub citations: Vec<WebCitation>
+}
+
+@derive(std.Json)
+priv struct WebLease {
+    pub path: str
+    pub holder_agent: str
+    pub card_id: str
+    pub expires_at_ns: i64
+}
+
+@derive(Copy, std.Json)
+priv struct WebLedger {
+    pub calls_used: u64
+    pub input_tokens_used: u64
+    pub output_tokens_used: u64
+    pub total_tokens_used: u64
+    pub cost_micro_usd_used: u64
+}
+
+@derive(Copy, std.Json)
+priv struct WebPolicy {
+    pub max_calls: u64
+    pub max_input_tokens: u64
+    pub max_output_tokens: u64
+    pub max_total_tokens: u64
+    pub max_cost_micro_usd: u64
+}
+
+@derive(std.Json)
+priv struct WebMessage {
+    pub id: i64
+    pub author_agent: str
+    pub recipient_agent: Option<str>
+    pub card_id: Option<str>
+    pub kind: str
+    pub body: str
+    pub created_at_ns: i64
+}
+
+@derive(std.Json)
+priv struct WebOverview {
+    pub repo: WebRepo
+    pub auth_enabled: bool
+    pub room_id: str
+    pub cards: Vec<WebCard>
+    pub leases: Vec<WebLease>
+    pub ledger: WebLedger
+    pub policy: WebPolicy
+    pub messages: Vec<WebMessage>
+    pub mcp_config_json: Option<std.json.Value>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WebHistoryInput {
+    pub query: str
+    pub limit: Option<u64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WebStaleInput {
+    pub card_id: str
+}
+
+@derive(std.Json)
+priv struct WebHistoryHit {
+    pub card_id: str
+    pub goal: str
+    pub summary: str
+    pub citation_paths: str
+    pub citation_quotes: str
+}
+
+@derive(std.Json)
+priv struct WebHistoryResult { pub hits: Vec<WebHistoryHit> }
+
+@derive(std.Json)
+priv struct WebStaleResult { pub card_id: str, pub is_stale: bool, pub stale_reason: str }
+
+// Same wire format as the hub's persisted solve-card snapshot; keep all fields when marking stale.
+@derive(std.Json)
+priv struct WebCardState {
+    mode: str
+    status: str
+    scope: Vec<str>
+    author: str
+    reviewer: str
+    arbiter: str
+    dispute: bool
+    discriminating_test: str
+    plan_a_agent: str
+    plan_a_hash: str
+    plan_b_agent: str
+    plan_b_hash: str
+    approved_plan_hash: str
+    submission_plan_hash: str
+    all_checks_exact: bool
+    revision_stale: bool
+    reworks: u8
+    submissions: u8
+    plan_a_edge_cases: str
+    plan_b_edge_cases: str
+    turns: u8
+    max_turns: u8
+    debate_rounds: u8
+    last_failed_output_hash: str
+}
+
+priv fn web_snapshot(card: SolveCard) -> WebCardState {
+    WebCardState {
+        mode: card.mode.as_str(), status: card.status.as_str(), scope: card.scope.clone(),
+        author: card.author.clone(), reviewer: card.reviewer.clone(), arbiter: card.arbiter.clone(),
+        dispute: card.dispute, discriminating_test: card.discriminating_test.clone(),
+        plan_a_agent: card.plan_a_agent.clone(), plan_a_hash: card.plan_a_hash.clone(),
+        plan_b_agent: card.plan_b_agent.clone(), plan_b_hash: card.plan_b_hash.clone(),
+        approved_plan_hash: card.approved_plan_hash.clone(), submission_plan_hash: card.submission_plan_hash.clone(),
+        all_checks_exact: card.all_checks_exact, revision_stale: card.revision_stale,
+        reworks: card.reworks, submissions: card.submissions,
+        plan_a_edge_cases: card.plan_a_edge_cases.clone(), plan_b_edge_cases: card.plan_b_edge_cases.clone(),
+        turns: card.turns, max_turns: card.max_turns, debate_rounds: card.debate_rounds,
+        last_failed_output_hash: card.last_failed_output_hash.clone(),
+    }
+}
+
+priv fn web_overview(mut st: McpHttpState, host: str, auth_enabled: bool) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let (snap, _, _) = match try open_repo_bundle(st.hub.repo_path) {
+        .Ok(value) => value
+        .Err(_) => return http.Response.json(500, HttpErrorBody { error: "repo_error", message: "repository unavailable" })
+    }
+    let recs = match try st.hub.store.list_cards_for_room(st.hub.room_id) {
+        .Ok(value) => value
+        .Err(_) => return http.Response.json(500, HttpErrorBody { error: "store_error", message: "cards unavailable" })
+    }
+    let active = match try st.hub.store.list_active_leases(st.hub.room_id) {
+        .Ok(value) => value
+        .Err(_) => return http.Response.json(500, HttpErrorBody { error: "store_error", message: "leases unavailable" })
+    }
+    let ledger = match try st.hub.store.get_room_budget_ledger(st.hub.room_id) {
+        .Ok(value) => value
+        .Err(_) => return http.Response.json(500, HttpErrorBody { error: "store_error", message: "ledger unavailable" })
+    }
+    let recent = match try st.hub.store.list_recent_messages(st.hub.room_id, 200) {
+        .Ok(value) => value
+        .Err(_) => return http.Response.json(500, HttpErrorBody { error: "store_error", message: "messages unavailable" })
+    }
+    let cards: Vec<WebCard> = []
+    for rec in recs {
+        let revision = match try st.hub.store.get_latest_revision(rec.id) {
+            .Ok(value) => value
+            .Err(_) => return http.Response.json(500, HttpErrorBody { error: "store_error", message: "revision unavailable" })
+        }
+        let citations: Vec<WebCitation> = []
+        let latest_revision: Option<WebRevision> = match revision {
+            .Some(rev) => {
+                let cites = match try st.hub.store.list_citations(rev.id) {
+                    .Ok(value) => value
+                    .Err(_) => return http.Response.json(500, HttpErrorBody { error: "store_error", message: "citations unavailable" })
+                }
+                for cite in cites {
+                    citations.push(WebCitation { path: cite.path.clone(), start_line: cite.start_line, end_line: cite.end_line, quote: cite.quote.clone() })
+                }
+                .Some(WebRevision { id: rev.id, commit_oid: rev.commit_oid, author_agent: rev.author_agent,
+                    summary: rev.summary, is_stale: rev.is_stale, stale_reason: rev.stale_reason })
+            }
+            .None => .None
+        }
+        let scope: Vec<str> = (try std.json.decode<Vec<str>>(rec.scope_json)).ok() ?? []
+        let live = st.hub.cards.get_view(rec.id)
+        cards.push(WebCard {
+            id: rec.id.clone(), goal: rec.goal.clone(), mode: rec.mode.clone(), status: rec.status.clone(),
+            scope, base_commit_oid: rec.base_commit_oid.clone(),
+            author: if live is .Some(card) { card.author.clone() } else { "" },
+            reviewer: if live is .Some(card) { card.reviewer.clone() } else { "" },
+            arbiter: if live is .Some(card) { card.arbiter.clone() } else { "" },
+            plan_a_hash: if live is .Some(card) { card.plan_a_hash.clone() } else { "" },
+            plan_b_hash: if live is .Some(card) { card.plan_b_hash.clone() } else { "" },
+            approved_plan_hash: if live is .Some(card) { card.approved_plan_hash.clone() } else { rec.plan_hash },
+            latest_revision, citations,
+        })
+    }
+    let leases: Vec<WebLease> = []
+    for l in active {
+        leases.push(WebLease { path: l.path.clone(), holder_agent: l.holder_agent.clone(), card_id: l.card_id.clone(), expires_at_ns: l.expires_at_ns })
+    }
+    let messages: Vec<WebMessage> = []
+    for msg in recent {
+        messages.push(WebMessage { id: msg.id, author_agent: msg.author_agent.clone(), recipient_agent: msg.recipient_agent.clone(),
+            card_id: msg.card_id.clone(), kind: msg.kind.clone(), body: msg.body.clone(), created_at_ns: msg.created_at_ns })
+    }
+    let p = st.hub.policy
+    let config: Option<std.json.Value> = match build_mcp_config_json("http://$host/mcp") {
+        .Ok(raw) => (try std.json.Value.parse(raw)).ok()
+        .Err(_) => .None
+    }
+    http.Response.json(200, WebOverview {
+        repo: WebRepo { name: snap.name, branch: snap.branch, commit_oid: snap.commit_oid,
+            short_commit: snap.short_commit, tracked_files: snap.tracked_files },
+        auth_enabled, room_id: st.hub.room_id.clone(), cards, leases,
+        ledger: WebLedger { calls_used: ledger.calls_used, input_tokens_used: ledger.input_tokens_used,
+            output_tokens_used: ledger.output_tokens_used,
+            total_tokens_used: if ledger.input_tokens_used > std.u64.MAX - ledger.output_tokens_used { std.u64.MAX } else { ledger.input_tokens_used + ledger.output_tokens_used },
+            cost_micro_usd_used: ledger.cost_micro_usd_used },
+        policy: WebPolicy { max_calls: p.max_calls, max_input_tokens: p.max_input_tokens,
+            max_output_tokens: p.max_output_tokens, max_total_tokens: p.max_total_tokens,
+            max_cost_micro_usd: p.max_cost_micro_usd },
+        messages, mcp_config_json: config,
+    })
+}
+
+priv fn web_history(mut st: McpHttpState, body: [u8]) -> http.Response needs { std.sys.Fs } {
+    let args = match try std.json.decode_bytes<WebHistoryInput>(body) {
+        .Ok(value) => value
+        .Err(_) => return http.Response.json(400, HttpErrorBody { error: "bad_request", message: "expected query and optional limit" })
+    }
+    let limit = args.limit ?? 30
+    if limit > 100 || args.query.len() > 4_096 {
+        return http.Response.json(400, HttpErrorBody { error: "bad_request", message: "query or limit out of range" })
+    }
+    let hits = match try st.hub.store.search_history(args.query, limit) {
+        .Ok(value) => value
+        .Err(_) => return http.Response.json(500, HttpErrorBody { error: "store_error", message: "search unavailable" })
+    }
+    let found: Vec<WebHistoryHit> = []
+    for hit in hits {
+        if hit.room_id == st.hub.room_id {
+            found.push(WebHistoryHit { card_id: hit.card_id.clone(), goal: hit.goal.clone(), summary: hit.summary.clone(),
+                citation_paths: hit.citation_paths.clone(), citation_quotes: hit.citation_quotes.clone() })
+        }
+    }
+    http.Response.json(200, WebHistoryResult { hits: found })
+}
+
+priv fn web_check_stale(mut st: McpHttpState, body: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let args = match try std.json.decode_bytes<WebStaleInput>(body) {
+        .Ok(value) => value
+        .Err(_) => return http.Response.json(400, HttpErrorBody { error: "bad_request", message: "expected card_id" })
+    }
+    let rec = match try st.hub.store.get_card(args.card_id) {
+        .Ok(.Some(value)) => value
+        .Ok(.None) => return http.Response.json(404, HttpErrorBody { error: "not_found", message: "card not found" })
+        .Err(_) => return http.Response.json(500, HttpErrorBody { error: "store_error", message: "card unavailable" })
+    }
+    if rec.room_id != st.hub.room_id {
+        return http.Response.json(404, HttpErrorBody { error: "not_found", message: "card not found" })
+    }
+    if rec.status == "accepted" || rec.status == "rejected" || rec.status == "cancelled" || rec.status == "budget_halted" {
+        return http.Response.json(409, HttpErrorBody { error: "terminal_card", message: "terminal cards are immutable" })
+    }
+    let .Some(stale_card) = st.hub.cards.get_cloned_str(args.card_id) else {
+        return http.Response.json(500, HttpErrorBody { error: "state_error", message: "card state unavailable" })
+    }
+    let report = match try refresh_card_staleness(mut st.hub.store, st.hub.repo_path, args.card_id) {
+        .Ok(value) => value
+        .Err(_) => return http.Response.json(422, HttpErrorBody { error: "staleness_error", message: "cannot check card without a valid revision" })
+    }
+    if report.is_stale {
+        stale_card.status = .StaleBlocked
+        stale_card.revision_stale = true
+        match try st.hub.store.upsert_card_state(args.card_id, std.json.encode(web_snapshot(stale_card))) {
+            .Ok(_) => ()
+            .Err(_) => return http.Response.json(500, HttpErrorBody { error: "store_error", message: "state update failed" })
+        }
+        st.hub.cards.insert(args.card_id.clone(), move stale_card)
+    }
+    http.Response.json(200, WebStaleResult { card_id: args.card_id, is_stale: report.is_stale, stale_reason: report.stale_reason })
+}
+
+priv fn web_shell() -> http.Response {
+    http.Response.text(200, WEB_HTML.clone())
+        .with_content_type("text/html; charset=utf-8")
+        .with_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv const WEB_HTML: str = r###"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><title>Blood AI Room · Workspace</title>
+<style>
+:root{font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#dce1ee;background:#0c0e14;--panel:#12151e;--raised:#191d29;--line:#292e3b;--muted:#8992a6;--red:#f06b76;--mint:#6fdfb7;--blue:#8daafc}
+*{box-sizing:border-box}body{margin:0;min-width:320px}button,input,textarea,select{font:inherit}button{cursor:pointer;color:inherit}button:disabled{opacity:.45;cursor:not-allowed}button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid var(--blue);outline-offset:2px}h1,h2,h3,p{margin:0}a{color:var(--blue)}
+.top{height:70px;background:#11141c;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 24px;gap:18px}.identity,.top-right,.repo-meta,.section-head,.composer-head,.row{display:flex;align-items:center;gap:10px}.brand{display:flex;align-items:center;gap:10px;white-space:nowrap;font-size:14px;font-weight:750;letter-spacing:-.02em}.mark{width:27px;height:27px;display:grid;place-items:center;background:linear-gradient(140deg,#ff8b91,#ac4f71);border-radius:8px;color:#231217;font-size:17px;box-shadow:0 0 23px #ec5b6c33}.divider{height:26px;width:1px;background:var(--line);margin:0 7px}.repo-name{font-size:13px;font-weight:650;white-space:nowrap;max-width:260px;overflow:hidden;text-overflow:ellipsis}.repo-meta{font-size:12px;color:var(--muted);white-space:nowrap}.sha{font-family:ui-monospace,monospace;color:#bfc6d7;background:#242936;border-radius:5px;padding:2px 6px}.sync-dot{width:7px;height:7px;background:var(--mint);border-radius:50%;box-shadow:0 0 9px #6fdfb7aa;display:inline-block}.sync-dot.off{background:var(--red);box-shadow:none}.top-right{white-space:nowrap}.pill{font-size:11px;font-weight:650;border-radius:6px;padding:4px 8px;background:#242936;color:#aeb7c9;letter-spacing:.01em}.auth{background:#21342e;color:var(--mint)}.btn{border:1px solid #343949;border-radius:8px;background:#252a36;padding:8px 12px;font-size:12px;font-weight:650;transition:.15s}.btn:hover{border-color:#67758d;background:#303747}.btn.primary{background:#be5262;color:white;border-color:#cf6876}.btn.primary:hover{background:#d76171}.btn.ghost{background:transparent;border-color:transparent;color:var(--muted)}.btn.ghost:hover{color:white;background:#222633}.btn.danger{color:#ff9099;border-color:#573039;background:#2b1b23}.btn.small{padding:5px 9px;font-size:11px}.icon-button{background:transparent;border:0;color:var(--muted);font-size:20px}
+.layout{display:grid;grid-template-columns:minmax(260px,296px) minmax(400px,1fr) minmax(286px,336px);height:calc(100vh - 70px);min-height:540px}.rail{background:#11141c;border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}.rail.chat{border-right:0;border-left:1px solid var(--line)}.rail-top{padding:23px 19px 16px}.eyebrow{color:#8d95a7;font-size:10px;text-transform:uppercase;letter-spacing:.16em;font-weight:750}.section-head{justify-content:space-between;margin:12px 0 16px}h2{font-size:18px;letter-spacing:-.025em}.muted{color:var(--muted)}.tiny{font-size:11px}.search,.field{width:100%;padding:10px 12px;background:#191d27;border:1px solid #303543;border-radius:8px;color:#ebedf5;outline:none;font-size:12px}.search::placeholder,.field::placeholder{color:#727c90}.board{overflow:auto;flex:1;padding:0 10px 16px}.card-item{width:100%;display:block;text-align:left;border:1px solid transparent;border-radius:10px;background:transparent;padding:12px 11px;margin:3px 0}.card-item:hover{background:#1b202b}.card-item.active{border-color:#60444f;background:#29202a}.card-top{display:flex;justify-content:space-between;align-items:center;gap:8px}.card-id{font-size:12px;font-weight:700;color:#e6e7ee;font-family:ui-monospace,monospace}.card-goal{font-size:12px;color:#aab3c2;line-height:1.45;margin:9px 0 10px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}.card-meta{display:flex;align-items:center;gap:7px}.status{font-size:10px;padding:3px 7px;border-radius:5px;background:#27313a;color:#9fc5db;font-weight:700;white-space:nowrap}.status[data-status=accepted],.status[data-status=approved]{background:#1b3a33;color:#75deb5}.status[data-status=plan_ready],.status[data-status=in_review]{background:#353047;color:#c7acff}.status[data-status=stale],.status[data-status=cancelled],.status[data-status=rejected],.status[data-status=budget_halted]{background:#462b33;color:#ff929c}.mode{color:#818b9e;font-size:10px}.rail-bottom{border-top:1px solid var(--line);padding:17px 19px 20px;background:#11141c}.metric{display:flex;justify-content:space-between;margin:12px 0 5px;font-size:11px;color:#a5adbd}.meter{height:4px;background:#2a303b;border-radius:4px;overflow:hidden}.meter i{display:block;height:100%;background:linear-gradient(90deg,#aa6bfa,#8eabff);border-radius:4px}.lease-list{display:flex;flex-wrap:wrap;gap:5px;margin-top:12px}.lease{font-size:10px;color:#c5d4f7;background:#242e40;border-radius:5px;padding:5px 7px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.workspace{min-width:0;overflow:auto;background:#0c0e14}.workspace-header{padding:25px 29px 0;border-bottom:1px solid var(--line);position:sticky;top:0;background:#0c0e14;z-index:2}.workspace-heading{font-size:22px;font-weight:750;letter-spacing:-.035em;margin:9px 0 22px}.tabs{display:flex;gap:22px;overflow-x:auto}.tab{background:transparent;border:0;border-bottom:2px solid transparent;color:#8e98a9;padding:0 1px 13px;font-size:12px;white-space:nowrap;font-weight:650}.tab.active{border-color:#ec7986;color:#f3e6e8}.view{padding:29px;max-width:1100px}.empty{border:1px dashed #383c4c;border-radius:12px;padding:38px 26px;text-align:center;color:var(--muted);line-height:1.6;font-size:13px}.empty strong{color:#e0e6f0;display:block;font-size:16px;margin-bottom:6px}.detail-hero,.surface{background:#151924;border:1px solid #2c3240;border-radius:12px;padding:23px;margin-bottom:16px}.detail-hero{background:radial-gradient(ellipse at top right,#302135,#151924 55%)}.detail-id{font:12px ui-monospace,monospace;color:#ee929b;margin-bottom:9px}.detail-goal{font-size:20px;font-weight:680;letter-spacing:-.025em;line-height:1.4;overflow-wrap:anywhere}.chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:16px}.chip{padding:5px 8px;border:1px solid #353b49;border-radius:6px;color:#bac3d4;background:#1e2430;font:11px ui-monospace,monospace;overflow-wrap:anywhere}.detail-actions{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0 0}.grid-two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.surface h3{font-size:13px;margin-bottom:15px;color:#eef0f6}.kv{display:flex;justify-content:space-between;gap:10px;margin:11px 0;font-size:12px}.kv .value{color:#d9dfea;text-align:right;overflow-wrap:anywhere}.hash{font:11px ui-monospace,monospace;color:#b3c6f5;overflow-wrap:anywhere}.cite{border:1px solid #343b4a;background:#202634;color:#afc7ff;border-radius:6px;padding:7px 10px;font:11px ui-monospace,monospace;display:block;margin:6px 0;text-align:left;max-width:100%;overflow-wrap:anywhere}.cite:hover{border-color:#8daafc}.tool-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 17px}.tool-row .field{width:auto;min-width:170px;flex:1}.code{background:#10131b;border:1px solid #2b3241;border-radius:10px;padding:12px 0;overflow:auto;max-height:calc(100vh - 310px);font:12px/1.7 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre;min-height:170px}.code-line{display:flex;padding:0 14px;min-width:max-content}.code-line .ln{width:46px;flex:none;text-align:right;color:#586175;margin-right:18px;user-select:none}.code-line.add{background:#152b25;color:#8cdeb6}.code-line.del{background:#30202b;color:#f39ea7}.code-line.hunk{color:#b2a5fa;background:#222039}.code-line.highlight{background:#3a3540;box-shadow:inset 3px 0 #f58d9b}.results{display:grid;gap:9px;margin-top:18px}.result{border:1px solid #303747;border-radius:9px;padding:15px;background:#171c26}.result p{font-size:12px;color:#a9b5c8;margin-top:8px;line-height:1.5;overflow-wrap:anywhere}.mono{font-family:ui-monospace,monospace}.sim-output{font:12px/1.6 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;color:#a5d6c0}
+.chat-head{padding:26px 19px 16px;border-bottom:1px solid var(--line)}.online{color:var(--mint);font-size:11px}.feed{overflow:auto;flex:1;padding:14px 14px 8px;display:flex;flex-direction:column;gap:17px}.message{display:flex;gap:10px;align-items:flex-start}.avatar{width:30px;height:30px;flex:none;border-radius:9px;background:#453041;color:#ffb8d6;display:grid;place-items:center;font-size:12px;font-weight:750}.avatar.agent{background:#25354c;color:#9cc8ff}.avatar.system{background:#334035;color:#9fe2ad}.msg-main{min-width:0;flex:1}.msg-head{display:flex;align-items:baseline;gap:6px;flex-wrap:wrap}.msg-head strong{font-size:11px}.msg-head time{font-size:10px;color:#7f899b}.msg-body{font-size:12px;line-height:1.55;color:#bfc8d6;white-space:pre-wrap;overflow-wrap:anywhere;margin-top:4px}.mention{color:#a9baff;background:#323450;padding:0 2px;border-radius:3px}.kind{font-size:9px;color:#9ea7bb;background:#252a39;padding:2px 5px;border-radius:4px}.composer{padding:13px;border-top:1px solid var(--line);background:#141822}.composer-head{justify-content:space-between;margin-bottom:9px}.composer select{background:#232938;border:1px solid #323a49;color:#ccd6e8;border-radius:5px;padding:4px 5px;font-size:11px}.composer textarea{resize:vertical;min-height:75px;max-height:170px}.composer-actions{display:flex;justify-content:space-between;align-items:center;margin-top:8px}.quick{display:flex;gap:4px}.quick button{background:#242a39;border:0;border-radius:5px;color:#9cb1d6;font-size:10px;padding:4px 6px}
+.overlay{position:fixed;inset:0;background:#080b11c9;backdrop-filter:blur(8px);display:grid;place-items:center;z-index:10;padding:15px}.overlay[hidden]{display:none}.dialog{background:#191e29;border:1px solid #424858;border-radius:16px;box-shadow:0 24px 90px #000a;width:min(100%,520px);max-height:90vh;overflow:auto;padding:26px}.dialog.wide{width:min(100%,640px)}.dialog-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:18px}.dialog h2{font-size:20px}.dialog p{color:#a2adc0;font-size:12px;line-height:1.6;margin-top:8px}.form-label{display:block;font-size:11px;font-weight:700;color:#b2bdd0;margin:16px 0 7px}.dialog .field{font-size:13px}.dialog textarea.field{min-height:86px;resize:vertical}.scope-list{max-height:160px;overflow:auto;border:1px solid #353a48;border-radius:8px;padding:7px}.scope-list label{display:flex;gap:9px;align-items:center;font:11px ui-monospace,monospace;padding:6px;overflow-wrap:anywhere}.dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:23px}.config-pre{background:#0d1119;color:#bed0ec;padding:15px;border:1px solid #343d4e;border-radius:9px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:330px;overflow:auto;font:11px/1.55 ui-monospace,monospace}.config-tabs{margin-bottom:13px}.toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:#2d3545;color:white;border:1px solid #64758d;border-radius:8px;padding:11px 16px;z-index:15;font-size:12px;box-shadow:0 8px 24px #0007;max-width:min(90vw,540px)}.toast[hidden]{display:none}
+@media(max-width:1110px){.layout{grid-template-columns:240px minmax(350px,1fr)}.rail.chat{grid-column:1/-1;border-left:0;border-top:1px solid var(--line);height:350px}.layout{height:auto;min-height:calc(100vh - 70px)}.rail:not(.chat),.workspace{height:calc(100vh - 70px)}.top{padding:0 15px}.repo-meta{display:none}}
+@media(max-width:690px){.top{height:auto;min-height:65px;flex-wrap:wrap;padding:12px}.top-right{flex-wrap:wrap}.divider{display:none}.layout{display:block}.rail:not(.chat){height:270px}.rail-bottom{display:none}.board{display:flex;gap:8px;overflow-x:auto;padding:0 12px 13px}.card-item{min-width:210px}.workspace{height:auto;min-height:440px}.workspace-header{padding:20px 16px 0}.view{padding:17px}.grid-two{grid-template-columns:1fr}.rail.chat{height:400px}.repo-name{max-width:150px}}
+</style></head><body>
+<header class="top"><div class="identity"><div class="brand"><span class="mark">✦</span> BLOOD <span style="color:#e3919c">/</span> AI ROOM</div><span class="divider"></span><div><div class="repo-name" id="repo-name">Local workspace</div><div class="repo-meta"><span id="branch">—</span><span class="sha" id="commit">—</span><span class="sync-dot" id="sync-dot"></span><span id="sync-text">Connecting</span></div></div></div><div class="top-right"><span class="pill auth" id="auth-badge">Local</span><button class="btn ghost" id="token-btn">Token</button><button class="btn" id="config-btn">Copy MCP Config</button></div></header>
+<div class="layout"><aside class="rail"><div class="rail-top"><div class="eyebrow">Workspace / Board</div><div class="section-head"><h2>/solve</h2><button class="btn primary small" id="new-btn">+ New /solve</button></div><input class="search" id="card-filter" placeholder="Filter cards…" aria-label="Filter cards"></div><div class="board" id="board"></div><div class="rail-bottom"><div class="eyebrow">Room budget</div><div id="budget"></div><div class="eyebrow" style="margin-top:20px">Active leases</div><div class="lease-list" id="leases"></div></div></aside>
+<main class="workspace"><div class="workspace-header"><div class="eyebrow">Room / <span id="room-name">Overview</span></div><div class="workspace-heading" id="page-title">Card details</div><nav class="tabs" aria-label="Workspace views"><button class="tab active" data-view="card">Card Details</button><button class="tab" data-view="code">Code &amp; Diff</button><button class="tab" data-view="history">History Search</button><button class="tab" data-view="chaos">Chaos Sim</button></nav></div><section class="view" id="view"></section></main>
+<aside class="rail chat"><div class="chat-head"><div class="eyebrow">Room / Live feed</div><div class="section-head" style="margin-bottom:0"><h2>Conversation</h2><span class="online">● Live</span></div></div><div class="feed" id="feed"></div><div class="composer"><div class="composer-head"><span class="eyebrow">Send as</span><select id="author" aria-label="Message author"><option>orchestrator</option><option>agent-neon</option><option>agent-opus</option><option>reviewer</option></select></div><textarea class="field" id="message-input" placeholder="Message the room…  ↵ to send" aria-label="Message the room"></textarea><div class="composer-actions"><div class="quick"><button data-mention="@agent-neon">@neon</button><button data-mention="@agent-opus">@opus</button></div><button class="btn primary small" id="send-btn">Send ↗</button></div></div></aside></div>
+<div class="overlay" id="modal" hidden><div class="dialog" id="dialog" role="dialog" aria-modal="true"></div></div><div class="overlay" id="unlock" hidden><div class="dialog" role="dialog" aria-modal="true"><div class="eyebrow">Protected workspace</div><h2 style="margin-top:12px">Unlock AI Room</h2><p>Enter your local AI_ROOM_TOKEN. It stays in this tab's session storage and is sent only as a Bearer header.</p><label class="form-label" for="unlock-token">Bearer token</label><input class="field" id="unlock-token" type="password" autocomplete="off" placeholder="Paste AI_ROOM_TOKEN"><div class="dialog-actions"><button class="btn ghost" id="clear-token">Clear saved token</button><button class="btn primary" id="unlock-btn">Unlock workspace</button></div></div></div><div class="toast" id="toast" role="status" hidden></div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), E=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=String(text);return n};
+const S={data:null,card:null,view:'card',file:null,diff:false,highlight:null,configTab:'streamable_http',busy:false};
+let token=sessionStorage.getItem('ai_room_token')||'',toastTimer,historyTimer,requestId=0;
+function notice(msg){const t=$('toast');t.textContent=String(msg);t.hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.hidden=true,4200)}
+function clear(n){n.replaceChildren()}
+function append(parent,...children){for(const child of children)parent.append(child);return parent}
+function button(label,fn,cls='btn'){const b=E('button',cls,label);b.type='button';b.addEventListener('click',fn);return b}
+function text(parent,tag,cls,value){return append(parent,E(tag,cls,value))}
+function pill(value){const n=E('span','status',value||'open');n.dataset.status=value||'open';return n}
+function apiHeaders(){return token?{Authorization:'Bearer '+token}:{}}
+async function jsonRequest(path,payload){const response=await fetch(path,{method:payload===undefined?'GET':'POST',headers:{...apiHeaders(),...(payload===undefined?{}:{'Content-Type':'application/json'})},body:payload===undefined?undefined:JSON.stringify(payload),cache:'no-store'});if(response.status===401){$('unlock').hidden=false;throw Error('Token required or incorrect')}const body=await response.json();if(!response.ok)throw Error(body.message||body.error||'Request failed');return body}
+async function call(tool,args){const payload={jsonrpc:'2.0',id:++requestId,method:'tools/call',params:{name:tool,arguments:args,_meta:{'io.modelcontextprotocol/protocolVersion':'2026-07-28','io.modelcontextprotocol/clientCapabilities':{}}}};const rpc=await jsonRequest('/mcp',payload);if(rpc.error)throw Error(rpc.error.message||'MCP error');if(rpc.result?.isError)throw Error(rpc.result.content?.[0]?.text||'Tool rejected action');return rpc.result?.structuredContent||rpc.result}
+async function action(tool,args){try{const result=await call(tool,args);await refresh();return result}catch(e){notice(e.message);return null}}
+async function refresh(){if(document.hidden||S.busy)return;S.busy=true;try{const data=await jsonRequest('/api/overview');S.data=data;$('unlock').hidden=true;$('sync-dot').classList.remove('off');$('sync-text').textContent='Live sync';if(!S.card||!data.cards.some(c=>c.id===S.card))S.card=data.cards[0]?.id||null;render()}catch(e){$('sync-dot').classList.add('off');$('sync-text').textContent='Disconnected';if(!String(e.message).includes('Token required'))notice(e.message)}finally{S.busy=false}}
+function render(){const d=S.data;if(!d)return;$('repo-name').textContent=d.repo.name;$('branch').textContent=d.repo.branch;$('commit').textContent=d.repo.short_commit;$('auth-badge').textContent=d.auth_enabled?'Auth: Bearer':'Auth: Local';$('room-name').textContent=d.room_id;renderBoard();renderBudget();renderFeed();renderView()}
+function renderBoard(){const board=$('board'),cards=S.data.cards.filter(c=>(c.id+' '+c.goal+' '+c.status).toLowerCase().includes($('card-filter').value.toLowerCase()));clear(board);if(!cards.length){append(board,E('div','empty tiny','No matching cards yet.'));return}for(const c of cards){const row=E('button','card-item'+(S.card===c.id?' active':''));row.type='button';append(row,append(E('div','card-top'),E('span','card-id',c.id),pill(c.status)),E('div','card-goal',c.goal),append(E('div','card-meta'),E('span','mode',c.mode),E('span','mode','· '+c.scope.length+' file'+(c.scope.length===1?'':'s'))));row.onclick=()=>{S.card=c.id;S.view='card';render()};board.append(row)}}
+function renderBudget(){const d=S.data,out=$('budget');clear(out);const entries=[['Calls',d.ledger.calls_used,d.policy.max_calls],['Tokens',d.ledger.total_tokens_used,d.policy.max_total_tokens],['Cost','$'+(d.ledger.cost_micro_usd_used/1e6).toFixed(2),'$'+(d.policy.max_cost_micro_usd/1e6).toFixed(2)]];entries.forEach(([name,used,max],i)=>{append(out,append(E('div','metric'),E('span','',name),E('span','',used+' / '+max)),append(E('div','meter'),Object.assign(E('i'),{style:'width:'+Math.min(100,Math.round(100*(i===2?d.ledger.cost_micro_usd_used/d.policy.max_cost_micro_usd:used/max||0)))+'%'})))});const leases=$('leases');clear(leases);d.leases.forEach(l=>append(leases,E('span','lease','◈ '+l.path+' · '+l.holder_agent)));if(!d.leases.length)append(leases,E('span','muted tiny','No active leases'))}
+function renderFeed(){const feed=$('feed'),atBottom=feed.scrollHeight-feed.scrollTop-feed.clientHeight<70,oldScroll=feed.scrollTop;clear(feed);for(const m of S.data.messages){const avatar=E('div','avatar '+(m.author_agent==='system'?'system':m.author_agent.startsWith('agent')?'agent':''),m.author_agent.slice(0,2).toUpperCase());const head=append(E('div','msg-head'),E('strong','',m.author_agent),E('span','kind',m.kind),E('time','',new Date(m.created_at_ns/1e6).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})));const body=E('div','msg-body');for(const part of m.body.split(/(@[\w-]+)/g))append(body,E('span',part.startsWith('@')?'mention':'',part));append(feed,append(E('div','message'),avatar,append(E('div','msg-main'),head,body)))}if(!S.data.messages.length)append(feed,E('div','empty','No messages yet. Start the conversation.'));feed.scrollTop=atBottom?feed.scrollHeight:oldScroll}
+function renderView(force=false){const view=$('view');if(!force&&view.childElementCount&&((S.view==='history')||(S.view==='code'&&S.lastHead===S.data.repo.commit_oid)))return;S.lastHead=S.data.repo.commit_oid;document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active',b.dataset.view===S.view));const titles={card:'Card details',code:'Code & Diff',history:'History search',chaos:'Chaos simulation'};$('page-title').textContent=titles[S.view];clear(view);if(S.view==='card')renderCard(view);if(S.view==='code')renderCode(view);if(S.view==='history')renderHistory(view);if(S.view==='chaos')renderChaos(view)}
+function detail(parent,name,value){append(parent,append(E('div','kv'),E('span','muted',name),E('span','value',value||'—')))}
+function renderCard(view){const c=S.data.cards.find(x=>x.id===S.card);if(!c){append(view,append(E('div','empty'),E('strong','','Your board is ready'),E('span','','Create a /solve card to start coordinating work.')));return}const hero=E('div','detail-hero');append(hero,E('div','detail-id','/solve  ·  '+c.id),E('div','detail-goal',c.goal));const chips=E('div','chips');for(const path of c.scope)append(chips,E('span','chip',path));hero.append(chips);const actions=E('div','detail-actions');if(c.status==='plan_ready')append(actions,button('Approve Plan',()=>approve(c),'btn primary'));if(!['accepted','rejected','cancelled','budget_halted'].includes(c.status)){append(actions,button('Check Stale',async()=>{try{const r=await jsonRequest('/api/check-stale',{card_id:c.id});notice(r.is_stale?'Citation is stale':'Citations are fresh');await refresh()}catch(e){notice(e.message)}}));append(actions,button('Cancel Card',()=>{if(confirm('Cancel '+c.id+'? This cannot be undone.'))action('solve_cancel',{card_id:c.id})},'btn danger'))}hero.append(actions);view.append(hero);
+const grid=E('div','grid-two'),people=E('div','surface'),plans=E('div','surface');text(people,'h3','','Assignment');detail(people,'Status',c.status.replaceAll('_',' '));detail(people,'Mode',c.mode);detail(people,'Author',c.author);detail(people,'Reviewer',c.reviewer);detail(people,'Arbiter',c.arbiter);text(plans,'h3','','Blind plans');detail(plans,'Plan A',c.plan_a_hash);detail(plans,'Plan B',c.plan_b_hash);detail(plans,'Approved',c.approved_plan_hash);append(grid,people,plans);view.append(grid);
+const rev=E('div','surface');text(rev,'h3','','Latest revision');if(c.latest_revision){detail(rev,'Commit',c.latest_revision.commit_oid.slice(0,12));detail(rev,'Submitted by',c.latest_revision.author_agent);text(rev,'p','muted tiny',c.latest_revision.summary);if(c.latest_revision.is_stale)text(rev,'p','tiny','Stale: '+c.latest_revision.stale_reason)}else text(rev,'p','muted tiny','No revision submitted.');view.append(rev);const cites=E('div','surface');text(cites,'h3','','Citations');for(const cite of c.citations)append(cites,button(cite.path+':'+cite.start_line+'-'+cite.end_line,()=>{S.file=cite.path;S.highlight=[cite.start_line,cite.end_line];S.view='code';S.diff=false;renderView(true)},'cite'));if(!c.citations.length)text(cites,'p','muted tiny','No citations yet.');view.append(cites)}
+function approve(c){const hashes=[c.plan_a_hash,c.plan_b_hash].filter(Boolean);if(!hashes.length)return;openModal('Approve blind plan','Choose a plan hash to approve. This unlocks submission.',body=>{for(const h of hashes)append(body,button('Approve '+h,()=>{if(confirm('Approve plan '+h+'?')){closeModal();action('solve_approve',{card_id:c.id,plan_hash:h})}},'btn'))})}
+function renderCode(view){const bar=E('div','tool-row'),picker=E('select','field');picker.setAttribute('aria-label','Tracked file');for(const path of S.data.repo.tracked_files){const o=E('option','',path);o.value=path;picker.append(o)}if(!S.file)S.file=S.data.repo.tracked_files[0];picker.value=S.file||'';picker.onchange=()=>{S.file=picker.value;S.highlight=null;if(!S.diff)loadCode()};const fileBtn=button('File',()=>{S.diff=false;loadCode()}),diffBtn=button('Commit Diff',()=>{S.diff=true;loadCode()});append(bar,picker,fileBtn,diffBtn);const output=E('div','code');output.id='code-output';append(view,bar,output);loadCode()}
+async function loadCode(){const output=$('code-output');if(!output)return;output.textContent='Loading evidence…';try{let content;if(S.diff){const c=S.data.cards.find(x=>x.id===S.card);const result=await call('evidence_diff',{base_rev:c?.base_commit_oid||'HEAD',head_rev:'HEAD'});content=(result.files||[]).map(f=>'# '+f.path+'\n'+f.unified_patch).join('\n')||'No changes between commits.'}else{if(!S.file){output.textContent='No tracked files.';return}content=(await call('evidence_read',{path:S.file,start_line:1,end_line:200})).content||''}if(!$('code-output')||output!==$('code-output'))return;clear(output);content.split('\n').forEach((line,i)=>{const n=E('div','code-line'+(line.startsWith('+')?' add':line.startsWith('-')?' del':line.startsWith('@@')?' hunk':'')+(!S.diff&&S.highlight&&i+1>=S.highlight[0]&&i+1<=S.highlight[1]?' highlight':''));append(n,E('span','ln',S.diff?'':i+1),E('span','',line));output.append(n)});if(S.highlight)output.querySelector('.highlight')?.scrollIntoView({block:'nearest'})}catch(e){output.textContent=e.message}}
+function renderHistory(view){const search=E('input','field');search.placeholder='Search goals, summaries, paths, citations…';search.setAttribute('aria-label','Search history');search.value=window.historyQuery||'';const results=E('div','results');append(view,search,results);search.oninput=()=>{window.historyQuery=search.value;clearTimeout(historyTimer);historyTimer=setTimeout(()=>searchHistory(search.value,results),220)};if(search.value)searchHistory(search.value,results);else append(results,E('div','empty','Search the room’s decision history.'))}
+async function searchHistory(q,results){if(!results.isConnected)return;if(!q.trim()){clear(results);return}try{const data=await jsonRequest('/api/history',{query:q,limit:30});if(!results.isConnected||window.historyQuery!==q)return;clear(results);for(const h of data.hits){const item=E('div','result');append(item,E('div','card-id',h.card_id+' · '+h.goal),E('p','',h.summary||h.citation_quotes||h.citation_paths));results.append(item)}if(!data.hits.length)append(results,E('div','empty','No matching history found.'))}catch(e){results.textContent=e.message}}
+function renderChaos(view){const panel=E('div','surface');append(panel,E('div','eyebrow','Deterministic invariant test'),E('h2','','Chaos simulation'),E('p','muted tiny','Exercise room coordination with a reproducible seed and inspect the invariant report.'));const row=E('div','tool-row');row.style.marginTop='18px';const seed=E('input','field');seed.type='number';seed.min='0';seed.value='42';seed.setAttribute('aria-label','Simulation seed');const steps=E('input','field');steps.type='number';steps.min='1';steps.max='10000';steps.value='100';steps.setAttribute('aria-label','Simulation steps');const out=E('pre','sim-output','Ready to simulate.');append(row,seed,steps,button('Run simulation',async()=>{try{const result=await call('room_simulate',{seed:Number(seed.value),steps:Number(steps.value)});out.textContent=JSON.stringify(result,null,2)}catch(e){out.textContent=e.message}},'btn primary'));append(panel,row,out);view.append(panel)}
+function openModal(title,description,build){const dialog=$('dialog');clear(dialog);const header=append(E('div','dialog-head'),append(E('div'),E('h2','',title),E('p','',description)),button('×',closeModal,'icon-button'));dialog.append(header);build(dialog);$('modal').hidden=false;dialog.querySelector('input,button')?.focus()}
+function closeModal(){$('modal').hidden=true}
+function newCard(){openModal('Create /solve','Define the goal and choose 1–4 tracked files for scope.',dialog=>{const id=field(dialog,'Card ID','e.g. improve-budget-guard'),goal=field(dialog,'Goal','What should the agents solve?');text(dialog,'label','form-label','Mode');const mode=E('select','field');for(const name of ['normal','blind','exact_solo','debate']){const opt=E('option','',name);opt.value=name;mode.append(opt)}dialog.append(mode);text(dialog,'label','form-label','Scope · choose 1–4 files');const list=E('div','scope-list');for(const path of S.data.repo.tracked_files){const checkbox=E('input');checkbox.type='checkbox';checkbox.value=path;checkbox.addEventListener('change',()=>{if(list.querySelectorAll('input:checked').length>4){checkbox.checked=false;notice('Select at most four files')}});append(list,append(E('label'),checkbox,E('span','',path)))}dialog.append(list);append(dialog,append(E('div','dialog-actions'),button('Cancel',closeModal,'btn ghost'),button('Create card',async()=>{const scope=[...list.querySelectorAll('input:checked')].map(x=>x.value);if(!id.value.trim()||!goal.value.trim()||!scope.length){notice('Enter an ID, goal and at least one scope file');return}const result=await action('solve_create',{card_id:id.value.trim(),goal:goal.value.trim(),mode:mode.value,scope});if(result){S.card=id.value.trim();closeModal();render()}},'btn primary')))})}
+function field(parent,label,placeholder){const name=E('label','form-label',label),input=E('input','field');input.placeholder=placeholder;append(parent,name,input);return input}
+function showConfig(){if(!S.data){notice('Connect to the room first');return}openModal('MCP client config','Copy ready-to-paste local client settings. Replace the token placeholder in your own environment.',dialog=>{const tabs=E('div','tabs config-tabs'),pre=E('pre','config-pre');const keys=[['streamable_http','Streamable HTTP'],['stdio_proxy','Stdio Proxy'],['cli_bridge','CLI --call']];const draw=()=>{clear(tabs);for(const [key,label] of keys){const b=button(label,()=>{S.configTab=key;draw()},'tab'+(S.configTab===key?' active':''));tabs.append(b)}pre.textContent=JSON.stringify(S.data.mcp_config_json?.[S.configTab]||{},null,2)};draw();append(dialog,tabs,pre,append(E('div','dialog-actions'),button('Copy config',async()=>{try{await navigator.clipboard.writeText(pre.textContent);notice('Config copied')}catch(e){notice('Clipboard unavailable; select and copy the text')}} ,'btn primary')))})}
+$('card-filter').oninput=()=>S.data&&renderBoard();document.querySelectorAll('.tab[data-view]').forEach(b=>b.onclick=()=>{S.view=b.dataset.view;renderView(true)});$('new-btn').onclick=newCard;$('config-btn').onclick=showConfig;$('token-btn').onclick=()=>{if(token){if(confirm('Clear the saved token and lock this tab?')){sessionStorage.removeItem('ai_room_token');token='';S.data=null;$('unlock').hidden=false}}else $('unlock').hidden=false};$('clear-token').onclick=()=>{sessionStorage.removeItem('ai_room_token');token='';$('unlock-token').value='';notice('Saved token cleared')};$('unlock-btn').onclick=()=>{token=$('unlock-token').value.trim();sessionStorage.setItem('ai_room_token',token);$('unlock-token').value='';refresh()};$('unlock-token').onkeydown=e=>{if(e.key==='Enter')$('unlock-btn').click()};$('modal').onclick=e=>{if(e.target===$('modal'))closeModal()};document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal()});$('send-btn').onclick=async()=>{const input=$('message-input'),body=input.value.trim();if(!body)return;const result=await action('room_post',{author:$('author').value,body});if(result)input.value=''};$('message-input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('send-btn').click()}};document.querySelectorAll('[data-mention]').forEach(b=>b.onclick=()=>{const i=$('message-input');i.value+=(i.value&&!i.value.endsWith(' ')?' ':'')+b.dataset.mention+' ';i.focus()});document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});setInterval(refresh,1500);refresh();
+</script></body></html>"###

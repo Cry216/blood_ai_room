@@ -23,6 +23,10 @@ priv const MAX_TOOL_NAME_BYTES: u64 = 128
 priv const ROUTE_HEALTH: u32 = 1
 priv const ROUTE_MCP_POST: u32 = 2
 priv const ROUTE_MCP_DELETE: u32 = 3
+priv const ROUTE_WEB_ROOT: u32 = 4
+priv const ROUTE_WEB_OVERVIEW: u32 = 5
+priv const ROUTE_WEB_HISTORY: u32 = 6
+priv const ROUTE_WEB_STALE: u32 = 7
 
 @derive(Eq, Show)
 pub enum ProxyUrlError {
@@ -400,6 +404,10 @@ pub layer McpHttpApp(
     defer close_mcp_http_mutex(move state)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", ROUTE_WEB_ROOT, http.RoutePolicy { max_body: .Some(0) })?
+        b.add(.Get, "/api/overview", ROUTE_WEB_OVERVIEW, http.RoutePolicy { max_body: .Some(0) })?
+        b.add(.Post, "/api/history", ROUTE_WEB_HISTORY, http.RoutePolicy { max_body: .Some(config.max_body_bytes) })?
+        b.add(.Post, "/api/check-stale", ROUTE_WEB_STALE, http.RoutePolicy { max_body: .Some(config.max_body_bytes) })?
         b.add(.Get, "/health", ROUTE_HEALTH, http.RoutePolicy { max_body: .Some(0) })?
         b.add(.Post, "/mcp", ROUTE_MCP_POST, http.RoutePolicy { max_body: .Some(config.max_body_bytes) })?
         b.add(.Delete, "/mcp", ROUTE_MCP_DELETE, http.RoutePolicy { max_body: .Some(0) })?
@@ -432,10 +440,21 @@ pub layer McpHttpApp(
             })
         }
 
+        if req.route_id == ROUTE_WEB_ROOT {
+            return web_shell()
+        }
+
         // 2. Fail-closed Bearer auth fence BEFORE reading body, parsing JSON, or touching SQLite.
         if !check_bearer_auth(req, config.bearer_token) {
             return json_error_response(401, "unauthorized", "valid Authorization: Bearer token required")
                 .with_header("WWW-Authenticate", "Bearer")
+        }
+
+        if req.route_id == ROUTE_WEB_OVERVIEW {
+            let host = req.header("host") ?? ""
+            return std.sync.Mutex.with<McpHttpState, http.Response>(state) { mut st =>
+                web_overview(mut st, host, config.bearer_token is .Some(_))
+            }
         }
 
         if req.route_id == ROUTE_MCP_DELETE {
@@ -460,6 +479,12 @@ pub layer McpHttpApp(
         }
 
         // 5. Serialize access to the single-owner RoomStore & McpHub under Mutex.
+        if req.route_id == ROUTE_WEB_HISTORY {
+            return std.sync.Mutex.with<McpHttpState, http.Response>(state) { mut st => web_history(mut st, body) }
+        }
+        if req.route_id == ROUTE_WEB_STALE {
+            return std.sync.Mutex.with<McpHttpState, http.Response>(state) { mut st => web_check_stale(mut st, body) }
+        }
         let req_sid = req.header("mcp-session-id")
         std.sync.Mutex.with<McpHttpState, http.Response>(state) { mut st =>
             handle_mcp_post_locked(mut st, body, req_sid, config)
@@ -478,6 +503,10 @@ pub layer McpHttpLiveApp(
     defer release_live_sink(move sink)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", ROUTE_WEB_ROOT, http.RoutePolicy { max_body: .Some(0) })?
+        b.add(.Get, "/api/overview", ROUTE_WEB_OVERVIEW, http.RoutePolicy { max_body: .Some(0) })?
+        b.add(.Post, "/api/history", ROUTE_WEB_HISTORY, http.RoutePolicy { max_body: .Some(config.max_body_bytes) })?
+        b.add(.Post, "/api/check-stale", ROUTE_WEB_STALE, http.RoutePolicy { max_body: .Some(config.max_body_bytes) })?
         b.add(.Get, "/health", ROUTE_HEALTH, http.RoutePolicy { max_body: .Some(0) })?
         b.add(.Post, "/mcp", ROUTE_MCP_POST, http.RoutePolicy { max_body: .Some(config.max_body_bytes) })?
         b.add(.Delete, "/mcp", ROUTE_MCP_DELETE, http.RoutePolicy { max_body: .Some(0) })?
@@ -510,10 +539,21 @@ pub layer McpHttpLiveApp(
             })
         }
 
+        if req.route_id == ROUTE_WEB_ROOT {
+            return web_shell()
+        }
+
         // 2. Fail-closed Bearer auth fence BEFORE reading body, parsing JSON, or touching SQLite.
         if !check_bearer_auth(req, config.bearer_token) {
             return json_error_response(401, "unauthorized", "valid Authorization: Bearer token required")
                 .with_header("WWW-Authenticate", "Bearer")
+        }
+
+        if req.route_id == ROUTE_WEB_OVERVIEW {
+            let host = req.header("host") ?? ""
+            return std.sync.Shared.with_mutex<McpHttpState, http.Response>(state) { mut st =>
+                web_overview(mut st, host, config.bearer_token is .Some(_))
+            }
         }
 
         if req.route_id == ROUTE_MCP_DELETE {
@@ -538,9 +578,13 @@ pub layer McpHttpLiveApp(
         }
 
         // 5. Serialize access to the single-owner RoomStore & McpHub under Mutex.
+        if req.route_id == ROUTE_WEB_HISTORY {
+            return std.sync.Shared.with_mutex<McpHttpState, http.Response>(state) { mut st => web_history(mut st, body) }
+        }
         let req_sid = req.header("mcp-session-id")
         let response = std.sync.Shared.with_mutex<McpHttpState, http.Response>(state) { mut st =>
-            handle_mcp_post_locked(mut st, body, req_sid, config)
+            if req.route_id == ROUTE_WEB_STALE { web_check_stale(mut st, body) }
+            else { handle_mcp_post_locked(mut st, body, req_sid, config) }
         }
         let _ = std.sync.Sink.try_send(sink, OrchestratorMsg.Refresh)
         let _ = waker.wake()
@@ -611,6 +655,7 @@ pub fn serve_mcp_http_loopback(
 
     let auth_label = if has_auth { "bearer" } else { "none" }
     std.sys.Stdio.eprintln("ai_room mcp-http listening on http://127.0.0.1:$bound_port/mcp (auth=$auth_label)")
+    std.sys.Stdio.eprintln("Web UI: http://127.0.0.1:$bound_port/")
 
     let serve_opts = http.ServeOptions {
         addr: http.LOOPBACK,
