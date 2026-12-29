@@ -40,7 +40,8 @@ priv struct TestRunResult {
 }
 
 priv fn validate_worktree_card_id(card_id: str) -> str fails { WorktreeError } {
-    if card_id.is_empty() || card_id.len() > 64 || card_id.byte(0) == '-' || card_id.byte(0) == '.' {
+    if card_id.is_empty() || card_id.len() > 64 || card_id.byte(0) == '-' || card_id.byte(0) == '.'
+        || card_id.ends_with(".") || card_id.ends_with(".lock") {
         fail WorktreeError.InvalidCardId
     }
     for i in 0..card_id.len() {
@@ -142,7 +143,12 @@ priv fn merge_card_worktree(repo_path: str, branch: str) -> str
     if !worktree_git(["-C", repo_path.clone(), "status", "--porcelain"])?.is_empty() {
         fail WorktreeError.DirtyMainRepo
     }
-    let _merged = worktree_git(["-C", repo_path.clone(), "merge", "--no-ff", "--no-edit", branch.clone()])?
+    let _merged = try {
+        worktree_git(["-C", repo_path.clone(), "merge", "--no-ff", "--no-edit", branch.clone()])?
+    } catch { e => {
+        let _abort = try { worktree_git(["-C", repo_path.clone(), "merge", "--abort"])? }
+        fail WorktreeError.CommandFailed { detail: "$e" }
+    } }
     worktree_git(["-C", repo_path.clone(), "rev-parse", "HEAD"])?
 }
 
@@ -175,12 +181,22 @@ priv fn run_card_test_cmd(worktree_path: str, argv: [str], head_commit_oid: str)
     let args: Vec<str> = []
     for i in 1..argv.len { args.push(argv[i].clone()) }
     let start = std.sys.Clock.now()
-    let out = worktree_run(argv[0], args, worktree_path)?
+    let cmd = std.sys.command(argv[0])
+    cmd.args = args
+    cmd.cwd = worktree_path.clone()
+    cmd.timeout_ns = 120_000_000_000
+    let out = try { std.sys.run_bytes(cmd, 524_288)? } catch {
+        std.sys.IoError { path, kind } => fail WorktreeError.Io { detail: "$path: $kind" }
+    }
+    if out.timed_out || out.spawn is .Some(_) {
+        fail WorktreeError.CommandFailed { detail: "test timeout or spawn error" }
+    }
     let elapsed = (std.sys.Clock.now() - start) / 1_000_000
     let hash_input = std.bytes.Bytes.new()
     hash_input.push_bytes(out.stdout.view_of())
     hash_input.push_byte(0u8)
     hash_input.push_bytes(out.stderr.view_of())
+    hash_input.push_byte(if out.truncated { 1u8 } else { 0u8 })
     let hash = std.enc.hex_32(std.crypto.sha256(hash_input.view_of()))
     let exit_code: i32 = match out.status {
         .Code { code } => code.to_i32(),

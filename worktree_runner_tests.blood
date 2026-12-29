@@ -1,7 +1,7 @@
 namespace ai_room
 
 test "worktree card and test argv reject injection inputs" {
-    let bad: [str; 8] = ["", "-flag", "../escape", "a/b", "a;rm", ".hidden", "a..b", "a\u{0}b"]
+    let bad: [str; 10] = ["", "-flag", "../escape", "a/b", "a;rm", ".hidden", "a..b", "a\u{0}b", "card.", "card.lock"]
     for id in bad { assert try { validate_worktree_card_id(id)? } is .Err(.InvalidCardId) }
     let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     assert try { validate_worktree_card_id(long)? } is .Err(.InvalidCardId)
@@ -39,6 +39,8 @@ test "real git worktree stays isolated and refuses dirty main merge" {
         let root = std.path.join(tmp.path(), "worktrees")
         std.sys.Fs.make_dir_all(repo)?
         let _init = worktree_git(["-c", "init.defaultBranch=main", "init", repo.clone()])?
+        let _name = worktree_git(["-C", repo.clone(), "config", "user.name", "Test"])?
+        let _email = worktree_git(["-C", repo.clone(), "config", "user.email", "test@example.com"])?
         let main_file = std.path.join(repo, "tracked.txt")
         std.sys.write_text(main_file, "initial\n")?
         let _add = worktree_git(["-C", repo.clone(), "add", "tracked.txt"])?
