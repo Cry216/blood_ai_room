@@ -1,6 +1,6 @@
 namespace ai_room
 
-priv const CLI_VERSION_TEXT: str = "blood-ai-room 0.4.0 (blood 0.0.25)\n"
+priv const CLI_VERSION_TEXT: str = "blood-ai-room 0.4.1 (blood 0.0.25)\n"
 
 priv fn usage_text() -> str {
     "Usage:\n  ai_room [start [repo_path]] [--port <PORT>] [--tui]\n  ai_room --version | -V\n  ai_room --web <db_path> <repo_path> [--port <PORT>]\n  ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]\n  ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]\n  ai_room --mcp-stdio <db_path> <repo_path>\n  ai_room --mcp-proxy <loopback_url>\n  ai_room --mcp-config [--port <PORT> | --url <loopback_url>]\n  ai_room --call <loopback_url> <tool_name> [json_args | - | --stdin | --file <json_path>]\n  ai_room --tui <repo_path> [--db <db_path>]\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --sim-seed <SEED> [--steps <N>]\n  ai_room --symbol-check <repo_path> <base_rev> <head_rev> <rel_path> <start_line> <end_line> [quote]\n  ai_room --help\n"

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Cry216/blood_ai_room/actions/workflows/ci.yml/badge.svg)](https://github.com/Cry216/blood_ai_room/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Cry216/blood_ai_room)](https://github.com/Cry216/blood_ai_room/releases)
-[![Tests](https://img.shields.io/badge/tests-112%2F112%20passing-brightgreen)](#under-the-hood-formal-verification--tests)
+[![Tests](https://img.shields.io/badge/tests-114%2F114%20passing-brightgreen)](#under-the-hood-formal-verification--tests)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **A local coordination room for running multiple AI coding agents (Claude Code, Cursor, Antigravity, Codex, DeepSeek, or shell scripts) on the same Git repository — packed into one single native binary with a built-in dark-mode Web UI and terminal TUI.**
@@ -220,7 +220,7 @@ Every MCP `initialize` / `server/discover` response also carries concise server 
 
 ```text
 ai_room [start [repo_path]] [--port <PORT>] [--tui]                        Zero-friction start (defaults to `.`, port 8300, temp DB outside repo)
-ai_room --version | -V                                                     Print version banner (`blood-ai-room 0.4.0 (blood 0.0.25)`)
+ai_room --version | -V                                                     Print version banner (`blood-ai-room 0.4.1 (blood 0.0.25)`)
 ai_room --web <db_path> <repo_path> [--port <PORT>]                        Start loopback Web UI + MCP hub (default port 8300)
 ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]                    Start 5-tab TUI + Web UI + MCP hub in one process
 ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]                   Same headless HTTP-MCP + Web UI hub as --web
@@ -275,7 +275,7 @@ flowchart LR
     TUI <--> DB
 ```
 
-Every commit is verified across **Ubuntu x86-64**, **Windows x86-64**, and **macOS arm64** CI (**`112/112` tests passing, `0` lint findings**):
+Every commit is verified across **Ubuntu x86-64**, **Windows x86-64**, and **macOS arm64** CI (**`114/114` tests passing, `0` lint findings**):
 - **Exhaustive Multi-Mode `/solve` Proofs (`pkg/verify`):** Real-engine conformance (`verify.conform`), temporal liveness (`verify.liveness`, zero deadlocks), safety invariants (no stale acceptance, no self-review, no unauthorized arbitration, no budget bypass), and red-green mutant witnesses `PROVED` across **all 4 modes** (`normal` `112` states / `259` edges, plus `blind`, `debate`, and `exact_solo` in `solve_extended_verify_tests.blood`).
 - **Shrinking Property-Based Security Fuzzing (`pbt_fuzz_tests.blood`):** 6 deterministic `verify.property` security suites (`250` shrinking trials each) + 1 fail-closed `verify.check` negative witness verifying zero runtime traps and security invariants across FTS5 sanitization, loopback `Host`/`Origin`/URL guards, terminal escape stripping, `@mention` parsing, 6-language symbol anchors, and `/solve` scope validation.
 - **Concurrent TTL Lease Linearizability & Chaos Simulation:** `verify.linearizable` proof (double-grant mutant rejected) + 50-seed x 120-step deterministic chaos sweep across all 4 modes with zero invariant violations.

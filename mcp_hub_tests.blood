@@ -986,14 +986,14 @@ test "MCP initialize instructions, prompts/list + prompts/get, resources/list + 
         let hub = McpHub.open(db_path, repo_dir)?
         defer McpHub.close(move hub)
 
-        // 1. initialize returns rich instructions mentioning HEAD and solve_submit, plus version 0.4.0
+        // 1. initialize returns rich instructions mentioning HEAD and solve_submit, plus version 0.4.1
         let s = new_mcp_session()?
         let init_resp = mcp_test_send_one(mut hub, mut s, mcp_test_init_msg("1", "2025-11-25"))?
         let init_val = mcp_test_result_val(init_resp)?
         let .Some(instr) = init_val.get_view("instructions") else { assert false; return }
         let instr_txt = instr.as_str() ?? ""
         assert !instr_txt.is_empty() && instr_txt.contains("HEAD") && instr_txt.contains("solve_submit")
-        assert init_val.get_view("serverInfo") is .Some(si) && si.get_view("version") is .Some(ver) && ver.as_str() == .Some("0.4.0")
+        assert init_val.get_view("serverInfo") is .Some(si) && si.get_view("version") is .Some(ver) && ver.as_str() == .Some("0.4.1")
         assert init_val.get_view("capabilities") is .Some(caps)
             && caps.get_view("prompts") is .Some(_)
             && caps.get_view("resources") is .Some(_)

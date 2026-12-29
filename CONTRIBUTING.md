@@ -49,7 +49,7 @@ blood build ai_room.main -o .\ai_room.exe
 All four commands must exit `0`:
 - `blood --frozen check --all-errors` must succeed against the locked dependency graph.
 - `blood lint` must report **`0 lint findings`**.
-- `blood test --show-output` must pass with **`0` failed, skipped, or refused tests** (currently **`112/112` passing**, including formal `pkg/verify` safety, liveness, real-engine conformance across all 4 `/solve` modes, TTL lease linearizability, 7 shrinking PBT security fuzz suites, deterministic chaos simulation, symbol-anchor tests, all 21 MCP tools + Prompts + Resources, Web UI security tests, and headless TUI Plan A/B tests).
+- `blood test --show-output` must pass with **`0` failed, skipped, or refused tests** (currently **`114/114` passing**, including formal `pkg/verify` safety, liveness, real-engine conformance across all 4 `/solve` modes, TTL lease linearizability, 7 PBT security tests, deterministic chaos simulation, symbol-anchor tests, all 21 MCP tools + Prompts + Resources, Web UI security/a11y tests, and headless TUI layout tests).
 - Sanity-check the built binary with CLI smoke tests:
   ```sh
   ./ai_room --version

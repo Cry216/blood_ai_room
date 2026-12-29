@@ -527,19 +527,21 @@ priv fn draw_board(
     compact: bool,
 ) {
     let panel_chrome: u64 = if compact { 1 } else { 4 }
+    let panel_x_chrome: u64 = if compact { 2 } else { 4 }
     let inner_h = content_h.saturating_sub(panel_chrome)
     if width < 70u16 {
         let list_h = if inner_h > 2 { inner_h / 2 } else { 1 }
         let detail_h = inner_h.saturating_sub(list_h)
         v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-            draw_card_list(s, mut v, th, list_h, compact)
+            draw_card_list(s, mut v, th, width.to_u64(), list_h, compact)
             draw_card_detail(s, mut v, th, width, detail_h, compact)
         }
     } else {
         let left_w: u16 = if width >= 100u16 { 34u16 } else { 28u16 }
+        let inner_w = left_w.to_u64().saturating_sub(panel_x_chrome)
         v.row(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { mut v =>
             v.col(panel_box(th, compact, .Fixed { cells: left_w }, .Fill, false)) { mut v =>
-                draw_card_list(s, mut v, th, inner_h, compact)
+                draw_card_list(s, mut v, th, inner_w, inner_h, compact)
             }
             v.col(panel_box(th, compact, .Fill, .Fill, s.creating_card)) { mut v =>
                 draw_card_detail(s, mut v, th, width, inner_h, compact)
@@ -548,10 +550,42 @@ priv fn draw_board(
     }
 }
 
+priv fn format_card_list_row(marker: str, card_id: str, status: str, max_cols: u64) -> str {
+    if max_cols == 0 {
+        return ""
+    }
+    let safe_marker = sanitize_terminal_label(marker)
+    let safe_id = sanitize_terminal_label(card_id)
+    let safe_status = sanitize_terminal_label(status)
+    let full = "$safe_marker $safe_id [$safe_status]"
+    if std.text.str_width(full) <= max_cols {
+        return full
+    }
+    let prefix = "$safe_marker "
+    let suffix = " [$safe_status]"
+    let prefix_w = std.text.str_width(prefix)
+    let suffix_w = std.text.str_width(suffix)
+    if prefix_w <= max_cols && suffix_w < max_cols - prefix_w {
+        let id_cols = max_cols - prefix_w - suffix_w
+        let fitted_id = ui.tokens.fit(safe_id, id_cols, ui.tokens.Cut.Right)
+        return "$prefix$fitted_id$suffix"
+    }
+    let compact_status = "$safe_marker [$safe_status]"
+    if std.text.str_width(compact_status) <= max_cols {
+        return compact_status
+    }
+    let bare_status = "[$safe_status]"
+    if std.text.str_width(bare_status) <= max_cols {
+        return bare_status
+    }
+    ui.tokens.fit(full, max_cols, ui.tokens.Cut.Right)
+}
+
 priv fn draw_card_list(
     s: OrchestratorState,
     mut v: tui.View<OrchestratorMsg>,
     th: tui.Theme,
+    inner_w: u64,
     avail_rows: u64,
     compact: bool,
 ) {
@@ -568,7 +602,7 @@ priv fn draw_card_list(
         let card = s.snapshot.cards[i].card
         let is_sel = i == s.selected
         let marker = if is_sel { ">" } else { " " }
-        let label = sanitize_terminal_label("$marker ${card.id} [${card.status}]")
+        let label = format_card_list_row(marker, card.id, card.status, inner_w)
         let pen = status_ink(th, card.status)
         if s.creating_card {
             v.text_untrusted(label, .{ width: .Fill, foreground: pen.foreground, attributes: pen.attributes, bold: is_sel })

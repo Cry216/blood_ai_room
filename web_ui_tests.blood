@@ -247,3 +247,58 @@ test "Web UI uses neutral participants, 5 clean MCP config tabs without clients,
         }
     }
 }
+
+test "Web UI v0.4.1 ships offline SVG brand avatars, inline favicon, a11y focus trap, htmlFor labels, and zero external URLs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("web_v041_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        let state = open_mcp_http_state(std.path.join(tmp.path(), "v041.db"), fx.repo_dir)?
+        let cfg = McpHttpConfig {}
+        provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+            let shell = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/"))?
+            assert shell.status == 200
+            let html = shell.text()?
+
+            // Inline SVG favicon & zero external script/link/img URLs & zero innerHTML
+            assert html.contains(r#"<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,"#)
+            assert !html.contains("innerHTML")
+            assert !html.contains("https://")
+            assert !html.contains("src=\"http://") && !html.contains("src='http://")
+            assert !html.contains("href=\"http://") && !html.contains("href='http://")
+            assert !html.contains("<script src=") && !html.contains("<img ")
+
+            // Pure DOM SVG helper + all 8 brand identity definitions + custom deterministic fallback
+            assert html.contains("document.createElementNS(SVG_NS,")
+            assert html.contains("http://www.w3.org/2000/svg")
+            for needle in [
+                "id:'claude'", "bg:'#3a231c'", "fg:'#ee9572'", "border:'#5a3529'",
+                "id:'cursor'", "bg:'#232842'", "fg:'#a9b8ff'", "border:'#38416b'",
+                "id:'codex'", "bg:'#18342d'", "fg:'#6fe3ba'", "border:'#285449'",
+                "id:'gemini'", "bg:'#1d2b4a'", "fg:'#7db8ff'", "border:'#2e4575'",
+                "id:'deepseek'", "bg:'#173242'", "fg:'#63d4ff'", "border:'#255069'",
+                "id:'orchestrator'", "bg:'#432635'", "fg:'#ff9eb5'", "border:'#66394f'",
+                "id:'reviewer'", "bg:'#382d1c'", "fg:'#f4c46a'", "border:'#57452a'",
+                "id:'system'", "bg:'#213628'", "fg:'#8ee0a4'", "border:'#32523d'",
+                "agentBadge(", "lease-icon", "agent-tile",
+            ] {
+                assert html.contains(needle)
+            }
+
+            // Dynamic tab title, click-to-copy commit SHA, ISO timestamp tooltip
+            assert html.contains("document.title='Blood AI Room · '+n+' card'+(n===1?'':'s')")
+            assert html.contains("document.title='Blood AI Room · Workspace'")
+            assert html.contains("function copyCommitSha(oid)")
+            assert html.contains("Copy full commit SHA") && html.contains("Commit SHA copied")
+            assert html.contains("dt.toISOString()")
+
+            // Modal + unlock focus trap, focus restore, explicit htmlFor label wiring, responsive repo-meta
+            assert html.contains("function activeDialog()") && html.contains("function focusableIn(root)")
+            assert html.contains("lastModalTrigger") && html.contains("e.key==='Tab'") && html.contains("e.shiftKey")
+            assert html.contains("name.htmlFor=fid") && html.contains("modeLbl.htmlFor='new-card-mode'")
+            assert html.contains("posLbl.htmlFor='debate-position'") && html.contains("sumLbl.htmlFor='synth-summary'")
+            assert html.contains(r#"for="unlock-token""#)
+            assert !html.contains(".repo-meta{display:none}")
+        }
+    }
+}

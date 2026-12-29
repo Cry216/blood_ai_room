@@ -13,7 +13,7 @@ namespace ai_room
 //   - Protocol / JSON schema errors return standard JSON-RPC errors (`-32602`, `-32700`, etc.).
 
 pub const MCP_SERVER_NAME: str = "blood-ai-room"
-pub const MCP_SERVER_VERSION: str = "0.4.0"
+pub const MCP_SERVER_VERSION: str = "0.4.1"
 pub const MAX_MCP_MESSAGE_BYTES: u64 = 1_048_576
 pub const MAX_EVIDENCE_READ_BYTES: u64 = 65_536
 pub const MAX_EVIDENCE_READ_LINES: u64 = 2_000

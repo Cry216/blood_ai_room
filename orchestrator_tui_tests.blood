@@ -1602,7 +1602,7 @@ test "1:/solve blind plan_ready shows Approve Plan A & B, approves plan_b_hash i
     }
 }
 
-test "CLI --version prints 0.4.0 banner and start rejects non-Git directory with friendly hint exit 2" {
+test "CLI --version prints 0.4.1 banner and start rejects non-Git directory with friendly hint exit 2" {
     provide {
         std.sys.Host,
         std.os.Libc,
@@ -1617,7 +1617,7 @@ test "CLI --version prints 0.4.0 banner and start rejects non-Git directory with
 
         provide { std.sys.Stdio.Capture } {
             assert print_version() == 0
-            assert std.sys.Stdio.Capture.stdout_text()? == "blood-ai-room 0.4.0 (blood 0.0.25)\n"
+            assert std.sys.Stdio.Capture.stdout_text()? == "blood-ai-room 0.4.1 (blood 0.0.25)\n"
 
             std.sys.Stdio.Capture.clear_stdout()
             let rc = run_start(StartCliArgs {
@@ -1629,5 +1629,115 @@ test "CLI --version prints 0.4.0 banner and start rejects non-Git directory with
             let err_out = std.sys.Stdio.Capture.stderr_text()?
             assert err_out.contains("Run inside a Git repository with at least one commit, or pass: ai_room start /path/to/repo")
         }
+    }
+}
+
+test "TUI card list fits UTF-8 IDs and never clips closing [status] bracket across 80x24..160x40" {
+    // 1. Direct helper checks: ASCII, exact fit, truncation at 30 & 24 cols, multi-byte UTF-8, narrow <= 8
+    let r_sub_30 = format_card_list_row(">", "harden-fts5-scope", "submitted", 30)
+    assert r_sub_30.starts_with("> ") && r_sub_30.ends_with(" [submitted]") && r_sub_30.contains("…")
+    assert std.text.str_width(r_sub_30) <= 30
+
+    let r_plan_30 = format_card_list_row(" ", "blind-cache-sync", "plan_ready", 30)
+    assert r_plan_30.starts_with("  ") && r_plan_30.ends_with(" [plan_ready]") && r_plan_30.contains("…")
+    assert std.text.str_width(r_plan_30) <= 30
+
+    let r_deb_30 = format_card_list_row(" ", "debate-lease-ttl", "in_review", 30)
+    assert r_deb_30 == "  debate-lease-ttl [in_review]"
+
+    let r_sub_24 = format_card_list_row(">", "harden-fts5-scope", "submitted", 24)
+    assert r_sub_24.ends_with(" [submitted]") && r_sub_24.contains("…")
+    assert std.text.str_width(r_sub_24) <= 24
+
+    let r_plan_24 = format_card_list_row(" ", "blind-cache-sync", "plan_ready", 24)
+    assert r_plan_24.ends_with(" [plan_ready]") && r_plan_24.contains("…")
+    assert std.text.str_width(r_plan_24) <= 24
+
+    // Multi-byte UTF-8 (Cyrillic, wide CJK, emoji) + terminal escape sanitization
+    let r_utf8 = format_card_list_row(">", "фикс-日本語-🚀-long-card-id", "plan_ready", 30)
+    assert r_utf8.ends_with(" [plan_ready]") && r_utf8.contains("…")
+    assert std.text.str_width(r_utf8) <= 30
+
+    let r_cjk = format_card_list_row(">", "日本語テストカード", "open", 12)
+    assert r_cjk.ends_with(" [open]") && r_cjk.contains("…")
+    assert std.text.str_width(r_cjk) <= 12
+
+    let r_ansi = format_card_list_row(">", "evil\x1b[31m-long-card-id-here", "submitted", 24)
+    assert !r_ansi.contains("\x1b") && r_ansi.ends_with(" [submitted]")
+    assert std.text.str_width(r_ansi) <= 24
+
+    // Narrow edge cases <= 8 columns (zero traps, preserves [open] whenever max_cols >= 6)
+    assert format_card_list_row(">", "日本語-card", "open", 0) == ""
+    for w in 1..=10u64 {
+        let narrow = format_card_list_row(">", "日本語-🚀-very-long", "open", w)
+        assert std.text.str_width(narrow) <= w
+        if w >= 6 {
+            assert narrow.ends_with("[open]")
+        }
+        let narrow_sub = format_card_list_row(">", "harden-fts5-scope", "submitted", w)
+        assert std.text.str_width(narrow_sub) <= w
+    }
+
+    // 2. Rendered TUI frames at 80x24, 120x30, 128x34, 160x40
+    let state = empty_orchestrator()
+    state.snapshot.cards = [
+        CardUi {
+            card: SolveCardRecord {
+                id: "harden-fts5-scope",
+                room_id: "room:ai_room",
+                goal: "Isolate room-scoped FTS5 history queries and add regression tests",
+                mode: "normal",
+                status: "submitted",
+                base_commit_oid: "abcdef0123456789abcdef0123456789abcdef01",
+                scope_json: r#"["store.blood","mcp_hub.blood"]"#,
+                plan_hash: "",
+                created_at_ns: 1,
+                updated_at_ns: 1,
+            },
+            revision: .None,
+            citations: [],
+        },
+        CardUi {
+            card: SolveCardRecord {
+                id: "blind-cache-sync",
+                room_id: "room:ai_room",
+                goal: "Synchronize in-memory hub card cache with SQLite transactions",
+                mode: "blind",
+                status: "plan_ready",
+                base_commit_oid: "abcdef0123456789abcdef0123456789abcdef01",
+                scope_json: r#"["store.blood","mcp_hub.blood"]"#,
+                plan_hash: "",
+                created_at_ns: 2,
+                updated_at_ns: 2,
+            },
+            revision: .None,
+            citations: [],
+        },
+        CardUi {
+            card: SolveCardRecord {
+                id: "debate-lease-ttl",
+                room_id: "room:ai_room",
+                goal: "Choose default cooperative lease TTL for multi-agent sessions",
+                mode: "debate",
+                status: "in_review",
+                base_commit_oid: "abcdef0123456789abcdef0123456789abcdef01",
+                scope_json: r#"["mcp_hub.blood"]"#,
+                plan_hash: "",
+                created_at_ns: 3,
+                updated_at_ns: 3,
+            },
+            revision: .None,
+            citations: [],
+        },
+    ]
+    for size in [(80u16, 24u16), (120u16, 30u16), (128u16, 34u16), (160u16, 40u16)] {
+        let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert app.contains("[submitted]")
+        assert app.contains("[plan_ready]")
+        assert app.contains("[in_review]")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+        assert tui.audit_focus(app.rt).is_empty()
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
     }
 }

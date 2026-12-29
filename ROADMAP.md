@@ -6,7 +6,7 @@ External coding agents (Claude Code, Cursor, Antigravity, Codex, DeepSeek, or sh
 
 ---
 
-## Delivered Milestones (`v0.1` -> `v0.4.0`)
+## Delivered Milestones (`v0.1` -> `v0.4.1`)
 
 ### Stage A0 — Repo Foundation & Read-Only Prototype (`v0.1`)
 - [x] Pinned Blood `0.0.25` manifest (`package.blood`) and BLAKE3-verified `package.lock`
@@ -49,6 +49,11 @@ External coding agents (Claude Code, Cursor, Antigravity, Codex, DeepSeek, or sh
 - [x] Tier-1 **macOS Apple Silicon (`macos-arm64`)** CI and automated release archive packaging alongside Ubuntu x86-64 and Windows x86-64
 - [x] Complete real-engine formal proofs (`solve_extended_verify_tests.blood`: `verify.conform` + `verify.liveness` + mutant controls for `blind`, `debate`, and `exact_solo`) + 7 shrinking PBT security fuzz suites (`pbt_fuzz_tests.blood`), reaching **`112/112`** passing tests
 - [x] Zero-dependency live demo scripts (`examples/live_demo.sh`, `examples/live_demo.ps1`), `SECURITY.md`, GitHub Issue/PR templates, and populated `docs/web-ui.png` + `docs/tui.png` showcase screenshots
+
+### Release `v0.4.1` — Offline SVG Agent Avatars, Web UI A11y Polish & TUI Card-List Fit
+- [x] Pure-DOM offline brand-tinted SVG agent avatars (`createElementNS`, zero `innerHTML`, zero external URLs) across Conversation, Card Assignment, and Active Leases with deterministic custom-agent fallback monograms
+- [x] Web UI craft & accessibility polish: inline SVG favicon, dynamic tab title, click-to-copy commit SHA, ISO timestamp tooltips, modal/`#unlock` keyboard focus trap + trigger restore, explicit `htmlFor`/`id` form label wiring, and responsive header/board refinements
+- [x] UTF-8-safe TUI left card-list row fitting (`format_card_list_row`) preserving complete `[status]` brackets at `80x24`–`160x40`, plus case-sensitive lease check (`-ccontains`) in `examples/live_demo.ps1` and refreshed `docs/web-ui.png` + `docs/tui.png`
 
 ---
 
