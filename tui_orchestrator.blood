@@ -1,0 +1,606 @@
+namespace ai_room
+
+@derive(Copy, Eq)
+pub enum OrchestratorMsg {
+    Tab(u64)
+    Select(u64)
+    ApproveRequest
+    ApproveConfirm
+    ApproveCancel
+    CheckStale
+    Refresh
+    Search
+}
+
+pub struct CardUi {
+    pub card: SolveCardRecord
+    pub revision: Option<RevisionRecord>
+    pub citations: Vec<CitationRecord>
+}
+
+pub struct RoomUiSnapshot {
+    pub cards: Vec<CardUi>
+    pub leases: Vec<FileLeaseRecord>
+    pub ledger: BudgetLedger
+    pub history: Vec<HistoryHit>
+}
+
+pub struct OrchestratorState {
+    pub screen: ScreenState
+    pub snapshot: RoomUiSnapshot
+    pub repo_path: str
+    pub mode_label: str
+    pub tab: u64 = 0
+    pub selected: u64 = 0
+    pub history_selected: u64 = 0
+    pub scroll: u64 = 0
+    pub show_diff: bool = false
+    pub diff_text: str = ""
+    pub confirming: bool = false
+    pub searching: bool = false
+    pub search: tui.TextInputState
+    pub toast: str = ""
+}
+
+pub fn load_room_ui(mut store: RoomStore) -> RoomUiSnapshot needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let cards: Vec<CardUi> = []
+    let leases: Vec<FileLeaseRecord> = []
+    let ledger = BudgetLedger {}
+    let rooms = store.list_rooms()?
+    for room in rooms {
+        let room_cards = store.list_cards_for_room(room.id)?
+        for card in room_cards {
+            let revision = store.get_latest_revision(card.id)?
+            let citations = match revision {
+                .Some(rev) => store.list_citations(rev.id)?
+                .None => []
+            }
+            cards.push(CardUi { card: card.clone(), revision, citations })
+        }
+        for lease in store.list_active_leases(room.id)? {
+            leases.push(lease.clone())
+        }
+        let room_ledger = store.get_room_budget_ledger(room.id)?
+        ledger.calls_used = saturating_add_u64(ledger.calls_used, room_ledger.calls_used)
+        ledger.input_tokens_used = saturating_add_u64(ledger.input_tokens_used, room_ledger.input_tokens_used)
+        ledger.output_tokens_used = saturating_add_u64(ledger.output_tokens_used, room_ledger.output_tokens_used)
+        ledger.cost_micro_usd_used = saturating_add_u64(ledger.cost_micro_usd_used, room_ledger.cost_micro_usd_used)
+    }
+    RoomUiSnapshot { cards, leases, ledger, history: [] }
+}
+
+pub fn new_orchestrator(repo_path: str, mode_label: str, mut store: RoomStore) -> OrchestratorState needs { std.sys.Fs, std.sys.Clock } fails { RepoError, StoreError } {
+    let screen = load_screen_state(repo_path)?
+    let snapshot = load_room_ui(mut store)?
+    OrchestratorState { screen, snapshot, repo_path: repo_path.clone(), mode_label: mode_label.clone(), search: tui.TextInputState.single_line() }
+}
+
+priv fn selected_card(s: OrchestratorState) -> Option<str> {
+    if s.snapshot.cards.get_view(s.selected) is .Some(item) { .Some(item.card.id.clone()) } else { .None }
+}
+
+pub fn draw_orchestrator(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>) {
+    let width = v.width()
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        v.text_untrusted("AI Room | ${s.screen.repo_name} ${s.screen.branch} ${s.screen.short_commit} | ${s.mode_label}", .{ bold: true })
+        tui.kit.tabs(mut v, "orchestrator_tabs", [
+            tui.kit.TabItem { label: "1:/solve" },
+            tui.kit.TabItem { label: "2:Evidence" },
+            tui.kit.TabItem { label: "3:Leases & Budget" },
+            tui.kit.TabItem { label: "4:History" },
+        ], s.tab)
+        v.box_keyed("tab_content", tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            if s.tab == 0 { draw_board(s, mut v, width) }
+            else if s.tab == 1 { v.col(tui.Box { width: .Fill, height: .Fill }) { mut v => draw_evidence(s, mut v, width) } }
+            else if s.tab == 2 { v.col(tui.Box { width: .Fill, height: .Fill }) { mut v => draw_leases(s, mut v) } }
+            else { v.col(tui.Box { width: .Fill, height: .Fill }) { mut v => draw_history(s, mut v, width) } }
+        }
+        tui.kit.status_bar(mut v, "status", "1-4 tabs  j/k select  d/u scroll  v diff  / search  r refresh  q quit", "${s.snapshot.cards.len()} cards")
+        if !s.toast.is_empty() { tui.kit.toast(mut v, "feedback", .Info, sanitize_terminal_label(s.toast)) }
+        if s.confirming {
+            tui.kit.confirm_dialog(mut v, "approve_confirm", "Approve blind plan", "Approve the selected planned card?", .ApproveConfirm, .ApproveCancel)
+        }
+    }
+}
+
+priv fn draw_board(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>, width: u16) {
+    if width < 70u16 {
+        v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            draw_card_list(s, mut v)
+            draw_card_detail(s, mut v)
+        }
+    } else {
+        v.row(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { mut v =>
+            v.col(tui.Box { width: .Fixed { cells: 30 }, height: .Fill }) { mut v => draw_card_list(s, mut v) }
+            v.col(tui.Box { width: .Fill, height: .Fill }) { mut v => draw_card_detail(s, mut v) }
+        }
+    }
+}
+
+priv fn draw_card_list(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>) {
+    v.text("/solve (${s.snapshot.cards.len()})", .{ bold: true })
+    let max_rows = if v.height() > 5u16 { (v.height() - 5u16).to_u64() } else { 1 }
+    let (start, end) = list_visible_window(s.snapshot.cards.len(), s.selected, max_rows)
+    for i in start..end {
+        let card = s.snapshot.cards[i].card
+        let label = sanitize_terminal_label("${card.id} [${card.status}] ${card.mode}")
+        v.button("card_$i", label, .Select(i), .{ width: .Fill, bold: i == s.selected })
+    }
+    if s.snapshot.cards.is_empty() { v.text("(no cards)", .{ dim: true }) }
+}
+
+priv fn draw_card_detail(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>) {
+    let .Some(item) = s.snapshot.cards.get_view(s.selected) else { return }
+    v.text_untrusted("Goal: ${item.card.goal}", .{ bold: true })
+    v.text_untrusted("Scope: ${item.card.scope_json}", .{})
+    v.text_untrusted("Status: ${item.card.status}  Base: ${item.card.base_commit_oid}", .{})
+    if item.revision is .Some(rev) {
+        v.text_untrusted("Revision ${rev.id} by ${rev.author_agent}", .{})
+        render_summary(mut v, rev.summary)
+    }
+    for citation in item.citations {
+        v.text_untrusted("${citation.path}:${citation.start_line}-${citation.end_line}  ${if citation.verified { "Fresh" } else { "Stale" }}", .{})
+    }
+    if item.card.status == "plan_ready" {
+        v.button("approve", "Approve Blind Plan", .ApproveRequest, .{})
+    }
+    let is_terminal = match SolveStatus.from_str(item.card.status) {
+        .Some(st) => solve_terminal(st)
+        .None => false
+    }
+    if !is_terminal {
+        v.button("check_stale", "Check Stale", .CheckStale, .{})
+    }
+}
+
+priv fn draw_evidence(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>, width: u16) {
+    if s.show_diff {
+        v.text("Commit diff (selected card base -> HEAD); v returns to files", .{ bold: true })
+        let lines = std.text.lines(s.diff_text)
+        let max = if v.height() > 3u16 { (v.height() - 3u16).to_u64() } else { 1 }
+        let start = if lines.is_empty() { 0 } else if s.scroll < lines.len() { s.scroll } else { lines.len() - 1 }
+        let end = if start + max < lines.len() { start + max } else { lines.len() }
+        let lexer = syntax.start("diff")
+        if start < end { for i in start..end { render_source_line(mut v, mut lexer, lines[i], i + 1) } }
+        return
+    }
+    let active = s.screen.files.get_view(s.screen.selected_index)
+    if width >= 70u16 {
+        v.row(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { mut v =>
+            v.col(tui.Box { width: .Fixed { cells: 30 }, height: .Fill }) { mut v =>
+                v.text("Tracked files", .{ bold: true })
+                let page = if v.height() > 12u16 { 10 } else { 4 }
+                let start = if s.screen.selected_index > 3 { s.screen.selected_index - 3 } else { 0 }
+                let end = if start + page < s.screen.files.len() { start + page } else { s.screen.files.len() }
+                for i in start..end {
+                    v.text_untrusted("${if i == s.screen.selected_index { ">" } else { " " }} ${s.screen.files[i].path}", .{})
+                }
+            }
+            v.col(tui.Box { width: .Fill, height: .Fill }) { mut v => draw_file_lines(active, s.scroll, mut v) }
+        }
+    } else { draw_file_lines(active, s.scroll, mut v) }
+}
+
+priv fn draw_file_lines(active: Option<view LoadedFile>, scroll: u64, mut v: tui.View<OrchestratorMsg>) {
+    let .Some(file) = active else { v.text("(no tracked files)", .{}); return }
+    v.text_untrusted("File: ${file.path}", .{ bold: true })
+    if !file.error.is_empty() { v.text_untrusted(file.error, .{}); return }
+    let lang = syntax_language(file.path)
+    let lexer = syntax.start(lang)
+    let max = if v.height() > 3u16 { (v.height() - 3u16).to_u64() } else { 1 }
+    let start = if file.lines.is_empty() { 0 } else if scroll < file.lines.len() { scroll } else { file.lines.len() - 1 }
+    let end = if start + max < file.lines.len() { start + max } else { file.lines.len() }
+    if start < end {
+        for i in start..end { render_source_line(mut v, mut lexer, file.lines[i].text, file.lines[i].line_no) }
+    }
+}
+
+priv fn draw_leases(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>) {
+    v.text("Active leases (${s.snapshot.leases.len()}); d/u page", .{ bold: true })
+    let rows = if v.height() > 6u16 { (v.height() - 6u16).to_u64() } else { 0 }
+    let start = if s.snapshot.leases.is_empty() { 0 } else if s.scroll < s.snapshot.leases.len() { s.scroll } else { s.snapshot.leases.len() - 1 }
+    let end = if start + rows < s.snapshot.leases.len() { start + rows } else { s.snapshot.leases.len() }
+    if v.width() >= 75u16 {
+        let columns: Vec<tui.kit.TableCol> = [
+            tui.kit.TableCol { title: "Path", width: .Fixed { cells: 30 } },
+            tui.kit.TableCol { title: "Holder", width: .Fixed { cells: 20 } },
+            tui.kit.TableCol { title: "Card", width: .Fixed { cells: 20 } },
+        ]
+        tui.kit.table_header(mut v, "lease_headers", columns, tui.kit.TableState.new(), 1)
+        for i in start..end {
+            let lease = s.snapshot.leases[i]
+            tui.kit.table_row(mut v, i, false, 1) { mut v =>
+                tui.kit.table_cell(mut v, sanitize_terminal_label(lease.path), columns[0], .{}, 0)
+                tui.kit.table_cell(mut v, sanitize_terminal_label(lease.holder_agent), columns[1], .{}, 0)
+                tui.kit.table_cell(mut v, sanitize_terminal_label(lease.card_id), columns[2], .{}, 0)
+            }
+        }
+    } else {
+        for i in start..end {
+            let lease = s.snapshot.leases[i]
+            v.text_untrusted("${lease.path} | ${lease.holder_agent} | ${lease.card_id}", .{})
+        }
+    }
+    v.text("Budget ledger", .{ bold: true })
+    v.text("Calls: ${s.snapshot.ledger.calls_used}  Tokens: ${s.snapshot.ledger.input_tokens_used}/${s.snapshot.ledger.output_tokens_used}  Cost: ${s.snapshot.ledger.cost_micro_usd_used} micro-USD", .{})
+    let limit = default_mcp_budget_policy().max_calls
+    let used = if s.snapshot.ledger.calls_used >= limit { limit } else { s.snapshot.ledger.calls_used }
+    v.progress(.{ permille: (used * 1_000 / limit).to_u16() })
+}
+
+priv fn draw_history(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>, width: u16) {
+    v.text("History & Decisions", .{ bold: true })
+    let query = sanitize_terminal_label(s.search.text())
+    v.input_box("history_search", query, .{ is_placeholder: query.is_empty() })
+    let page = if v.height() > 12u16 { 6 } else { 1 }
+    let start = s.history_selected
+    let end = if start + page < s.snapshot.history.len() { start + page } else { s.snapshot.history.len() }
+    for i in start..end {
+        let hit = s.snapshot.history[i]
+        v.button("history_$i", sanitize_terminal_label("${hit.card_id}: ${hit.goal}"), .Select(i), .{ width: .Fill, bold: i == s.history_selected })
+    }
+    if s.snapshot.history.get_view(s.history_selected) is .Some(hit) {
+        v.text_untrusted(hit.citation_paths, .{})
+        render_summary(mut v, hit.summary)
+    }
+}
+
+pub fn handle_orchestrator_key(mut s: OrchestratorState, ev: terminal.Event, mut store: RoomStore) -> tui.Action needs { std.sys.Fs, std.sys.Clock } {
+    if s.searching {
+        if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+            s.searching = false
+            return update_orchestrator(mut s, .Search, mut store)
+        }
+        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+            s.searching = false
+            return .Redraw
+        }
+        if ev is .Key { code, mods, kind, .. } {
+            let _ = s.search.handle_key(tui.KeyEvent { code, mods, kind })
+            return .Redraw
+        }
+    }
+    if tui.matches_chord(tui.chord('v', 0), ev) && s.tab == 1 {
+        s.show_diff = !s.show_diff
+        s.scroll = 0
+        if s.show_diff {
+            s.diff_text = "Select a /solve card with a valid base commit to view its diff."
+            if s.snapshot.cards.get_view(s.selected) is .Some(item) {
+                let result = try diff_commits(s.repo_path, item.card.base_commit_oid, s.screen.commit_oid)
+                s.diff_text = match result { .Ok(diff) => format_commit_diff(diff), .Err(_) => "Diff unavailable for this base commit." }
+            }
+        }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('r', 0), ev) { return update_orchestrator(mut s, .Refresh, mut store) }
+    if tui.matches_chord(tui.chord('q', 0), ev) { return .Quit }
+    if tui.matches_chord(tui.chord('1', 0), ev) { s.tab = 0; s.scroll = 0; return .Redraw }
+    if tui.matches_chord(tui.chord('2', 0), ev) { s.tab = 1; s.scroll = 0; return .Redraw }
+    if tui.matches_chord(tui.chord('3', 0), ev) { s.tab = 2; s.scroll = 0; return .Redraw }
+    if tui.matches_chord(tui.chord('4', 0), ev) { s.tab = 3; s.scroll = 0; return .Redraw }
+    if tui.matches_chord(tui.chord('j', 0), ev) {
+        if s.tab == 1 && s.screen.selected_index + 1 < s.screen.files.len() { s.screen.selected_index += 1; s.scroll = 0 }
+        else if s.tab == 0 && s.selected + 1 < s.snapshot.cards.len() { s.selected += 1 }
+        else if s.tab == 3 && s.history_selected + 1 < s.snapshot.history.len() { s.history_selected += 1 }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('k', 0), ev) {
+        if s.tab == 1 && s.screen.selected_index > 0 { s.screen.selected_index -= 1; s.scroll = 0 }
+        else if s.tab == 0 && s.selected > 0 { s.selected -= 1 }
+        else if s.tab == 3 && s.history_selected > 0 { s.history_selected -= 1 }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('d', 0), ev) {
+        let cap = max_scroll_offset(s)
+        let next = saturating_add_u64(s.scroll, 5)
+        s.scroll = if next > cap { cap } else { next }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('u', 0), ev) { if s.scroll >= 5 { s.scroll -= 5 } else { s.scroll = 0 }; return .Redraw }
+    if tui.matches_chord(tui.chord('/', 0), ev) { s.tab = 3; s.searching = true; return .Redraw }
+    .None
+}
+
+priv fn max_scroll_offset(s: OrchestratorState) -> u64 {
+    if s.tab == 1 {
+        if s.show_diff {
+            let n = std.text.lines(s.diff_text).len()
+            return if n > 1 { n - 1 } else { 0 }
+        }
+        if s.screen.files.get_view(s.screen.selected_index) is .Some(f) && f.lines.len() > 1 {
+            return f.lines.len() - 1
+        }
+        return 0
+    }
+    if s.tab == 2 && s.snapshot.leases.len() > 1 {
+        return s.snapshot.leases.len() - 1
+    }
+    0
+}
+
+pub fn run_orchestrator(repo_path: str, db_path: str) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.os.Libc,
+    std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
+} {
+    let store = try { RoomStore.open(db_path)? }
+    catch { e => { std.sys.Stdio.eprintln("orchestrator db open failed: $e"); return 1 } }
+    let state = try { new_orchestrator(repo_path, "LOCAL DB", mut store)? }
+    catch { _ => { RoomStore.close(move store); std.sys.Stdio.eprintln("orchestrator load failed"); return 1 } }
+    let guarded = std.sync.Mutex.new<RoomStore>(move store)
+    defer close_orchestrator_store(move guarded)
+    let config = tui.RunConfig { title: "AI Room - ${sanitize_terminal_label(state.screen.repo_name)}" }
+    let rt = tui.Runtime.new<OrchestratorMsg>(100, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<OrchestratorMsg>(16)
+    defer std.sync.Channel.release(inbox)
+    let status = tui.run(mut rt, mut state, config, wake, inbox,
+        { mut s, mut v => draw_orchestrator(s, mut v) },
+        { mut s, move msg => std.sync.Mutex.with<RoomStore, tui.Action>(guarded) { mut db => update_orchestrator(mut s, msg, mut db) } },
+        { mut s, ev, _ => std.sync.Mutex.with<RoomStore, tui.Action>(guarded) { mut db => handle_orchestrator_key(mut s, ev, mut db) } },
+    )
+    if status == 0 { 0 } else { 1 }
+}
+
+priv fn refresh_orchestrator_snapshot(mut s: OrchestratorState, mut store: RoomStore) needs { std.sys.Fs, std.sys.Clock } {
+    let next = match try load_room_ui(mut store) {
+        .Ok(snap) => snap
+        .Err(_) => return
+    }
+    let query = s.search.text()
+    next.history = if !query.is_empty() {
+        match try store.search_history(query, 30) {
+            .Ok(hits) => hits
+            .Err(_) => s.snapshot.history
+        }
+    } else {
+        s.snapshot.history
+    }
+    s.snapshot = move next
+    if s.snapshot.cards.is_empty() {
+        s.selected = 0
+    } else if s.selected >= s.snapshot.cards.len() {
+        s.selected = s.snapshot.cards.len() - 1
+    }
+    if s.snapshot.history.is_empty() {
+        s.history_selected = 0
+    } else if s.history_selected >= s.snapshot.history.len() {
+        s.history_selected = s.snapshot.history.len() - 1
+    }
+}
+
+pub fn update_orchestrator(mut s: OrchestratorState, msg: OrchestratorMsg, mut store: RoomStore) -> tui.Action needs { std.sys.Fs, std.sys.Clock } {
+    match msg {
+        .Tab(tab) => { if tab < 4 { s.tab = tab; s.scroll = 0 }; .Redraw }
+        .Select(index) => { if s.tab == 3 { s.history_selected = index } else { s.selected = index }; .Redraw }
+        .ApproveRequest => { s.confirming = true; .Redraw }
+        .ApproveCancel => { s.confirming = false; .Redraw }
+        .ApproveConfirm => {
+            s.confirming = false
+            if s.snapshot.cards.get_view(s.selected) is .Some(item) {
+                if item.card.status == "plan_ready" {
+                    let ok = approve_blind_card(mut store, item.card.id)
+                    s.toast = if ok { "Plan approved" } else { "Approval failed or state changed" }
+                    if ok { refresh_orchestrator_snapshot(mut s, mut store) }
+                }
+            }
+            .Redraw
+        }
+        .CheckStale => {
+            if selected_card(s) is .Some(id) {
+                let rec_res = try store.get_card(id)
+                let is_terminal = match rec_res {
+                    .Ok(.Some(rec)) => match SolveStatus.from_str(rec.status) {
+                        .Some(st) => solve_terminal(st)
+                        .None => false
+                    }
+                    _ => false
+                }
+                if is_terminal {
+                    s.toast = "Terminal card status is immutable"
+                    refresh_orchestrator_snapshot(mut s, mut store)
+                    return .Redraw
+                }
+                let result = try refresh_card_staleness(mut store, s.repo_path, id)
+                s.toast = match result {
+                    .Ok(rep) => {
+                        if rep.is_stale {
+                            if sync_stale_snapshot_in_store(mut store, id) {
+                                "Stale"
+                            } else {
+                                "Stale (snapshot sync failed)"
+                            }
+                        } else {
+                            "Fresh"
+                        }
+                    }
+                    .Err(e) => "Check failed: $e"
+                }
+                refresh_orchestrator_snapshot(mut s, mut store)
+            }
+            .Redraw
+        }
+        .Refresh => { refresh_orchestrator_snapshot(mut s, mut store); .Redraw }
+        .Search => {
+            let result = try store.search_history(s.search.text(), 30)
+            s.snapshot.history = match result { .Ok(hits) => hits, .Err(_) => [] }
+            s.history_selected = 0
+            .Redraw
+        }
+    }
+}
+
+priv fn sync_stale_snapshot_in_store(mut store: RoomStore, card_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let raw_opt = match try store.get_card_state(card_id) {
+        .Ok(opt) => opt
+        .Err(_) => return false
+    }
+    let .Some(raw) = raw_opt else { return true }
+    let snap = match try std.json.decode<SolveCardStateSnapshot>(raw) {
+        .Ok(s) => s
+        .Err(_) => return false
+    }
+    let .Some(card) = snapshot_to_card(move snap) else { return false }
+    card.revision_stale = true
+    if !solve_terminal(card.status) {
+        card.status = .StaleBlocked
+    }
+    (try store.upsert_card_state(card_id, std.json.encode(card_to_snapshot(card)))) is .Ok(_)
+}
+
+priv fn sync_hub_card_from_store(mut hub: McpHub, card_id: str) -> bool needs { std.sys.Fs } {
+    let rec_opt = match try hub.store.get_card(card_id) {
+        .Ok(opt) => opt
+        .Err(_) => return false
+    }
+    let .Some(rec) = rec_opt else { return true }
+    if rec.room_id != hub.room_id {
+        return true
+    }
+    let already_tracked = hub.cards.get_cloned_str(card_id) is .Some(_)
+    if !already_tracked && hub.cards.len() >= MAX_TRACKED_CARDS {
+        return true
+    }
+    let raw_opt = match try hub.store.get_card_state(card_id) {
+        .Ok(opt) => opt
+        .Err(_) => return false
+    }
+    match raw_opt {
+        .Some(raw) => {
+            let snap = match try std.json.decode<SolveCardStateSnapshot>(raw) {
+                .Ok(s) => s
+                .Err(_) => return false
+            }
+            let .Some(card) = snapshot_to_card(move snap) else { return false }
+            if rec.status == "stale" {
+                card.revision_stale = true
+                if !solve_terminal(card.status) {
+                    card.status = .StaleBlocked
+                }
+            }
+            hub.cards.insert(card_id.clone(), move card)
+            true
+        }
+        .None => {
+            if rec.status == "stale" {
+                if hub.cards.get_cloned_str(card_id) is .Some(card) {
+                    card.revision_stale = true
+                    if !solve_terminal(card.status) {
+                        card.status = .StaleBlocked
+                    }
+                    hub.cards.insert(card_id.clone(), move card)
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Applies an orchestrator TUI action against a live `--hub-tui` `McpHub`, keeping the
+/// in-memory `hub.cards` state machine synchronized with SQLite mutations.
+priv fn update_live_orchestrator(
+    mut s: OrchestratorState,
+    msg: OrchestratorMsg,
+    mut hub: McpHub,
+) -> tui.Action needs { std.sys.Fs, std.sys.Clock } {
+    let target_card = selected_card(s)
+    let action = update_orchestrator(mut s, msg, mut hub.store)
+    if (msg is .ApproveConfirm || msg is .CheckStale) && target_card is .Some(id) {
+        if !sync_hub_card_from_store(mut hub, id) {
+            s.toast = "Hub cache sync failed"
+        }
+    }
+    action
+}
+
+/// Apply the same blind-plan transition and full-state persistence as MCP; never set status alone.
+pub fn approve_blind_card(mut store: RoomStore, card_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let result: Option<bool> = try {
+        let .Some(rec) = store.get_card(card_id)? else { return false }
+        if rec.status != "plan_ready" || rec.mode != "blind" { return false }
+        let .Some(raw) = store.get_card_state(card_id)? else { return false }
+        let snap = (try std.json.decode<SolveCardStateSnapshot>(raw)).ok() ?? return false
+        let .Some(card) = snapshot_to_card(move snap) else { return false }
+        if card.status != .PlanReady || card.plan_a_hash.is_empty() { return false }
+        let hash = card.plan_a_hash.clone()
+        let ledger = store.get_room_budget_ledger(rec.room_id)?
+        card.apply(.ApprovePlan { plan_hash: hash.clone() }, default_mcp_budget_policy(), mut ledger)?
+        store.update_card_status_and_state(card_id, card.status.as_str(), .Some(hash), std.json.encode(card_to_snapshot(card)))?
+        true
+    }
+    result ?? false
+}
+
+priv fn close_orchestrator_store(move guarded: std.sync.Mutex<RoomStore>) needs { std.sys.Fs } {
+    RoomStore.close(std.sync.Mutex.into_inner<RoomStore>(move guarded))
+}
+
+pub fn serve_live_mcp(port: u16, stop: std.sync.Atomic<bool>) -> u8 needs {
+    http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio,
+} {
+    let listener = try { http.listen(port)? }
+    catch { e => { std.sys.Stdio.eprintln("hub-tui bind failed: $e"); return 1 } }
+    defer std.sys.Net.close_quiet(move listener)
+    let opts = http.ServeOptions {
+        addr: http.LOOPBACK,
+        config: http.Config { max_body: MAX_MCP_MESSAGE_BYTES },
+        tick_ms: .Some(100),
+        drain_ms: 5_000,
+    }
+    let served: Option<()> = try http.serve_on(listener, opts, |_ms: u64| -> http.TickAction {
+        if std.sync.Atomic.load(stop, .Acquire) { http.TickAction.Stop } else { http.TickAction.Continue }
+    })
+    match served { .Some(_) => 0, .None => { std.sys.Stdio.eprintln("hub-tui serve failed"); 1 } }
+}
+
+pub fn run_hub_tui(db_path: str, repo_path: str, port: u16) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Net,
+    std.sys.Poll, std.os.Libc, std.os.ExitCleanup, terminal.HostSys,
+    terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks,
+} {
+    let token = match read_env_bearer_token() {
+        .Ok(t) => t
+        .Err(_) => { std.sys.Stdio.eprintln("hub-tui invalid AI_ROOM_TOKEN"); return 2 }
+    }
+    let has_auth = token is .Some(_)
+    let server_mutex = try { open_mcp_http_state(db_path, repo_path)? }
+    catch { e => { std.sys.Stdio.eprintln("hub-tui open failed: $e"); return 1 } }
+    let state = std.sync.Shared.new_mutex<McpHttpState>(std.sync.Mutex.into_inner<McpHttpState>(move server_mutex))
+    defer close_live_state(move state)
+    let ui_state = std.sync.Shared.with_mutex<McpHttpState, Option<OrchestratorState>>(state) { mut server =>
+        let auth = if has_auth { "bearer" } else { "none" }
+        (try new_orchestrator(repo_path, "HUB LIVE 127.0.0.1:$port auth=$auth", mut server.hub.store)).ok()
+    }
+    let .Some(ui_state) = ui_state else { std.sys.Stdio.eprintln("hub-tui repo load failed"); return 1 }
+    let cfg = McpHttpConfig { bearer_token: token, max_body_bytes: MAX_MCP_MESSAGE_BYTES, max_sessions: MAX_HTTP_SESSIONS }
+    let config = tui.RunConfig { title: "AI Room - ${sanitize_terminal_label(ui_state.screen.repo_name)}" }
+    let rt = tui.Runtime.new<OrchestratorMsg>(100, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    let inbox = std.sync.Channel.new<OrchestratorMsg>(64)
+    defer std.sync.Channel.release(inbox)
+    let sink = std.sync.Channel.sink(inbox)
+    defer release_live_sink(move sink)
+    let stop = std.sync.Atomic.new<bool>(false)
+    scope {
+            let server = fork {
+                provide { McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), waker) } {
+                    serve_live_mcp(port, stop)
+                }
+            }
+            let status = tui.run(mut rt, mut ui_state, config, wake, inbox,
+                { mut s, mut v => draw_orchestrator(s, mut v) },
+                { mut s, move msg => std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server => update_live_orchestrator(mut s, msg, mut server.hub) } },
+                { mut s, ev, _ => std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server => handle_orchestrator_key(mut s, ev, mut server.hub.store) } },
+            )
+            std.sync.Atomic.store(stop, true, .Release)
+            std.sync.Channel.close(inbox)
+            let server_status = std.tasks.Task.join_ok(move server)
+            if status == 0 && server_status == 0 { 0 } else { 1 }
+    }
+}
+
+priv fn close_live_state(move state: std.sync.Shared<std.sync.Mutex<McpHttpState>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with<McpHttpState>(move state) { move inner => McpHttpState.close(move inner) }
+}

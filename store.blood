@@ -223,6 +223,13 @@ priv fn build_migrations() -> Vec<SchemaMigration> {
                 "CREATE VIRTUAL TABLE IF NOT EXISTS decisions_fts USING fts5(goal, summary, citation_paths, citation_quotes, tokenize='unicode61')",
             ],
         },
+        SchemaMigration {
+            version: 3,
+            name: "0003_solve_card_state",
+            stmts: [
+                "CREATE TABLE IF NOT EXISTS solve_card_state (card_id TEXT PRIMARY KEY REFERENCES solve_cards(id) ON DELETE CASCADE, state_json TEXT NOT NULL, updated_at_ns INTEGER NOT NULL)",
+            ],
+        },
     ]
 }
 
@@ -978,6 +985,109 @@ pub fn RoomStore.update_card_status(
     if changed == 0 {
         fail StoreError.NotFound { entity: "solve_card", id: card_id.clone() }
     }
+}
+
+/// Persists a JSON snapshot of full `/solve` state-machine fields for `card_id`.
+pub fn RoomStore.upsert_card_state(
+    mut store: RoomStore,
+    card_id: str,
+    state_json: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if card_id.trim().is_empty() || has_nul_byte(card_id) {
+        fail StoreError.InvalidInput { detail: "card_id must be non-empty without NUL bytes" }
+    }
+    if state_json.trim().is_empty() || has_nul_byte(state_json) {
+        fail StoreError.InvalidInput { detail: "state_json must be non-empty without NUL bytes" }
+    }
+    let now_ns = sync_clock(mut store.db)
+    let _ = exec_stmt(
+        mut store.db,
+        "INSERT INTO solve_card_state(card_id, state_json, updated_at_ns) VALUES (?1, ?2, ?3) ON CONFLICT(card_id) DO UPDATE SET state_json = excluded.state_json, updated_at_ns = excluded.updated_at_ns",
+        [
+            bsqlite.OwnedVal.text(card_id),
+            bsqlite.OwnedVal.text(state_json),
+            bsqlite.OwnedVal.Int(now_ns),
+        ],
+        "upsert_card_state",
+    )?
+}
+
+/// Reads the persisted `/solve` state-machine JSON snapshot for `card_id`, if present.
+pub fn RoomStore.get_card_state(
+    mut store: RoomStore,
+    card_id: str,
+) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_rows(
+        mut store.db,
+        "SELECT state_json FROM solve_card_state WHERE card_id = ?1",
+        [bsqlite.OwnedVal.text(card_id)],
+        "get_card_state",
+    )?
+    let .Some(row) = rows.get_view(0) else {
+        return .None
+    }
+    .Some(cell_str(row.view_of(), 0, "solve_card_state")?)
+}
+
+/// Atomically updates `solve_cards.status` (and optional `plan_hash`) together with
+/// the full `/solve` state-machine JSON snapshot in `solve_card_state`.
+pub fn RoomStore.update_card_status_and_state(
+    mut store: RoomStore,
+    card_id: str,
+    status: str,
+    plan_hash: Option<str>,
+    state_json: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if card_id.trim().is_empty() || has_nul_byte(card_id) {
+        fail StoreError.InvalidInput { detail: "card_id must be non-empty without NUL bytes" }
+    }
+    if status.trim().is_empty() || has_nul_byte(status) {
+        fail StoreError.InvalidInput { detail: "card status must be non-empty without NUL bytes" }
+    }
+    if state_json.trim().is_empty() || has_nul_byte(state_json) {
+        fail StoreError.InvalidInput { detail: "state_json must be non-empty without NUL bytes" }
+    }
+    let now_ns = sync_clock(mut store.db)
+    run_tx(mut store.db, "update_card_status_and_state") { mut tx =>
+        try {
+            let changed = match plan_hash {
+                .Some(ph) => exec_stmt(
+                    mut tx,
+                    "UPDATE solve_cards SET status = ?1, plan_hash = ?2, updated_at_ns = ?3 WHERE id = ?4",
+                    [
+                        bsqlite.OwnedVal.text(status),
+                        bsqlite.OwnedVal.text(ph),
+                        bsqlite.OwnedVal.Int(now_ns),
+                        bsqlite.OwnedVal.text(card_id),
+                    ],
+                    "update_card_status",
+                )?
+                .None => exec_stmt(
+                    mut tx,
+                    "UPDATE solve_cards SET status = ?1, updated_at_ns = ?2 WHERE id = ?3",
+                    [
+                        bsqlite.OwnedVal.text(status),
+                        bsqlite.OwnedVal.Int(now_ns),
+                        bsqlite.OwnedVal.text(card_id),
+                    ],
+                    "update_card_status",
+                )?
+            }
+            if changed == 0 {
+                fail StoreError.NotFound { entity: "solve_card", id: card_id.clone() }
+            }
+            let _ = exec_stmt(
+                mut tx,
+                "INSERT INTO solve_card_state(card_id, state_json, updated_at_ns) VALUES (?1, ?2, ?3) ON CONFLICT(card_id) DO UPDATE SET state_json = excluded.state_json, updated_at_ns = excluded.updated_at_ns",
+                [
+                    bsqlite.OwnedVal.text(card_id),
+                    bsqlite.OwnedVal.text(state_json),
+                    bsqlite.OwnedVal.Int(now_ns),
+                ],
+                "upsert_card_state",
+            )?
+        }
+    }?
 }
 
 // ---------------------------------------------------------------------------

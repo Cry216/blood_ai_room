@@ -19,49 +19,50 @@ No fragile PTY keystroke injection (`SendInput` / `wm_setfocus`). External codin
 
 ## Staged Delivery Plan
 
-### Stage A0 — Clean Repo Foundation (`v0.1`, current)
+### Stage A0 — Clean Repo Foundation (`v0.1`, delivered)
 - [x] Blood `0.0.25` pinned in `package.blood` (`toolchain: "0.0.25"`) and `package.lock` (BLAKE3 verified)
 - [x] Read-only Git `HEAD` tree/blob reader (`repo.blood`) with 1-based line numbers & binary/UTF-8 guards
 - [x] Interactive `pkg/tui` viewer (`screen.blood`) with viewport windowing, terminal escape sanitization, and headless `tui.TestApp` tests
 - [x] `service ModelProvider` + deterministic stub + JSON parser + citation verifier + `BudgetPolicy`/`BudgetLedger` (`provider.blood`)
 - [x] Self-contained pure-Blood Git test fixture builder (`fixture_tests.blood`, zero external repo dependency, zero `.Process`)
 - [x] `ROADMAP.md`, `README.md`, `AGENTS.md` (Devin + local Blood rules), and GitHub Actions CI (`.github/workflows/ci.yml`)
-- [ ] Push clean `v0.1` checkpoint to `https://github.com/Cry216/blood_ai_room.git`
+- [x] Push clean `v0.1` checkpoint to `https://github.com/Cry216/blood_ai_room.git`
 
-### Stage A1 — `/solve` State Machine & Formal Verification (`pkg/verify`)
-- [ ] Pure state machine (`solve.blood`, `caps: []`):
+### Stage A1 — `/solve` State Machine & Formal Verification (`pkg/verify`, delivered)
+- [x] Pure state machine (`solve.blood`, `caps: []`) + SQLite persistence bridge (`solve_store.blood`):
   - Modes: `normal`, `exact_solo` (machine checks / SHA-256), `blind` (two independent plans + hash approval), `debate` (bounded rounds), `arbiter` (triggered only on `dispute: true` with a falsifiable `discriminating_test`)
   - Revision staleness: file/HEAD change invalidates prior acceptance (`stale`)
   - Scoped advisory file leases (`1..4` relative paths, zero overlapping writers)
   - Hard `BudgetPolicy` / `BudgetLedger` enforcement integrated into every transition
-- [ ] Formal finite `verify.Model<S, A>` + `Symmetric<S>` proving:
-  - `verify.explore` -> `Proof.Proved` (no stale acceptance, no double lease, no budget bypass)
+- [x] Formal finite `verify.Model<S, A>` + `Symmetric<S>` proving:
+  - `verify.explore` -> `Proof.Proved` (folded + exact safety: no stale acceptance, no double lease, no budget bypass)
   - `verify.liveness` -> `Proof.Proved` (no deadlock or unbounded dispute cycle)
-  - `verify.conform` -> real state engine matches formal spec
-- [ ] Deterministic simulation suite under `Tasks.Deterministic` + `SimClock` (`--seed` / `--replay`)
+  - `verify.conform` -> real state engine matches formal spec (plus auxiliary Blind/Debate/lease safety proof and negative mutant controls)
+- [ ] Optional post-v1.0: CLI `--seed` / `--replay` runner under `Tasks.Deterministic` + `SimClock`
 
-### Stage A2 — Persistent Storage & Evidence Diff Engine (`pkg/bsqlite` + `pkg/diff`)
-- [ ] Embedded SQLite store (`store.blood`) via `pkg/bsqlite` + `pkg/sql` migrations:
-  - Rooms, `/solve` cards, revision snapshots, verified citations, file leases, budget ledger, and FTS5 searchable history
+### Stage A2 — Persistent Storage & Evidence Diff Engine (`pkg/bsqlite` + `pkg/diff`, delivered)
+- [x] Embedded SQLite store (`store.blood`) via `pkg/bsqlite` with SHA-256-verified migrations (`v1`–`v3`):
+  - Rooms, `/solve` cards + full state snapshots, revision snapshots, verified citations, file leases, budget ledger, and FTS5 searchable history (`decisions_index` + `decisions_fts`)
   - Explicit `set_clock_wall_ns`, proper linear `Statement.finish`, WAL checkpoint discipline (`< 262,144` frames)
-- [ ] Revision & diff verifier (`evidence.blood`):
-  - `pkg/git` (`git.diff` / `git.status`) + `pkg/diff` unified hunks
-  - Automatic `stale` detection on touched paths/ranges (optional `pkg/tree_sitter` symbol anchors)
-- [ ] Full Windows `LockFileEx` + Linux test coverage
+- [x] Revision & diff verifier (`evidence.blood`):
+  - `pkg/git` (`git.diff`) + `pkg/diff` unified hunks with binary & invalid UTF-8 guards
+  - Automatic `stale` / `shifted` / `fresh` detection on touched paths/ranges (optional `pkg/tree_sitter` symbol anchors deferred post-v1.0)
+- [x] Full Windows `LockFileEx` + Linux test coverage
 
-### Stage A3 — Multi-Agent MCP Hub (`pkg/mcp` + `pkg/http` loopback)
-- [ ] Single-owner local HTTP-MCP daemon on `127.0.0.1` (`pkg/http` + `pkg/mcp`, protocols `2025-11-25` and `2026-07-28`; localhost only, avoiding unaudited `pkg/tls`)
-- [ ] Optional thin `stdio` bridge (`pkg/mcp/stdio`) forwarding to the single local daemon so multiple `stdio` agents never contend on Windows `bsqlite` locks
-- [ ] MCP tool surface:
-  - `room_status`, `solve_create`, `solve_claim`, `solve_submit`, `solve_review`, `solve_dispute`, `solve_approve`
+### Stage A3 — Multi-Agent MCP Hub (`pkg/mcp` + `pkg/http` loopback, delivered)
+- [x] Single-owner local HTTP-MCP daemon on `127.0.0.1` (`pkg/http` + `pkg/mcp`, protocols `2025-11-25` and `2026-07-28`; localhost only, avoiding unaudited `pkg/tls`)
+- [x] Thin loopback `stdio` bridge (`--mcp-proxy`) forwarding to the single local daemon (plus standalone `--mcp-stdio`) so multiple `stdio` agents never contend on Windows `bsqlite` locks
+- [x] 14 MCP tools:
+  - `room_status`, `solve_create`, `solve_plan`, `solve_approve`, `solve_submit`, `solve_review`, `solve_dispute`, `solve_arbitrate`
   - `evidence_list`, `evidence_read` (1-based numbered lines @ `HEAD`), `evidence_diff`
   - `lease_acquire`, `lease_release`, `budget_status`
-- [ ] Concurrency & security tests: bearer token auth fence, bounded payloads, zero trap-induced crashes (no unchecked indexing in handlers — traps exit `101` in `pkg/http`)
+- [x] Concurrency & security tests: constant-time `Redacted` bearer token auth fence, DNS-rebinding `Host`/`Origin` guard, loopback IPv4 pinning, `3xx` redirect refusal, bounded payloads, zero trap-induced crashes
 
-### Stage A4 — Native Orchestrator TUI (`pkg/tui` + `pkg/syntax` + `pkg/md`)
-- [ ] Live TUI connected to the room state via `std.sync.Channel<UiMsg>` + `terminal.WakeChannel`
-- [ ] Views: active `/solve` cards, agent status & leases, syntax-highlighted code viewer (`pkg/syntax`) with inline verified citations, diff viewer (`pkg/diff`), budget meter, and human actions (`Approve` / `Request Arbiter` / `Reject` / `Cancel`)
-- [ ] Headless `tui.TestApp` + `lint_layout` + `audit_focus` + `@budget(max_heap_allocs: 0)` frame tests + live Windows Terminal verification
+### Stage A4 — Native Orchestrator TUI (`v1.0` prototype; `pkg/tui` + `pkg/syntax` + `pkg/md`)
+- [x] Backward-compatible read-only `--tui`, optional single-owner DB TUI, and single-process `--hub-tui` loopback MCP/TUI with channel + `terminal.WakeChannel` refresh, graceful stop/join and store release.
+- [x] Four tabs: `/solve` with confirmed blind-plan approval and stale check; read-only syntax-highlighted source/selected-card diff; lease/budget ledger; FTS5 decision history with sanitized Markdown.
+- [x] Portable headless TUI layout, source escaping, real RoomStore/FTS and authenticated shared-store MCP refresh regression tests (alongside existing real TCP MCP tests).
+- [ ] Manual Windows Terminal UI/keyboard review and independent security review before production use; no unaudited public-network TLS.
 
 ---
 

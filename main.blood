@@ -1,7 +1,7 @@
 namespace ai_room
 
 priv fn usage_text() -> str {
-    "Usage:\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --tui <repo_path>\n  ai_room --help\n"
+    "Usage:\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]\n  ai_room --mcp-stdio <db_path> <repo_path>\n  ai_room --mcp-proxy <loopback_url>\n  ai_room --tui <repo_path> [--db <db_path>]\n  ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]\n  ai_room --help\n"
 }
 
 priv fn print_usage() -> u8 needs { std.sys.Stdio } {
@@ -10,10 +10,16 @@ priv fn print_usage() -> u8 needs { std.sys.Stdio } {
         0
     } catch {
         e => {
-            std.sys.Stdio.eprintln("stdout write failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("stdout write failed: $e"))
             1
         }
     }
+}
+
+priv fn safe_cli_output(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    terminal.push_sanitized(mut out, s, true)
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 priv fn run_inspect(repo_path: str, file_arg: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -21,7 +27,7 @@ priv fn run_inspect(repo_path: str, file_arg: Option<str>) -> u8 needs { std.sys
         open_repo_bundle(repo_path)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("inspect failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("inspect failed: $e"))
             return 1
         }
     }
@@ -63,7 +69,7 @@ priv fn run_inspect(repo_path: str, file_arg: Option<str>) -> u8 needs { std.sys
                 read_file_from_tree(mut store, snap.commit_oid, tree_oid, p)?
             } catch {
                 e => {
-                    std.sys.Stdio.eprintln("read file failed: $e")
+                    std.sys.Stdio.eprintln(safe_cli_output("read file failed: $e"))
                     return 1
                 }
             }
@@ -112,7 +118,7 @@ priv fn run_inspect(repo_path: str, file_arg: Option<str>) -> u8 needs { std.sys
             execute_guarded_request(req, policy, mut ledger)?
         } catch {
             e => {
-                std.sys.Stdio.eprintln("stub provider failed: $e")
+                std.sys.Stdio.eprintln(safe_cli_output("stub provider failed: $e"))
                 return 1
             }
         }
@@ -154,11 +160,11 @@ priv fn run_inspect(repo_path: str, file_arg: Option<str>) -> u8 needs { std.sys
 
     let rendered = out.to_str() ?? ""
     try {
-        std.sys.Stdio.write_out(rendered)?
+        std.sys.Stdio.write_out(safe_cli_output(rendered))?
         0
     } catch {
         e => {
-            std.sys.Stdio.eprintln("stdout write failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("stdout write failed: $e"))
             1
         }
     }
@@ -173,17 +179,17 @@ priv fn run_diff(
         diff_commits(repo_path, base_rev, head_rev)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("diff failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("diff failed: $e"))
             return 1
         }
     }
     let rendered = format_commit_diff(cd)
     try {
-        std.sys.Stdio.write_out(rendered)?
+        std.sys.Stdio.write_out(safe_cli_output(rendered))?
         0
     } catch {
         e => {
-            std.sys.Stdio.eprintln("stdout write failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("stdout write failed: $e"))
             1
         }
     }
@@ -197,19 +203,19 @@ priv fn run_history(
         std.sys.Fs.exists(db_path)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("history failed: cannot access '$db_path': $e")
+            std.sys.Stdio.eprintln(safe_cli_output("history failed: cannot access '$db_path': $e"))
             return 1
         }
     }
     if !db_exists {
-        std.sys.Stdio.eprintln("history failed: database not found: $db_path")
+        std.sys.Stdio.eprintln(safe_cli_output("history failed: database not found: $db_path"))
         return 1
     }
     let store = try {
         RoomStore.open(db_path)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("history open failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("history open failed: $e"))
             return 1
         }
     }
@@ -219,7 +225,7 @@ priv fn run_history(
         store.search_history(query, 20)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("history search failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("history search failed: $e"))
             return 1
         }
     }
@@ -258,11 +264,11 @@ priv fn run_history(
     }
     let rendered = std.bytes.Bytes.into_str_lossy(move out)
     try {
-        std.sys.Stdio.write_out(rendered)?
+        std.sys.Stdio.write_out(safe_cli_output(rendered))?
         0
     } catch {
         e => {
-            std.sys.Stdio.eprintln("stdout write failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("stdout write failed: $e"))
             1
         }
     }
@@ -284,7 +290,7 @@ priv fn run_record(req: RecordArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std
         open_repo_bundle(repo_path)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("record failed: cannot open repo '$repo_path': $e")
+            std.sys.Stdio.eprintln(safe_cli_output("record failed: cannot open repo '$repo_path': $e"))
             return 1
         }
     }
@@ -292,7 +298,7 @@ priv fn run_record(req: RecordArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std
         RoomStore.open(db_path)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("record failed: cannot open db '$db_path': $e")
+            std.sys.Stdio.eprintln(safe_cli_output("record failed: cannot open db '$db_path': $e"))
             return 1
         }
     }
@@ -303,7 +309,7 @@ priv fn run_record(req: RecordArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std
         store.get_room(room_id)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("record failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("record failed: $e"))
             return 1
         }
     }
@@ -312,7 +318,7 @@ priv fn run_record(req: RecordArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std
             store.create_room(room_id, snap.name, snap.root)?
         } catch {
             e => {
-                std.sys.Stdio.eprintln("record failed: create_room: $e")
+                std.sys.Stdio.eprintln(safe_cli_output("record failed: create_room: $e"))
                 return 1
             }
         }
@@ -339,13 +345,13 @@ priv fn run_record(req: RecordArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std
         store.get_card(card_id)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("record failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("record failed: $e"))
             return 1
         }
     }
     if existing_card is .Some(card) {
         if card.room_id != room_id {
-            std.sys.Stdio.eprintln("record failed: card '$card_id' belongs to room '${card.room_id}', not '$room_id'")
+            std.sys.Stdio.eprintln(safe_cli_output("record failed: card '$card_id' belongs to room '${card.room_id}', not '$room_id'"))
             return 1
         }
     } else {
@@ -364,7 +370,7 @@ priv fn run_record(req: RecordArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std
             })?
         } catch {
             e => {
-                std.sys.Stdio.eprintln("record failed: create_card: $e")
+                std.sys.Stdio.eprintln(safe_cli_output("record failed: create_card: $e"))
                 return 1
             }
         }
@@ -382,7 +388,7 @@ priv fn run_record(req: RecordArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std
             })?
         } catch {
             e => {
-                std.sys.Stdio.eprintln("record failed: acquire_file_lease: $e")
+                std.sys.Stdio.eprintln(safe_cli_output("record failed: acquire_file_lease: $e"))
                 return 1
             }
         }
@@ -421,7 +427,7 @@ priv fn run_record(req: RecordArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std
             store.release_file_lease(room_id, cited_path, "cli-inspector")?
         } catch {
             e => {
-                std.sys.Stdio.eprintln("record warning: release_file_lease: $e")
+                std.sys.Stdio.eprintln(safe_cli_output("record warning: release_file_lease: $e"))
                 return 1
             }
         }
@@ -443,11 +449,11 @@ priv fn run_record(req: RecordArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std
                 })?
             } catch {
                 rb_e => {
-                    std.sys.Stdio.eprintln("record failed ($e); budget log failed ($rb_e)")
+                    std.sys.Stdio.eprintln(safe_cli_output("record failed ($e); budget log failed ($rb_e)"))
                     return 1
                 }
             }
-            std.sys.Stdio.eprintln("record failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("record failed: $e"))
             return 1
         }
     }
@@ -457,18 +463,18 @@ priv fn run_record(req: RecordArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std
         let _ = store.checkpoint(.Full)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("record failed: finalize: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("record failed: finalize: $e"))
             return 1
         }
     }
 
     let out = "recorded: db=${store.path()} room=$room_id card=$card_id rev=${rev.id} commit=${snap.short_commit}\n"
     try {
-        std.sys.Stdio.write_out(out)?
+        std.sys.Stdio.write_out(safe_cli_output(out))?
         0
     } catch {
         e => {
-            std.sys.Stdio.eprintln("stdout write failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("stdout write failed: $e"))
             1
         }
     }
@@ -483,19 +489,19 @@ priv fn run_check_stale(
         std.sys.Fs.exists(db_path)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("check-stale failed: cannot access '$db_path': $e")
+            std.sys.Stdio.eprintln(safe_cli_output("check-stale failed: cannot access '$db_path': $e"))
             return 1
         }
     }
     if !db_exists {
-        std.sys.Stdio.eprintln("check-stale failed: database not found: $db_path")
+        std.sys.Stdio.eprintln(safe_cli_output("check-stale failed: database not found: $db_path"))
         return 1
     }
     let store = try {
         RoomStore.open(db_path)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("check-stale open failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("check-stale open failed: $e"))
             return 1
         }
     }
@@ -505,7 +511,7 @@ priv fn run_check_stale(
         refresh_card_staleness(mut store, repo_path, card_id)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("check-stale failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("check-stale failed: $e"))
             return 1
         }
     }
@@ -540,11 +546,11 @@ priv fn run_check_stale(
     }
     let rendered = std.bytes.Bytes.into_str_lossy(move out)
     try {
-        std.sys.Stdio.write_out(rendered)?
+        std.sys.Stdio.write_out(safe_cli_output(rendered))?
         0
     } catch {
         e => {
-            std.sys.Stdio.eprintln("stdout write failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("stdout write failed: $e"))
             1
         }
     }
@@ -555,19 +561,19 @@ priv fn run_status(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
         std.sys.Fs.exists(db_path)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("status failed: cannot access '$db_path': $e")
+            std.sys.Stdio.eprintln(safe_cli_output("status failed: cannot access '$db_path': $e"))
             return 1
         }
     }
     if !db_exists {
-        std.sys.Stdio.eprintln("status failed: database not found: $db_path")
+        std.sys.Stdio.eprintln(safe_cli_output("status failed: database not found: $db_path"))
         return 1
     }
     let store = try {
         RoomStore.open(db_path)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("status open failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("status open failed: $e"))
             return 1
         }
     }
@@ -624,17 +630,17 @@ priv fn run_status(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
         }
     } catch {
         e => {
-            std.sys.Stdio.eprintln("status failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("status failed: $e"))
             return 1
         }
     }
     let rendered = std.bytes.Bytes.into_str_lossy(move out)
     try {
-        std.sys.Stdio.write_out(rendered)?
+        std.sys.Stdio.write_out(safe_cli_output(rendered))?
         0
     } catch {
         e => {
-            std.sys.Stdio.eprintln("stdout write failed: $e")
+            std.sys.Stdio.eprintln(safe_cli_output("stdout write failed: $e"))
             1
         }
     }
@@ -646,16 +652,16 @@ priv fn run_solve_check(mode_text: str, path: str) -> u8 needs { std.sys.Stdio }
         return 2
     }
     let card = try { new_solve_card(mode, [path.clone()], mode == .ExactSolo)? }
-    catch { e => { std.sys.Stdio.eprintln("invalid solve scope: $e"); return 2 } }
+    catch { e => { std.sys.Stdio.eprintln(safe_cli_output("invalid solve scope: $e")); return 2 } }
     let ledger = BudgetLedger {}
     let policy = BudgetPolicy {
         max_calls: 1, max_input_tokens: 1, max_output_tokens: 1,
         max_total_tokens: 2, max_cost_micro_usd: 1,
     }
     try { card.apply(.Cancel, policy, mut ledger)? }
-    catch { e => { std.sys.Stdio.eprintln("solve transition failed: $e"); return 1 } }
+    catch { e => { std.sys.Stdio.eprintln(safe_cli_output("solve transition failed: $e")); return 1 } }
     try { std.sys.Stdio.write_out("${mode.as_str()} ${card.status.as_str()}\n")?; 0 }
-    catch { e => { std.sys.Stdio.eprintln("stdout failed: $e"); 1 } }
+    catch { e => { std.sys.Stdio.eprintln(safe_cli_output("stdout failed: $e")); 1 } }
 }
 
 pub fn main() -> u8 {
@@ -665,6 +671,8 @@ pub fn main() -> u8 {
         std.os.ExitCleanup,
         terminal.HostSys,
         terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.tasks.PoolTasks,
     } {
         let args = std.os.args()
         if args.is_empty() {
@@ -775,12 +783,133 @@ pub fn main() -> u8 {
             }
             return run_status(db_path)
         }
+        if cmd == "--mcp-http" {
+            let .Some(db_path) = args.get_view(1) else {
+                std.sys.Stdio.eprintln("missing <db_path> <repo_path> for --mcp-http")
+                return 2
+            }
+            let .Some(repo_path) = args.get_view(2) else {
+                std.sys.Stdio.eprintln("missing <repo_path> for --mcp-http")
+                return 2
+            }
+            let port: u16 = DEFAULT_MCP_HTTP_PORT
+            if args.len() == 5 {
+                let .Some(flag) = args.get_view(3) else { return 2 }
+                let .Some(port_str) = args.get_view(4) else { return 2 }
+                if flag != "--port" {
+                    std.sys.Stdio.eprintln(safe_cli_output("unknown option for --mcp-http: $flag"))
+                    return 2
+                }
+                let parsed_u64 = try {
+                    std.num.parse_u64(port_str)?
+                } catch {
+                    _ => {
+                        std.sys.Stdio.eprintln(safe_cli_output("invalid port for --mcp-http: $port_str"))
+                        return 2
+                    }
+                }
+                if parsed_u64 > 65_535 {
+                    std.sys.Stdio.eprintln(safe_cli_output("port out of range (0..=65535): $port_str"))
+                    return 2
+                }
+                port = parsed_u64.to_u16()
+            } else if args.len() != 3 {
+                std.sys.Stdio.eprintln("usage: ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]")
+                return 2
+            }
+            let token = match read_env_bearer_token() {
+                .Ok(t) => t
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln(safe_cli_output("mcp-http config error: $msg"))
+                    return 2
+                }
+            }
+            let has_auth = token is .Some(_)
+            let state = try {
+                open_mcp_http_state(db_path.to_owned(), repo_path.to_owned())?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln(safe_cli_output("mcp-http open failed: $e"))
+                    return 1
+                }
+            }
+            let cfg = McpHttpConfig {
+                bearer_token: token,
+                max_body_bytes: MAX_MCP_MESSAGE_BYTES,
+                max_sessions: MAX_HTTP_SESSIONS,
+            }
+            return provide { McpHttpApp(move state, cfg) } {
+                serve_mcp_http_loopback(port, has_auth)
+            }
+        }
+        if cmd == "--mcp-stdio" {
+            let .Some(db_path) = args.get_view(1) else {
+                std.sys.Stdio.eprintln("missing <db_path> <repo_path> for --mcp-stdio")
+                return 2
+            }
+            let .Some(repo_path) = args.get_view(2) else {
+                std.sys.Stdio.eprintln("missing <repo_path> for --mcp-stdio")
+                return 2
+            }
+            if args.len() != 3 {
+                std.sys.Stdio.eprintln("usage: ai_room --mcp-stdio <db_path> <repo_path>")
+                return 2
+            }
+            return run_mcp_stdio_server(db_path, repo_path)
+        }
+        if cmd == "--mcp-proxy" {
+            let .Some(url) = args.get_view(1) else {
+                std.sys.Stdio.eprintln("missing <loopback_url> for --mcp-proxy")
+                return 2
+            }
+            if args.len() != 2 {
+                std.sys.Stdio.eprintln("usage: ai_room --mcp-proxy <loopback_url>")
+                return 2
+            }
+            let url_owned = url.to_owned()
+            if (try validate_loopback_proxy_url(url_owned)) is .Err(e) {
+                std.sys.Stdio.eprintln(safe_cli_output("mcp-proxy rejected URL: $e"))
+                return 2
+            }
+            let token = match read_env_bearer_token() {
+                .Ok(t) => t
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln(safe_cli_output("mcp-proxy config error: $msg"))
+                    return 2
+                }
+            }
+            return run_mcp_proxy(url_owned, token)
+        }
         if cmd == "--tui" {
             let .Some(repo_path) = args.get_view(1) else {
                 std.sys.Stdio.eprintln("missing <repo_path> for --tui")
                 return 2
             }
-            return run_tui(repo_path)
+            if args.len() == 2 { return run_tui(repo_path) }
+            if args.len() == 4 && args[2] == "--db" { return run_orchestrator(repo_path, args[3]) }
+            std.sys.Stdio.eprintln("usage: ai_room --tui <repo_path> [--db <db_path>]")
+            return 2
+        }
+        if cmd == "--hub-tui" {
+            let .Some(db_path) = args.get_view(1) else {
+                std.sys.Stdio.eprintln("missing <db_path> <repo_path> for --hub-tui")
+                return 2
+            }
+            let .Some(repo_path) = args.get_view(2) else {
+                std.sys.Stdio.eprintln("missing <repo_path> for --hub-tui")
+                return 2
+            }
+            let port: u16 = DEFAULT_MCP_HTTP_PORT
+            if args.len() == 5 && args[3] == "--port" {
+                let parsed: Option<u64> = try std.num.parse_u64(args[4])
+                let .Some(n) = parsed else { std.sys.Stdio.eprintln("invalid hub port"); return 2 }
+                if n > 65_535 { std.sys.Stdio.eprintln("hub port out of range"); return 2 }
+                port = n.to_u16()
+            } else if args.len() != 3 {
+                std.sys.Stdio.eprintln("usage: ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]")
+                return 2
+            }
+            return run_hub_tui(db_path.to_owned(), repo_path.to_owned(), port)
         }
         run_tui(cmd)
     }

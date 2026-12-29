@@ -1,0 +1,1930 @@
+namespace ai_room
+
+// Stage A3 transport-agnostic MCP hub layered on pure-Blood `pkg/mcp` (`mcp.Session`,
+// dual-era `2025-11-25` + `2026-07-28`), `solve.blood`, `solve_store.blood`,
+// `store.blood`, `evidence.blood`, `repo.blood`, and `provider.blood`.
+//
+// Invariants:
+//   - Zero sockets, zero stdio, zero `std.sys.Process`.
+//   - 100% trap-free request/argument handling (`.get_view`, explicit bounds & overflow checks).
+//   - Domain rule violations (`SelfReview`, `RevisionStale`, `LeaseConflict`, `InvalidScope`,
+//     `Budget`, `PlanNotApproved`, `InvalidArbiter`, `InvalidCitation`, etc.) return MCP
+//     `Tool.Result` with `isError: true` and structured JSON text.
+//   - Protocol / JSON schema errors return standard JSON-RPC errors (`-32602`, `-32700`, etc.).
+
+pub const MCP_SERVER_NAME: str = "blood-ai-room"
+pub const MCP_SERVER_VERSION: str = "0.1.0"
+pub const MAX_MCP_MESSAGE_BYTES: u64 = 1_048_576
+pub const MAX_EVIDENCE_READ_BYTES: u64 = 65_536
+pub const MAX_EVIDENCE_READ_LINES: u64 = 2_000
+pub const MAX_EVIDENCE_DIFF_BYTES: u64 = 262_144
+priv const MAX_LEASE_TTL_MS: i64 = 3_600_000
+priv const DEFAULT_LEASE_TTL_MS: i64 = 30_000
+priv const MAX_REVSPEC_BYTES: u64 = 256
+priv const MAX_TRACKED_CARDS: u64 = 4_096
+
+@derive(Eq, Show)
+pub enum McpHubError {
+    Repo(RepoError)
+    Store(StoreError)
+    Mcp(mcp.Error)
+    Random(std.os.Errno)
+    InvalidConfig { detail: str }
+}
+
+/// Returns the default room-wide `BudgetPolicy` used by `McpHub` when no custom policy is supplied.
+pub fn default_mcp_budget_policy() -> BudgetPolicy {
+    BudgetPolicy {
+        max_calls: 64,
+        max_input_tokens: 1_000_000,
+        max_output_tokens: 250_000,
+        max_total_tokens: 1_250_000,
+        max_cost_micro_usd: 5_000_000,
+    }
+}
+
+/// Transport-agnostic MCP hub owning the single-owner `RoomStore` handle and live `/solve` cards.
+pub linear struct McpHub {
+    priv store: RoomStore
+    priv repo_path: str
+    priv room_id: str
+    priv policy: BudgetPolicy
+    priv cards: std.SecureMap<str, SolveCard>
+}
+
+// ---------------------------------------------------------------------------
+// Strict Tool Argument Schemas (`@std.Json(deny_unknown_fields)`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct EmptyArgs {}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SolveCreateArgs {
+    pub card_id: str
+    pub goal: str
+    pub mode: str
+    pub scope: Vec<str>
+    pub all_checks_exact: Option<bool> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SolvePlanArgs {
+    pub card_id: str
+    pub agent: str
+    pub hash: str
+    pub edge_cases: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SolveApproveArgs {
+    pub card_id: str
+    pub plan_hash: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SolveSubmitArgs {
+    pub card_id: str
+    pub author: str
+    pub summary: str
+    pub citations: Vec<CodeCitation>
+    pub plan_hash: Option<str> = .None
+    pub exact_pass: Option<bool> = .None
+    pub output_hash: Option<str> = .None
+    pub model: Option<str> = .None
+    pub input_tokens: Option<u64> = .None
+    pub output_tokens: Option<u64> = .None
+    pub cost_micro_usd: Option<u64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SolveReviewArgs {
+    pub card_id: str
+    pub reviewer: str
+    pub action: Option<str> = .None
+    pub accept: Option<bool> = .None
+    pub edge_cases_checked: Option<bool> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SolveDisputeArgs {
+    pub card_id: str
+    pub arbiter: str
+    pub discriminating_test: str
+    pub dispute: bool
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SolveArbitrateArgs {
+    pub card_id: str
+    pub arbiter: str
+    pub accept: bool
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct EvidenceReadArgs {
+    pub path: str
+    pub start_line: Option<u64> = .None
+    pub end_line: Option<u64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct EvidenceDiffArgs {
+    pub base_rev: str
+    pub head_rev: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LeaseAcquireArgs {
+    pub card_id: str
+    pub path: str
+    pub agent: str
+    pub ttl_ms: Option<i64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LeaseReleaseArgs {
+    pub path: str
+    pub agent: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BudgetStatusArgs {
+    pub card_id: Option<str> = .None
+}
+
+// ---------------------------------------------------------------------------
+// Structured Tool Output DTOs
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct ToolErrorPayload {
+    pub error: str
+    pub message: str
+}
+
+@derive(Copy, std.Json)
+priv struct BudgetLedgerOut {
+    pub calls_used: u64
+    pub input_tokens_used: u64
+    pub output_tokens_used: u64
+    pub total_tokens_used: u64
+    pub cost_micro_usd_used: u64
+}
+
+@derive(Copy, std.Json)
+priv struct BudgetPolicyOut {
+    pub max_calls: u64
+    pub max_input_tokens: u64
+    pub max_output_tokens: u64
+    pub max_total_tokens: u64
+    pub max_cost_micro_usd: u64
+}
+
+@derive(Copy, std.Json)
+priv struct BudgetRemainingOut {
+    pub calls_remaining: u64
+    pub input_tokens_remaining: u64
+    pub output_tokens_remaining: u64
+    pub total_tokens_remaining: u64
+    pub cost_micro_usd_remaining: u64
+}
+
+@derive(std.Json)
+priv struct CardSummaryOut {
+    pub id: str
+    pub goal: str
+    pub mode: str
+    pub status: str
+    pub base_commit_oid: str
+    pub plan_hash: str
+    pub scope: Vec<str>
+}
+
+@derive(std.Json)
+priv struct LeaseOut {
+    pub room_id: str
+    pub path: str
+    pub holder_agent: str
+    pub card_id: str
+    pub acquired_at_ns: i64
+    pub expires_at_ns: i64
+}
+
+@derive(std.Json)
+priv struct RoomStatusOut {
+    pub room_id: str
+    pub repo_name: str
+    pub branch: str
+    pub head_commit_oid: str
+    pub short_commit: str
+    pub cards: Vec<CardSummaryOut>
+    pub active_leases: Vec<LeaseOut>
+    pub budget: BudgetLedgerOut
+}
+
+@derive(std.Json)
+priv struct SolveCreateOut {
+    pub card_id: str
+    pub room_id: str
+    pub goal: str
+    pub mode: str
+    pub status: str
+    pub base_commit_oid: str
+    pub scope: Vec<str>
+}
+
+@derive(std.Json)
+priv struct SolvePlanOut {
+    pub card_id: str
+    pub status: str
+    pub plan_a_agent: str
+    pub plan_a_hash: str
+    pub plan_b_agent: str
+    pub plan_b_hash: str
+}
+
+@derive(std.Json)
+priv struct SolveApproveOut {
+    pub card_id: str
+    pub status: str
+    pub approved_plan_hash: str
+}
+
+@derive(std.Json)
+priv struct SolveSubmitOut {
+    pub card_id: str
+    pub revision_id: i64
+    pub commit_oid: str
+    pub status: str
+    pub verified_citations: u64
+    pub budget: BudgetLedgerOut
+}
+
+@derive(std.Json)
+priv struct SolveReviewOut {
+    pub card_id: str
+    pub reviewer: str
+    pub status: str
+    pub reworks: u8
+}
+
+@derive(std.Json)
+priv struct SolveDisputeOut {
+    pub card_id: str
+    pub status: str
+    pub arbiter: str
+    pub discriminating_test: str
+}
+
+@derive(std.Json)
+priv struct SolveArbitrateOut {
+    pub card_id: str
+    pub status: str
+    pub arbiter: str
+    pub accepted: bool
+}
+
+@derive(std.Json)
+priv struct EvidenceListOut {
+    pub repo_name: str
+    pub branch: str
+    pub commit_oid: str
+    pub short_commit: str
+    pub files: Vec<str>
+}
+
+@derive(std.Json)
+priv struct EvidenceReadOut {
+    pub path: str
+    pub commit_oid: str
+    pub blob_oid: str
+    pub start_line: u64
+    pub end_line: u64
+    pub total_lines: u64
+    pub content: str
+}
+
+@derive(std.Json)
+priv struct FileDiffOut {
+    pub path: str
+    pub kind: str
+    pub is_binary: bool
+    pub lines_added: u64
+    pub lines_deleted: u64
+    pub unified_patch: str
+}
+
+@derive(std.Json)
+priv struct EvidenceDiffOut {
+    pub repo_name: str
+    pub base_commit_oid: str
+    pub head_commit_oid: str
+    pub files: Vec<FileDiffOut>
+    pub truncated: bool
+}
+
+@derive(std.Json)
+priv struct LeaseReleaseOut {
+    pub room_id: str
+    pub path: str
+    pub agent: str
+    pub released: bool
+}
+
+@derive(std.Json)
+priv struct BudgetStatusOut {
+    pub room_id: str
+    pub card_id: Option<str>
+    pub policy: BudgetPolicyOut
+    pub room_ledger: BudgetLedgerOut
+    pub card_ledger: Option<BudgetLedgerOut>
+    pub remaining: BudgetRemainingOut
+}
+
+// ---------------------------------------------------------------------------
+// Catalog & Session Builders (Dual-Era `2025-11-25` + `2026-07-28`)
+// ---------------------------------------------------------------------------
+
+priv fn read_only_annotations(title: str) -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        title: .Some(title.clone()),
+        read_only_hint: .Some(true),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(false),
+    }
+}
+
+priv fn state_tool_annotations(title: str) -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        title: .Some(title.clone()),
+        read_only_hint: .Some(false),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(false),
+        open_world_hint: .Some(false),
+    }
+}
+
+/// Builds the validated MCP tool catalog for Blood AI Room (14 tools with strict JSON Schemas).
+pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let empty_obj_schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+
+    let solve_create_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"goal":{"type":"string","minLength":1},"mode":{"type":"string","enum":["normal","exact_solo","blind","debate"]},"scope":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":4},"all_checks_exact":{"type":"boolean"}},"required":["card_id","goal","mode","scope"],"additionalProperties":false}"#
+
+    let solve_plan_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"agent":{"type":"string","minLength":1},"hash":{"type":"string","minLength":1},"edge_cases":{"type":"string","minLength":1}},"required":["card_id","agent","hash","edge_cases"],"additionalProperties":false}"#
+
+    let solve_approve_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"plan_hash":{"type":"string","minLength":1}},"required":["card_id","plan_hash"],"additionalProperties":false}"#
+
+    let solve_submit_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"author":{"type":"string","minLength":1},"summary":{"type":"string","minLength":1},"citations":{"type":"array","minItems":1,"items":{"type":"object","properties":{"path":{"type":"string","minLength":1},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"quote":{"type":"string"}},"required":["path","start_line","end_line","quote"],"additionalProperties":false}},"plan_hash":{"type":"string"},"exact_pass":{"type":"boolean"},"output_hash":{"type":"string"},"model":{"type":"string"},"input_tokens":{"type":"integer","minimum":0},"output_tokens":{"type":"integer","minimum":0},"cost_micro_usd":{"type":"integer","minimum":0}},"required":["card_id","author","summary","citations"],"additionalProperties":false}"#
+
+    let solve_review_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"reviewer":{"type":"string","minLength":1},"action":{"type":"string","enum":["begin","claim","accept","reject","review"]},"accept":{"type":"boolean"},"edge_cases_checked":{"type":"boolean"}},"required":["card_id","reviewer"],"additionalProperties":false}"#
+
+    let solve_dispute_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"arbiter":{"type":"string","minLength":1},"discriminating_test":{"type":"string","minLength":1},"dispute":{"type":"boolean"}},"required":["card_id","arbiter","discriminating_test","dispute"],"additionalProperties":false}"#
+
+    let solve_arbitrate_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"arbiter":{"type":"string","minLength":1},"accept":{"type":"boolean"}},"required":["card_id","arbiter","accept"],"additionalProperties":false}"#
+
+    let evidence_read_schema = r#"{"type":"object","properties":{"path":{"type":"string","minLength":1},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}"#
+
+    let evidence_diff_schema = r#"{"type":"object","properties":{"base_rev":{"type":"string","minLength":1},"head_rev":{"type":"string","minLength":1}},"required":["base_rev","head_rev"],"additionalProperties":false}"#
+
+    let lease_acquire_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"path":{"type":"string","minLength":1},"agent":{"type":"string","minLength":1},"ttl_ms":{"type":"integer","minimum":1,"maximum":3600000}},"required":["card_id","path","agent"],"additionalProperties":false}"#
+
+    let lease_release_schema = r#"{"type":"object","properties":{"path":{"type":"string","minLength":1},"agent":{"type":"string","minLength":1}},"required":["path","agent"],"additionalProperties":false}"#
+
+    let budget_status_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1}},"additionalProperties":false}"#
+
+    let tools: Vec<mcp.Tool> = [
+        mcp.Tool.new("room_status", "Inspect room status, active /solve cards, active leases, budget ledger, and HEAD commit.", mcp.Schema.parse(empty_obj_schema)?)
+            .with_annotations(read_only_annotations("Room Status")),
+        mcp.Tool.new("solve_create", "Create a new /solve card anchored at HEAD with validated 1..4 file scope.", mcp.Schema.parse(solve_create_schema)?)
+            .with_annotations(state_tool_annotations("Create Solve Card")),
+        mcp.Tool.new("solve_plan", "Submit an independent blind-mode plan with hash and edge cases.", mcp.Schema.parse(solve_plan_schema)?)
+            .with_annotations(state_tool_annotations("Submit Blind Plan")),
+        mcp.Tool.new("solve_approve", "Explicitly approve one blind-mode plan by plan_hash.", mcp.Schema.parse(solve_approve_schema)?)
+            .with_annotations(state_tool_annotations("Approve Blind Plan")),
+        mcp.Tool.new("solve_submit", "Submit a revision with HEAD-verified code citations and budget accounting.", mcp.Schema.parse(solve_submit_schema)?)
+            .with_annotations(state_tool_annotations("Submit Solve Revision")),
+        mcp.Tool.new("solve_review", "Begin review, accept (after staleness verification), or reject a submitted revision.", mcp.Schema.parse(solve_review_schema)?)
+            .with_annotations(state_tool_annotations("Review Solve Revision")),
+        mcp.Tool.new("solve_dispute", "Escalate a disputed normal or blind card to an independent arbiter with a discriminating test.", mcp.Schema.parse(solve_dispute_schema)?)
+            .with_annotations(state_tool_annotations("Dispute Solve Card")),
+        mcp.Tool.new("solve_arbitrate", "Record an independent arbiter verdict (verifying staleness before accept).", mcp.Schema.parse(solve_arbitrate_schema)?)
+            .with_annotations(state_tool_annotations("Arbitrate Solve Card")),
+        mcp.Tool.new("evidence_list", "List read-only HEAD-tracked repository files.", mcp.Schema.parse(empty_obj_schema)?)
+            .with_annotations(read_only_annotations("List Evidence Files")),
+        mcp.Tool.new("evidence_read", "Read a bounded 1-based line range from a HEAD-tracked UTF-8 file (<= 64 KiB).", mcp.Schema.parse(evidence_read_schema)?)
+            .with_annotations(read_only_annotations("Read Evidence Lines")),
+        mcp.Tool.new("evidence_diff", "Compute a read-only Git commit diff between base_rev and head_rev.", mcp.Schema.parse(evidence_diff_schema)?)
+            .with_annotations(read_only_annotations("Diff Commits")),
+        mcp.Tool.new("lease_acquire", "Acquire an exclusive TTL-bounded file lease in the room.", mcp.Schema.parse(lease_acquire_schema)?)
+            .with_annotations(state_tool_annotations("Acquire File Lease")),
+        mcp.Tool.new("lease_release", "Release a file lease held by the calling agent.", mcp.Schema.parse(lease_release_schema)?)
+            .with_annotations(state_tool_annotations("Release File Lease")),
+        mcp.Tool.new("budget_status", "Inspect room or card BudgetLedger usage and remaining BudgetPolicy headroom.", mcp.Schema.parse(budget_status_schema)?)
+            .with_annotations(read_only_annotations("Budget Status")),
+    ]
+
+    mcp.Catalog.new(tools: move tools)?
+}
+
+/// Constructs a fresh dual-era (`2025-11-25` + `2026-07-28`) `mcp.Session` for Blood AI Room.
+pub fn new_mcp_session(max_message_bytes: u64 = MAX_MCP_MESSAGE_BYTES) -> mcp.Session fails { mcp.Error } {
+    let catalog = build_mcp_catalog()?
+    let cfg = mcp.Session.Config {
+        server: mcp.Implementation {
+            name: MCP_SERVER_NAME,
+            version: MCP_SERVER_VERSION,
+            title: .Some("Blood AI Room MCP Hub"),
+        },
+        instructions: .Some("Evidence-first /solve and read-only Git MCP hub. Cite exact 1-based HEAD line ranges."),
+        max_message_bytes,
+        max_in_flight: 32,
+        tool_changes: .Fixed,
+        resource_changes: .Fixed,
+        prompt_changes: .Fixed,
+        logging: .Disabled,
+        cache: mcp.CachePolicy { ttl: .None, scope: .Private },
+    }
+    mcp.Session.new(move cfg, move catalog)?
+}
+
+// ---------------------------------------------------------------------------
+// Hub Lifecycle (Single-Owner `RoomStore`) + Full `SolveCard` State Persistence
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct SolveCardStateSnapshot {
+    mode: str
+    status: str
+    scope: Vec<str>
+    author: str
+    reviewer: str
+    arbiter: str
+    dispute: bool
+    discriminating_test: str
+    plan_a_agent: str
+    plan_a_hash: str
+    plan_b_agent: str
+    plan_b_hash: str
+    approved_plan_hash: str
+    submission_plan_hash: str
+    all_checks_exact: bool
+    revision_stale: bool
+    reworks: u8
+    submissions: u8
+    plan_a_edge_cases: str
+    plan_b_edge_cases: str
+    turns: u8
+    max_turns: u8
+    debate_rounds: u8
+    last_failed_output_hash: str
+}
+
+priv fn card_to_snapshot(card: SolveCard) -> SolveCardStateSnapshot {
+    SolveCardStateSnapshot {
+        mode: card.mode.as_str(),
+        status: card.status.as_str(),
+        scope: card.scope.clone(),
+        author: card.author.clone(),
+        reviewer: card.reviewer.clone(),
+        arbiter: card.arbiter.clone(),
+        dispute: card.dispute,
+        discriminating_test: card.discriminating_test.clone(),
+        plan_a_agent: card.plan_a_agent.clone(),
+        plan_a_hash: card.plan_a_hash.clone(),
+        plan_b_agent: card.plan_b_agent.clone(),
+        plan_b_hash: card.plan_b_hash.clone(),
+        approved_plan_hash: card.approved_plan_hash.clone(),
+        submission_plan_hash: card.submission_plan_hash.clone(),
+        all_checks_exact: card.all_checks_exact,
+        revision_stale: card.revision_stale,
+        reworks: card.reworks,
+        submissions: card.submissions,
+        plan_a_edge_cases: card.plan_a_edge_cases.clone(),
+        plan_b_edge_cases: card.plan_b_edge_cases.clone(),
+        turns: card.turns,
+        max_turns: card.max_turns,
+        debate_rounds: card.debate_rounds,
+        last_failed_output_hash: card.last_failed_output_hash.clone(),
+    }
+}
+
+priv fn snapshot_to_card(move snap: SolveCardStateSnapshot) -> Option<SolveCard> {
+    let .Some(mode) = SolveMode.from_str(snap.mode) else { return .None }
+    let .Some(status) = SolveStatus.from_str(snap.status) else { return .None }
+    .Some(SolveCard {
+        mode,
+        status,
+        scope: snap.scope,
+        author: snap.author,
+        reviewer: snap.reviewer,
+        arbiter: snap.arbiter,
+        dispute: snap.dispute,
+        discriminating_test: snap.discriminating_test,
+        plan_a_agent: snap.plan_a_agent,
+        plan_a_hash: snap.plan_a_hash,
+        plan_b_agent: snap.plan_b_agent,
+        plan_b_hash: snap.plan_b_hash,
+        approved_plan_hash: snap.approved_plan_hash,
+        submission_plan_hash: snap.submission_plan_hash,
+        all_checks_exact: snap.all_checks_exact,
+        revision_stale: snap.revision_stale,
+        reworks: snap.reworks,
+        submissions: snap.submissions,
+        plan_a_edge_cases: snap.plan_a_edge_cases,
+        plan_b_edge_cases: snap.plan_b_edge_cases,
+        turns: snap.turns,
+        max_turns: snap.max_turns,
+        debate_rounds: snap.debate_rounds,
+        last_failed_output_hash: snap.last_failed_output_hash,
+    })
+}
+
+priv fn persist_card_state(
+    mut store: RoomStore,
+    card_id: str,
+    card: SolveCard,
+) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    store.upsert_card_state(card_id, std.json.encode(card_to_snapshot(card)))?
+}
+
+priv fn hydrate_existing_cards(
+    mut store: RoomStore,
+    room_id: str,
+    mut cards: std.SecureMap<str, SolveCard>,
+) needs { std.sys.Fs } fails { StoreError } {
+    let recs = store.list_cards_for_room(room_id)?
+    for rec in recs {
+        if cards.len() >= MAX_TRACKED_CARDS {
+            break
+        }
+        let revs = store.list_revisions(rec.id)?
+        let latest_rev_stale = false
+        let last_author = ""
+        if revs.len() > 0 {
+            if revs.get_view(revs.len() - 1) is .Some(last_rev) {
+                last_author = last_rev.author_agent.clone()
+                latest_rev_stale = last_rev.is_stale
+            }
+        }
+        let rec_status = SolveStatus.from_str(rec.status) ?? .Open
+
+        let hydrated_from_snapshot: Option<SolveCard> = match store.get_card_state(rec.id)? {
+            .Some(state_json) => {
+                match try std.json.decode<SolveCardStateSnapshot>(state_json) {
+                    .Ok(snap) => snapshot_to_card(move snap)
+                    .Err(_) => .None
+                }
+            }
+            .None => .None
+        }
+
+        let card = match move hydrated_from_snapshot {
+            .Some(c) => {
+                // Reconcile external CLI staleness updates (e.g. `ai_room --check-stale`).
+                if rec_status == .StaleBlocked || latest_rev_stale {
+                    c.revision_stale = true
+                    if !solve_terminal(c.status) {
+                        c.status = .StaleBlocked
+                    }
+                }
+                c
+            }
+            .None => {
+                let mode = SolveMode.from_str(rec.mode) ?? .Normal
+                let scope: Vec<str> = (try std.json.decode<Vec<str>>(rec.scope_json)).ok() ?? []
+                let rev_count: u8 = if revs.len() > 255 { 255u8 } else { revs.len().to_u8() }
+                SolveCard {
+                    mode,
+                    status: rec_status,
+                    scope,
+                    author: last_author,
+                    approved_plan_hash: rec.plan_hash.clone(),
+                    all_checks_exact: mode == .ExactSolo,
+                    revision_stale: rec_status == .StaleBlocked || latest_rev_stale,
+                    submissions: rev_count,
+                    max_turns: if mode == .ExactSolo { 2 } else { 6 },
+                }
+            }
+        }
+        cards.insert(rec.id.clone(), move card)
+    }
+}
+
+priv fn open_mcp_hub_with_policy(
+    db_path: str,
+    repo_path: str,
+    policy: BudgetPolicy,
+) -> McpHub needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { McpHubError } {
+    if db_path.trim().is_empty() || repo_path.trim().is_empty() {
+        fail McpHubError.InvalidConfig { detail: "db_path and repo_path must be non-empty" }
+    }
+    let (snap, _, _) = try {
+        open_repo_bundle(repo_path)?
+    } catch {
+        e => fail McpHubError.Repo(e)
+    }
+    let sip_key = try {
+        std.crypto.SipKey.random()?
+    } catch {
+        e => fail McpHubError.Random(e)
+    }
+    let store = try {
+        RoomStore.open(db_path)?
+    } catch {
+        e => fail McpHubError.Store(e)
+    }
+    let room_id = "room:${snap.name}"
+    let cards: std.SecureMap<str, SolveCard> = std.SecureMap.with_key<str, SolveCard>(sip_key)
+    let setup_res = try {
+        let existing_room = store.get_room(room_id)?
+        if existing_room is .None {
+            let _ = store.create_room(room_id, snap.name, snap.root)?
+        }
+        hydrate_existing_cards(mut store, room_id, mut cards)?
+    }
+    match setup_res {
+        .Ok(_) => McpHub {
+            store,
+            repo_path: repo_path.clone(),
+            room_id,
+            policy,
+            cards,
+        }
+        .Err(e) => {
+            RoomStore.close(move store)
+            fail McpHubError.Store(e)
+        }
+    }
+}
+
+/// Opens a single-owner `McpHub` bound to `db_path` and `repo_path` with the default budget policy.
+pub fn McpHub.open(
+    db_path: str,
+    repo_path: str,
+) -> McpHub needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { McpHubError } {
+    open_mcp_hub_with_policy(db_path, repo_path, default_mcp_budget_policy())?
+}
+
+/// Deterministically closes the underlying single-owner `RoomStore` (checkpointing WAL and
+/// releasing Windows `LockFileEx`).
+pub fn McpHub.close(move hub: McpHub) needs { std.sys.Fs } {
+    match move hub {
+        McpHub { store, .. } => RoomStore.close(move store)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Formatting, Safe Arithmetic & Domain Error Helpers (100% Trap-Free)
+// ---------------------------------------------------------------------------
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+priv fn ledger_to_out(l: BudgetLedger) -> BudgetLedgerOut {
+    BudgetLedgerOut {
+        calls_used: l.calls_used,
+        input_tokens_used: l.input_tokens_used,
+        output_tokens_used: l.output_tokens_used,
+        total_tokens_used: sat_add_u64(l.input_tokens_used, l.output_tokens_used),
+        cost_micro_usd_used: l.cost_micro_usd_used,
+    }
+}
+
+priv fn policy_to_out(p: BudgetPolicy) -> BudgetPolicyOut {
+    BudgetPolicyOut {
+        max_calls: p.max_calls,
+        max_input_tokens: p.max_input_tokens,
+        max_output_tokens: p.max_output_tokens,
+        max_total_tokens: p.max_total_tokens,
+        max_cost_micro_usd: p.max_cost_micro_usd,
+    }
+}
+
+priv fn remaining_to_out(p: BudgetPolicy, l: BudgetLedger) -> BudgetRemainingOut {
+    let total_used = sat_add_u64(l.input_tokens_used, l.output_tokens_used)
+    BudgetRemainingOut {
+        calls_remaining: sat_sub_u64(p.max_calls, l.calls_used),
+        input_tokens_remaining: sat_sub_u64(p.max_input_tokens, l.input_tokens_used),
+        output_tokens_remaining: sat_sub_u64(p.max_output_tokens, l.output_tokens_used),
+        total_tokens_remaining: sat_sub_u64(p.max_total_tokens, total_used),
+        cost_micro_usd_remaining: sat_sub_u64(p.max_cost_micro_usd, l.cost_micro_usd_used),
+    }
+}
+
+priv fn structured_ok<T: std.Json>(value: T) -> mcp.Tool.Result {
+    match try mcp.Tool.Result.structured<T>(value) {
+        .Ok(res) => res
+        .Err(e) => mcp.Tool.Result.error(std.json.encode(ToolErrorPayload {
+            error: "EncodeError",
+            message: e.message,
+        }))
+    }
+}
+
+priv fn tool_domain_error(code: str, detail: str) -> mcp.Tool.Result {
+    mcp.Tool.Result.error(std.json.encode(ToolErrorPayload {
+        error: code.clone(),
+        message: detail.clone(),
+    }))
+}
+
+priv fn map_solve_error(err: SolveError) -> mcp.Tool.Result {
+    match err {
+        .InvalidScope => tool_domain_error("InvalidScope", "scope must contain 1..=4 unique safe relative paths")
+        .InvalidTransition => tool_domain_error("InvalidTransition", "invalid /solve state transition")
+        .TerminalState => tool_domain_error("TerminalState", "card is already in a terminal state")
+        .SelfReview => tool_domain_error("SelfReview", "reviewer cannot review own submission or review out of turn")
+        .InvalidArbiter => tool_domain_error("InvalidArbiter", "arbitration requires dispute=true, non-empty discriminating_test, and independent arbiter")
+        .RevisionStale => tool_domain_error("RevisionStale", "cited lines drifted at HEAD; revision and card marked stale")
+        .PlanNotApproved => tool_domain_error("PlanNotApproved", "blind plan must be approved with matching plan_hash and checked edge cases")
+        .TurnLimit => tool_domain_error("TurnLimit", "card turn or submission limit reached")
+        .Budget(be) => tool_domain_error("Budget", "budget policy exceeded: $be")
+        .LeaseConflict => tool_domain_error("LeaseConflict", "file lease is already held by another agent")
+        .Store(se) => map_store_error(se)
+        .Evidence(ee) => map_evidence_error(ee)
+    }
+}
+
+priv fn map_store_error(err: StoreError) -> mcp.Tool.Result {
+    match err {
+        .LeaseConflict { room_id, path, holder_agent, expires_at_ns } =>
+            tool_domain_error("LeaseConflict", "path '$path' in room '$room_id' is held by '$holder_agent' until $expires_at_ns")
+        .NotFound { entity, id } =>
+            tool_domain_error("NotFound", "$entity '$id' not found")
+        .Conflict { detail } =>
+            tool_domain_error("Conflict", detail)
+        .InvalidInput { detail } =>
+            tool_domain_error("InvalidInput", detail)
+        .MigrationMismatch { version } =>
+            tool_domain_error("StoreError", "migration mismatch at version $version")
+        .SqliteError { detail } =>
+            tool_domain_error("StoreError", detail)
+        .Internal { detail } =>
+            tool_domain_error("StoreError", detail)
+    }
+}
+
+priv fn map_repo_error(err: RepoError) -> mcp.Tool.Result {
+    match err {
+        .NotARepo => tool_domain_error("NotARepo", "target path is not a Git repository")
+        .EmptyHead => tool_domain_error("EmptyHead", "repository HEAD has no commits")
+        .PathNotFound { path } => tool_domain_error("PathNotFound", "path '$path' not found at HEAD")
+        .NotAFile { path } => tool_domain_error("NotAFile", "path '$path' is not a regular file")
+        .BinaryOrInvalidUtf8 { path } => tool_domain_error("BinaryOrInvalidUtf8", "file '$path' is binary or invalid UTF-8")
+        .GitFailure { detail } => tool_domain_error("GitFailure", detail)
+        .IoFailure { detail } => tool_domain_error("IoFailure", detail)
+    }
+}
+
+priv fn map_evidence_error(err: EvidenceError) -> mcp.Tool.Result {
+    match err {
+        .Repo(re) => map_repo_error(re)
+        .InvalidRevision { spec, detail } =>
+            tool_domain_error("InvalidRevision", "invalid revision '$spec': $detail")
+        .NotACommit { spec } =>
+            tool_domain_error("NotACommit", "revision '$spec' does not resolve to a commit")
+        .Store(se) => map_store_error(se)
+    }
+}
+
+priv fn map_provider_error(err: ProviderError) -> mcp.Tool.Result {
+    match err {
+        .Budget(be) => tool_domain_error("Budget", "budget policy exceeded: $be")
+        .InvalidCitation { path, start_line, end_line, reason } =>
+            tool_domain_error("InvalidCitation", "$path:$start_line-$end_line: $reason")
+        .InvalidJson { detail } => tool_domain_error("InvalidJson", detail)
+        .InvalidReply { detail } => tool_domain_error("InvalidReply", detail)
+        .TransportFailed { detail } => tool_domain_error("TransportFailed", detail)
+    }
+}
+
+priv fn contains_nul(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if b == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn change_kind_name(k: ChangeKind) -> str {
+    match k {
+        .Added => "added"
+        .Modified => "modified"
+        .Deleted => "deleted"
+        .TypeChanged => "type_changed"
+    }
+}
+
+priv fn sync_card_status(mut store: RoomStore, card_id: str, card: SolveCard) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    store.update_card_status_and_state(
+        card_id,
+        card.status.as_str(),
+        .None,
+        std.json.encode(card_to_snapshot(card)),
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// Individual Tool Implementations
+// ---------------------------------------------------------------------------
+
+priv fn tool_room_status(mut hub: McpHub) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    let (snap, _, _) = try {
+        open_repo_bundle(hub.repo_path)?
+    } catch {
+        e => return map_repo_error(e)
+    }
+    let card_recs = try {
+        hub.store.list_cards_for_room(hub.room_id)?
+    } catch {
+        e => return map_store_error(e)
+    }
+    let leases = try {
+        hub.store.list_active_leases(hub.room_id)?
+    } catch {
+        e => return map_store_error(e)
+    }
+    let ledger = try {
+        hub.store.get_room_budget_ledger(hub.room_id)?
+    } catch {
+        e => return map_store_error(e)
+    }
+
+    let cards_out: Vec<CardSummaryOut> = Vec.with_capacity(card_recs.len())
+    for rec in card_recs {
+        let scope: Vec<str> = (try std.json.decode<Vec<str>>(rec.scope_json)).ok() ?? []
+        cards_out.push(CardSummaryOut {
+            id: rec.id.clone(),
+            goal: rec.goal.clone(),
+            mode: rec.mode.clone(),
+            status: rec.status.clone(),
+            base_commit_oid: rec.base_commit_oid.clone(),
+            plan_hash: rec.plan_hash.clone(),
+            scope,
+        })
+    }
+
+    let leases_out: Vec<LeaseOut> = Vec.with_capacity(leases.len())
+    for l in leases {
+        leases_out.push(LeaseOut {
+            room_id: l.room_id.clone(),
+            path: l.path.clone(),
+            holder_agent: l.holder_agent.clone(),
+            card_id: l.card_id.clone(),
+            acquired_at_ns: l.acquired_at_ns,
+            expires_at_ns: l.expires_at_ns,
+        })
+    }
+
+    structured_ok(RoomStatusOut {
+        room_id: hub.room_id.clone(),
+        repo_name: snap.name,
+        branch: snap.branch,
+        head_commit_oid: snap.commit_oid,
+        short_commit: snap.short_commit,
+        cards: move cards_out,
+        active_leases: move leases_out,
+        budget: ledger_to_out(ledger),
+    })
+}
+
+priv fn tool_solve_create(
+    mut hub: McpHub,
+    args: SolveCreateArgs,
+) -> Result<mcp.Tool.Result, jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(mode) = SolveMode.from_str(args.mode) else {
+        return .Err(jsonrpc.RpcError.invalid_params("mode must be one of normal, exact_solo, blind, debate"))
+    }
+    if args.card_id.trim().is_empty() || contains_nul(args.card_id) {
+        return .Ok(tool_domain_error("InvalidInput", "card_id must be non-empty without NUL bytes"))
+    }
+    if args.goal.trim().is_empty() || contains_nul(args.goal) {
+        return .Ok(tool_domain_error("InvalidInput", "goal must be non-empty without NUL bytes"))
+    }
+    if hub.cards.len() >= MAX_TRACKED_CARDS {
+        return .Ok(tool_domain_error("ResourceLimit", "maximum tracked solve cards reached"))
+    }
+    let exact = args.all_checks_exact ?? (mode == .ExactSolo)
+    let card = try {
+        new_solve_card(mode, args.scope, exact)?
+    } catch {
+        e => return .Ok(map_solve_error(e))
+    }
+    let (snap, _, _) = try {
+        open_repo_bundle(hub.repo_path)?
+    } catch {
+        e => return .Ok(map_repo_error(e))
+    }
+    let rec = try {
+        solve_store_create(
+            mut hub.store,
+            SolveStoreCreation {
+                id: args.card_id.clone(),
+                room_id: hub.room_id.clone(),
+                goal: args.goal.clone(),
+                base_commit_oid: snap.commit_oid.clone(),
+            },
+            card,
+        )?
+    } catch {
+        e => return .Ok(map_solve_error(e))
+    }
+    try {
+        persist_card_state(mut hub.store, args.card_id, card)?
+    } catch {
+        e => return .Ok(map_store_error(e))
+    }
+    let scope_out = card.scope.clone()
+    hub.cards.insert(args.card_id.clone(), move card)
+    .Ok(structured_ok(SolveCreateOut {
+        card_id: rec.id,
+        room_id: rec.room_id,
+        goal: rec.goal,
+        mode: rec.mode,
+        status: rec.status,
+        base_commit_oid: rec.base_commit_oid,
+        scope: move scope_out,
+    }))
+}
+
+priv fn tool_solve_plan(mut hub: McpHub, args: SolvePlanArgs) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(card) = hub.cards.get_cloned_str(args.card_id) else {
+        return tool_domain_error("NotFound", "solve_card '${args.card_id}' not found")
+    }
+    let ledger = try {
+        hub.store.get_room_budget_ledger(hub.room_id)?
+    } catch {
+        e => return map_store_error(e)
+    }
+    let apply_res = try card.apply(
+        .Plan {
+            agent: args.agent.clone(),
+            hash: args.hash.clone(),
+            edge_cases: args.edge_cases.clone(),
+        },
+        hub.policy,
+        mut ledger,
+    )
+    if apply_res is .Err(e) {
+        return map_solve_error(e)
+    }
+    try {
+        sync_card_status(mut hub.store, args.card_id, card)?
+    } catch {
+        e => return map_store_error(e)
+    }
+    let out = SolvePlanOut {
+        card_id: args.card_id.clone(),
+        status: card.status.as_str(),
+        plan_a_agent: card.plan_a_agent.clone(),
+        plan_a_hash: card.plan_a_hash.clone(),
+        plan_b_agent: card.plan_b_agent.clone(),
+        plan_b_hash: card.plan_b_hash.clone(),
+    }
+    hub.cards.insert(args.card_id.clone(), move card)
+    structured_ok(out)
+}
+
+priv fn tool_solve_approve(mut hub: McpHub, args: SolveApproveArgs) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(card) = hub.cards.get_cloned_str(args.card_id) else {
+        return tool_domain_error("NotFound", "solve_card '${args.card_id}' not found")
+    }
+    let ledger = try {
+        hub.store.get_room_budget_ledger(hub.room_id)?
+    } catch {
+        e => return map_store_error(e)
+    }
+    let res = try solve_store_approve_plan(
+        mut hub.store,
+        args.card_id,
+        mut card,
+        args.plan_hash,
+        hub.policy,
+        mut ledger,
+    )
+    if res is .Err(e) {
+        return map_solve_error(e)
+    }
+    try {
+        persist_card_state(mut hub.store, args.card_id, card)?
+    } catch {
+        e => return map_store_error(e)
+    }
+    let out = SolveApproveOut {
+        card_id: args.card_id.clone(),
+        status: card.status.as_str(),
+        approved_plan_hash: card.approved_plan_hash.clone(),
+    }
+    hub.cards.insert(args.card_id.clone(), move card)
+    structured_ok(out)
+}
+
+priv fn precheck_submit_transition(
+    card: SolveCard,
+    author: str,
+    plan_hash: str,
+    exact_pass: bool,
+) fails { SolveError } {
+    if solve_terminal(card.status) { fail SolveError.TerminalState }
+    if author.is_empty() || card.mode == .Debate { fail SolveError.InvalidTransition }
+    if card.mode == .Blind {
+        if card.status != .Approved && card.status != .ReworkRequested {
+            fail SolveError.PlanNotApproved
+        }
+        if card.approved_plan_hash.is_empty() || plan_hash != card.approved_plan_hash {
+            fail SolveError.PlanNotApproved
+        }
+    } else if card.status != .Open && card.status != .ReworkRequested {
+        fail SolveError.InvalidTransition
+    }
+    if card.mode == .ExactSolo && !card.all_checks_exact { fail SolveError.InvalidTransition }
+    if exact_pass && card.mode != .ExactSolo { fail SolveError.InvalidTransition }
+    if card.submissions >= 2 { fail SolveError.TurnLimit }
+}
+
+priv fn load_cited_files_at_head(
+    snap: RepoSnapshot,
+    mut git_store: git.object.Store,
+    tree_oid: git.Oid,
+    citations: [CodeCitation],
+) -> Vec<LoadedFile> needs { std.sys.Fs } {
+    let loaded: Vec<LoadedFile> = []
+    let seen: Vec<str> = []
+    for c in citations {
+        if seen.contains(c.path) {
+            continue
+        }
+        seen.push(c.path.clone())
+        if !snap.tracked_files.contains(c.path) {
+            continue
+        }
+        let lf = try {
+            let rf = read_file_from_tree(mut git_store, snap.commit_oid, tree_oid, c.path)?
+            LoadedFile { path: rf.path, blob_oid: rf.blob_oid, lines: rf.lines, error: "" }
+        } catch {
+            e => LoadedFile { path: c.path.clone(), blob_oid: "", lines: [], error: "$e" }
+        }
+        loaded.push(move lf)
+    }
+    loaded
+}
+
+priv fn lookup_loaded_blob_oid(files: [LoadedFile], path: str) -> str {
+    for f in files {
+        if f.path == path {
+            return f.blob_oid.clone()
+        }
+    }
+    ""
+}
+
+priv fn tool_solve_submit(mut hub: McpHub, args: SolveSubmitArgs) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(card) = hub.cards.get_cloned_str(args.card_id) else {
+        return tool_domain_error("NotFound", "solve_card '${args.card_id}' not found")
+    }
+    if args.author.trim().is_empty() || contains_nul(args.author) {
+        return tool_domain_error("InvalidInput", "author must be non-empty without NUL bytes")
+    }
+    if args.summary.trim().is_empty() || contains_nul(args.summary) {
+        return tool_domain_error("InvalidInput", "summary must be non-empty without NUL bytes")
+    }
+    if args.citations.is_empty() {
+        return tool_domain_error("InvalidCitation", "at least one verified code citation is required")
+    }
+
+    let plan_hash = args.plan_hash ?? ""
+    let exact_pass = args.exact_pass ?? false
+    let output_hash = args.output_hash ?? ""
+    let model = args.model ?? "mcp-agent"
+    if model.trim().is_empty() {
+        return tool_domain_error("InvalidInput", "model must be non-empty")
+    }
+    let in_tok = args.input_tokens ?? 0
+    let out_tok = args.output_tokens ?? 0
+    let cost = args.cost_micro_usd ?? 0
+
+    // Validate state-machine preconditions before charging budget or mutating storage.
+    let pre_res = try precheck_submit_transition(card, args.author, plan_hash, exact_pass)
+    if pre_res is .Err(e) {
+        if e is .TurnLimit {
+            card.status = .BudgetHalted
+            if (try sync_card_status(mut hub.store, args.card_id, card)) is .Err(se) {
+                return map_store_error(se)
+            }
+            hub.cards.insert(args.card_id.clone(), move card)
+        }
+        return map_solve_error(e)
+    }
+
+    let ledger = try {
+        hub.store.get_room_budget_ledger(hub.room_id)?
+    } catch {
+        e => return map_store_error(e)
+    }
+
+    // Pre-call budget & turn gate via SolveEvent.Dispatch (halts card on exhaustion).
+    let dispatch_card = card.clone()
+    let dispatch_ledger = ledger
+    let dispatch_res = try dispatch_card.apply(
+        .Dispatch { input_tokens: in_tok, output_tokens: out_tok, cost_micro_usd: cost },
+        hub.policy,
+        mut dispatch_ledger,
+    )
+    if dispatch_res is .Err(e) {
+        if dispatch_card.status == .BudgetHalted {
+            if (try sync_card_status(mut hub.store, args.card_id, dispatch_card)) is .Err(se) {
+                return map_store_error(se)
+            }
+            hub.cards.insert(args.card_id.clone(), move dispatch_card)
+        }
+        return map_solve_error(e)
+    }
+
+    // Verify every citation against HEAD read-only via `verify_citations`.
+    let (snap, git_store, tree_oid) = try {
+        open_repo_bundle(hub.repo_path)?
+    } catch {
+        e => return map_repo_error(e)
+    }
+    let loaded_files = load_cited_files_at_head(snap, mut git_store, tree_oid, args.citations.view_of())
+    let reply = ModelReply {
+        model: model.clone(),
+        summary: args.summary.clone(),
+        citations: args.citations.clone(),
+        usage: TokenUsage { input_tokens: in_tok, output_tokens: out_tok, cost_micro_usd: cost },
+    }
+    let verify_res = try verify_citations(reply, loaded_files)
+    if verify_res is .Err(pe) {
+        // Charge the dispatched call and persist incremented `turns` even on invalid citations.
+        if (try hub.store.record_budget_event(NewBudgetEvent {
+            room_id: hub.room_id.clone(),
+            card_id: .Some(args.card_id.clone()),
+            model: model.clone(),
+            calls_delta: 1,
+            input_tokens: in_tok,
+            output_tokens: out_tok,
+            cost_micro_usd: cost,
+            outcome: "invalid_citation",
+        })) is .Err(se) {
+            return map_store_error(se)
+        }
+        if (try persist_card_state(mut hub.store, args.card_id, dispatch_card)) is .Err(se) {
+            return map_store_error(se)
+        }
+        hub.cards.insert(args.card_id.clone(), move dispatch_card)
+        return map_provider_error(pe)
+    }
+
+    let new_cites: Vec<NewCitation> = Vec.with_capacity(args.citations.len())
+    for c in args.citations {
+        new_cites.push(NewCitation {
+            path: c.path.clone(),
+            start_line: c.start_line,
+            end_line: c.end_line,
+            quote: c.quote.clone(),
+            verified: true,
+            blob_oid: lookup_loaded_blob_oid(loaded_files.view_of(), c.path),
+        })
+    }
+
+    let budget_ev = NewBudgetEvent {
+        room_id: hub.room_id.clone(),
+        card_id: .Some(args.card_id.clone()),
+        model: model.clone(),
+        calls_delta: 1,
+        input_tokens: in_tok,
+        output_tokens: out_tok,
+        cost_micro_usd: cost,
+        outcome: "ok",
+    }
+
+    let rev = if dispatch_card.mode == .ExactSolo && !exact_pass && !output_hash.is_empty() {
+        let sub_res = try dispatch_card.apply(
+            .Submit {
+                author: args.author.clone(),
+                plan_hash: plan_hash.clone(),
+                exact_pass: false,
+                output_hash: output_hash.clone(),
+            },
+            hub.policy,
+            mut dispatch_ledger,
+        )
+        if sub_res is .Err(e) {
+            if dispatch_card.status == .StaleBlocked || dispatch_card.status == .BudgetHalted {
+                if (try sync_card_status(mut hub.store, args.card_id, dispatch_card)) is .Err(se) {
+                    return map_store_error(se)
+                }
+                hub.cards.insert(args.card_id.clone(), move dispatch_card)
+            }
+            return map_solve_error(e)
+        }
+        let rec = try {
+            hub.store.record_revision_with_evidence(
+                NewRevision {
+                    card_id: args.card_id.clone(),
+                    commit_oid: snap.commit_oid.clone(),
+                    author_agent: args.author.clone(),
+                    summary: args.summary.clone(),
+                },
+                new_cites.view_of(),
+                .Some(budget_ev),
+            )?
+        } catch {
+            e => return map_store_error(e)
+        }
+        try {
+            sync_card_status(mut hub.store, args.card_id, dispatch_card)?
+        } catch {
+            e => return map_store_error(e)
+        }
+        rec
+    } else {
+        let sub_res = try solve_store_submit(
+            mut hub.store,
+            SolveStoreSubmission {
+                card_id: args.card_id.clone(),
+                author: args.author.clone(),
+                plan_hash: plan_hash.clone(),
+                commit_oid: snap.commit_oid.clone(),
+                summary: args.summary.clone(),
+                repo_path: hub.repo_path.clone(),
+                exact_pass,
+            },
+            mut dispatch_card,
+            new_cites.view_of(),
+            .Some(budget_ev),
+            hub.policy,
+            mut dispatch_ledger,
+        )
+        match sub_res {
+            .Ok(r) => {
+                try {
+                    persist_card_state(mut hub.store, args.card_id, dispatch_card)?
+                } catch {
+                    e => return map_store_error(e)
+                }
+                r
+            }
+            .Err(e) => {
+                if dispatch_card.status == .StaleBlocked || dispatch_card.status == .BudgetHalted {
+                    if (try sync_card_status(mut hub.store, args.card_id, dispatch_card)) is .Err(se) {
+                        return map_store_error(se)
+                    }
+                    hub.cards.insert(args.card_id.clone(), move dispatch_card)
+                }
+                return map_solve_error(e)
+            }
+        }
+    }
+
+    let final_ledger = (try hub.store.get_room_budget_ledger(hub.room_id)).ok() ?? dispatch_ledger
+    let out = SolveSubmitOut {
+        card_id: args.card_id.clone(),
+        revision_id: rev.id,
+        commit_oid: rev.commit_oid,
+        status: dispatch_card.status.as_str(),
+        verified_citations: new_cites.len(),
+        budget: ledger_to_out(final_ledger),
+    }
+    hub.cards.insert(args.card_id.clone(), move dispatch_card)
+    structured_ok(out)
+}
+
+@derive(Copy, Eq)
+priv enum ReviewOp {
+    Begin
+    Accept
+    Reject
+}
+
+priv fn resolve_review_op(action: Option<str>, accept: Option<bool>) -> Result<ReviewOp, jsonrpc.RpcError> {
+    match action {
+        .Some("begin") | .Some("claim") => {
+            if accept is .Some(_) {
+                return .Err(jsonrpc.RpcError.invalid_params("cannot combine action=begin with accept"))
+            }
+            .Ok(.Begin)
+        }
+        .Some("accept") => {
+            if accept == .Some(false) {
+                return .Err(jsonrpc.RpcError.invalid_params("action=accept conflicts with accept=false"))
+            }
+            .Ok(.Accept)
+        }
+        .Some("reject") => {
+            if accept == .Some(true) {
+                return .Err(jsonrpc.RpcError.invalid_params("action=reject conflicts with accept=true"))
+            }
+            .Ok(.Reject)
+        }
+        .Some("review") | .None => match accept {
+            .Some(true) => .Ok(.Accept)
+            .Some(false) => .Ok(.Reject)
+            .None => .Ok(.Begin)
+        }
+        .Some(_) => .Err(jsonrpc.RpcError.invalid_params("action must be begin, claim, accept, reject, or review"))
+    }
+}
+
+priv fn tool_solve_review(
+    mut hub: McpHub,
+    args: SolveReviewArgs,
+) -> Result<mcp.Tool.Result, jsonrpc.RpcError> needs { std.sys.Fs, std.sys.Clock } {
+    let op = match resolve_review_op(args.action, args.accept) {
+        .Ok(v) => v
+        .Err(rpc) => return .Err(rpc)
+    }
+    let .Some(card) = hub.cards.get_cloned_str(args.card_id) else {
+        return .Ok(tool_domain_error("NotFound", "solve_card '${args.card_id}' not found"))
+    }
+    let ledger = try {
+        hub.store.get_room_budget_ledger(hub.room_id)?
+    } catch {
+        e => return .Ok(map_store_error(e))
+    }
+
+    if op == .Begin {
+        let res = try card.apply(.BeginReview { reviewer: args.reviewer.clone() }, hub.policy, mut ledger)
+        if res is .Err(e) {
+            return .Ok(map_solve_error(e))
+        }
+        try {
+            sync_card_status(mut hub.store, args.card_id, card)?
+        } catch {
+            e => return .Ok(map_store_error(e))
+        }
+        let out = SolveReviewOut {
+            card_id: args.card_id.clone(),
+            reviewer: card.reviewer.clone(),
+            status: card.status.as_str(),
+            reworks: card.reworks,
+        }
+        hub.cards.insert(args.card_id.clone(), move card)
+        return .Ok(structured_ok(out))
+    }
+
+    // For single-call accept/reject on a Submitted card, claim review first (still enforces SelfReview).
+    let began_now = false
+    if card.status == .Submitted {
+        let begin_res = try card.apply(.BeginReview { reviewer: args.reviewer.clone() }, hub.policy, mut ledger)
+        if begin_res is .Err(e) {
+            return .Ok(map_solve_error(e))
+        }
+        began_now = true
+    }
+
+    if op == .Accept {
+        let edge_ok = args.edge_cases_checked ?? false
+        let acc_res = try solve_store_accept(
+            mut hub.store,
+            hub.repo_path,
+            args.card_id,
+            mut card,
+            args.reviewer,
+            edge_ok,
+            hub.policy,
+            mut ledger,
+        )
+        if acc_res is .Err(e) {
+            if card.status == .StaleBlocked {
+                // `solve_store_accept` already marked revision + card stale in `RoomStore`; persist full state too.
+                if (try persist_card_state(mut hub.store, args.card_id, card)) is .Err(se) {
+                    return .Ok(map_store_error(se))
+                }
+                hub.cards.insert(args.card_id.clone(), move card)
+            } else if began_now {
+                // Keep store and memory aligned if `BeginReview` succeeded before a reject (e.g. edge_cases_checked=false).
+                if (try sync_card_status(mut hub.store, args.card_id, card)) is .Err(se) {
+                    return .Ok(map_store_error(se))
+                }
+                hub.cards.insert(args.card_id.clone(), move card)
+            }
+            return .Ok(map_solve_error(e))
+        }
+        try {
+            persist_card_state(mut hub.store, args.card_id, card)?
+        } catch {
+            e => return .Ok(map_store_error(e))
+        }
+    } else {
+        let rej_res = try card.apply(
+            .Review { reviewer: args.reviewer.clone(), accept: false, edge_cases_checked: false },
+            hub.policy,
+            mut ledger,
+        )
+        if rej_res is .Err(e) {
+            return .Ok(map_solve_error(e))
+        }
+        try {
+            sync_card_status(mut hub.store, args.card_id, card)?
+        } catch {
+            e => return .Ok(map_store_error(e))
+        }
+    }
+
+    let out = SolveReviewOut {
+        card_id: args.card_id.clone(),
+        reviewer: card.reviewer.clone(),
+        status: card.status.as_str(),
+        reworks: card.reworks,
+    }
+    hub.cards.insert(args.card_id.clone(), move card)
+    .Ok(structured_ok(out))
+}
+
+priv fn tool_solve_dispute(mut hub: McpHub, args: SolveDisputeArgs) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(card) = hub.cards.get_cloned_str(args.card_id) else {
+        return tool_domain_error("NotFound", "solve_card '${args.card_id}' not found")
+    }
+    let ledger = try {
+        hub.store.get_room_budget_ledger(hub.room_id)?
+    } catch {
+        e => return map_store_error(e)
+    }
+    let res = try card.apply(
+        .Dispute {
+            arbiter: args.arbiter.clone(),
+            discriminating_test: args.discriminating_test.clone(),
+            dispute: args.dispute,
+        },
+        hub.policy,
+        mut ledger,
+    )
+    if res is .Err(e) {
+        return map_solve_error(e)
+    }
+    try {
+        sync_card_status(mut hub.store, args.card_id, card)?
+    } catch {
+        e => return map_store_error(e)
+    }
+    let out = SolveDisputeOut {
+        card_id: args.card_id.clone(),
+        status: card.status.as_str(),
+        arbiter: card.arbiter.clone(),
+        discriminating_test: card.discriminating_test.clone(),
+    }
+    hub.cards.insert(args.card_id.clone(), move card)
+    structured_ok(out)
+}
+
+priv fn tool_solve_arbitrate(mut hub: McpHub, args: SolveArbitrateArgs) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(card) = hub.cards.get_cloned_str(args.card_id) else {
+        return tool_domain_error("NotFound", "solve_card '${args.card_id}' not found")
+    }
+    let ledger = try {
+        hub.store.get_room_budget_ledger(hub.room_id)?
+    } catch {
+        e => return map_store_error(e)
+    }
+    if args.accept {
+        let acc_res = try solve_store_arbitrate_accept(
+            mut hub.store,
+            hub.repo_path,
+            args.card_id,
+            mut card,
+            args.arbiter,
+            hub.policy,
+            mut ledger,
+        )
+        if acc_res is .Err(e) {
+            if card.status == .StaleBlocked {
+                if (try persist_card_state(mut hub.store, args.card_id, card)) is .Err(se) {
+                    return map_store_error(se)
+                }
+                hub.cards.insert(args.card_id.clone(), move card)
+            }
+            return map_solve_error(e)
+        }
+        try {
+            persist_card_state(mut hub.store, args.card_id, card)?
+        } catch {
+            e => return map_store_error(e)
+        }
+    } else {
+        let rej_res = try card.apply(
+            .Arbitrate { arbiter: args.arbiter.clone(), accept: false },
+            hub.policy,
+            mut ledger,
+        )
+        if rej_res is .Err(e) {
+            return map_solve_error(e)
+        }
+        try {
+            sync_card_status(mut hub.store, args.card_id, card)?
+        } catch {
+            e => return map_store_error(e)
+        }
+    }
+    let out = SolveArbitrateOut {
+        card_id: args.card_id.clone(),
+        status: card.status.as_str(),
+        arbiter: card.arbiter.clone(),
+        accepted: args.accept,
+    }
+    hub.cards.insert(args.card_id.clone(), move card)
+    structured_ok(out)
+}
+
+priv fn tool_evidence_list(hub: McpHub) -> mcp.Tool.Result needs { std.sys.Fs } {
+    let (snap, _, _) = try {
+        open_repo_bundle(hub.repo_path)?
+    } catch {
+        e => return map_repo_error(e)
+    }
+    structured_ok(EvidenceListOut {
+        repo_name: snap.name,
+        branch: snap.branch,
+        commit_oid: snap.commit_oid,
+        short_commit: snap.short_commit,
+        files: snap.tracked_files,
+    })
+}
+
+priv fn tool_evidence_read(hub: McpHub, args: EvidenceReadArgs) -> mcp.Tool.Result needs { std.sys.Fs } {
+    let scope_check: Vec<str> = [args.path.clone()]
+    if (try validate_solve_scope(scope_check.view_of())) is .Err(e) {
+        return map_solve_error(e)
+    }
+    let start_line = args.start_line ?? 1
+    if start_line == 0 {
+        return tool_domain_error("InvalidRange", "start_line must be >= 1")
+    }
+    let default_end = if start_line > std.u64.MAX - 199 { std.u64.MAX } else { start_line + 199 }
+    let end_line = args.end_line ?? default_end
+    if end_line < start_line {
+        return tool_domain_error("InvalidRange", "end_line must be >= start_line")
+    }
+    let span_minus_one = end_line - start_line
+    if span_minus_one >= MAX_EVIDENCE_READ_LINES {
+        return tool_domain_error(
+            "RangeTooLarge",
+            "requested line span exceeds maximum of $MAX_EVIDENCE_READ_LINES lines",
+        )
+    }
+
+    let (snap, git_store, tree_oid) = try {
+        open_repo_bundle(hub.repo_path)?
+    } catch {
+        e => return map_repo_error(e)
+    }
+    let rf = try {
+        read_file_from_tree(mut git_store, snap.commit_oid, tree_oid, args.path)?
+    } catch {
+        e => return map_repo_error(e)
+    }
+
+    let total_lines = rf.lines.len()
+    if total_lines == 0 {
+        if start_line > 1 {
+            return tool_domain_error("InvalidRange", "file is empty; start_line $start_line out of range")
+        }
+        return structured_ok(EvidenceReadOut {
+            path: rf.path,
+            commit_oid: rf.commit_oid,
+            blob_oid: rf.blob_oid,
+            start_line: 1,
+            end_line: 0,
+            total_lines: 0,
+            content: "",
+        })
+    }
+    if start_line > total_lines {
+        return tool_domain_error(
+            "InvalidRange",
+            "start_line $start_line exceeds total file lines ($total_lines)",
+        )
+    }
+    let effective_end = if end_line > total_lines { total_lines } else { end_line }
+    let slice = extract_line_range(rf.lines.view_of(), start_line, effective_end)
+
+    let out = std.bytes.Bytes.new()
+    for line in slice {
+        let prefix = format_line_prefix(line.line_no)
+        let needed = sat_add_u64(sat_add_u64(prefix.len(), line.text.len()), 1)
+        if needed > MAX_EVIDENCE_READ_BYTES || out.len() > MAX_EVIDENCE_READ_BYTES - needed {
+            return tool_domain_error(
+                "PayloadTooLarge",
+                "requested line range exceeds $MAX_EVIDENCE_READ_BYTES byte limit; narrow start_line/end_line",
+            )
+        }
+        out.push_str(prefix)
+        out.push_str(line.text)
+        out.push_byte('\n')
+    }
+
+    structured_ok(EvidenceReadOut {
+        path: rf.path,
+        commit_oid: rf.commit_oid,
+        blob_oid: rf.blob_oid,
+        start_line,
+        end_line: effective_end,
+        total_lines,
+        content: std.bytes.Bytes.into_str_lossy(move out),
+    })
+}
+
+priv fn tool_evidence_diff(hub: McpHub, args: EvidenceDiffArgs) -> mcp.Tool.Result needs { std.sys.Fs } {
+    if args.base_rev.trim().is_empty()
+        || args.head_rev.trim().is_empty()
+        || args.base_rev.len() > MAX_REVSPEC_BYTES
+        || args.head_rev.len() > MAX_REVSPEC_BYTES
+        || contains_nul(args.base_rev)
+        || contains_nul(args.head_rev)
+    {
+        return tool_domain_error("InvalidRevision", "base_rev and head_rev must be bounded non-empty revision specs")
+    }
+    let cd = try {
+        diff_commits(hub.repo_path, args.base_rev, args.head_rev)?
+    } catch {
+        e => return map_evidence_error(e)
+    }
+
+    let files_out: Vec<FileDiffOut> = Vec.with_capacity(cd.files.len())
+    let used_bytes: u64 = 0
+    let truncated = false
+    for f in cd.files {
+        let rem = sat_sub_u64(MAX_EVIDENCE_DIFF_BYTES, used_bytes)
+        let patch = if f.unified_patch.len() <= rem {
+            used_bytes = sat_add_u64(used_bytes, f.unified_patch.len())
+            f.unified_patch.clone()
+        } else {
+            truncated = true
+            let cut = f.unified_patch.floor_char_boundary(rem)
+            used_bytes = MAX_EVIDENCE_DIFF_BYTES
+            let head_view: view str = f.unified_patch[0..cut]
+            head_view.to_owned()
+        }
+        files_out.push(FileDiffOut {
+            path: f.path.clone(),
+            kind: change_kind_name(f.kind),
+            is_binary: f.is_binary,
+            lines_added: f.lines_added,
+            lines_deleted: f.lines_deleted,
+            unified_patch: move patch,
+        })
+    }
+
+    structured_ok(EvidenceDiffOut {
+        repo_name: cd.repo_name,
+        base_commit_oid: cd.base_commit_oid,
+        head_commit_oid: cd.head_commit_oid,
+        files: move files_out,
+        truncated,
+    })
+}
+
+priv fn tool_lease_acquire(mut hub: McpHub, args: LeaseAcquireArgs) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    let scope_check: Vec<str> = [args.path.clone()]
+    if (try validate_solve_scope(scope_check.view_of())) is .Err(e) {
+        return map_solve_error(e)
+    }
+    if args.card_id.trim().is_empty() || args.agent.trim().is_empty()
+        || contains_nul(args.card_id) || contains_nul(args.agent)
+    {
+        return tool_domain_error("InvalidInput", "card_id and agent must be non-empty without NUL bytes")
+    }
+    let ttl_ms = args.ttl_ms ?? DEFAULT_LEASE_TTL_MS
+    if ttl_ms <= 0 || ttl_ms > MAX_LEASE_TTL_MS {
+        return tool_domain_error("InvalidInput", "ttl_ms must be between 1 and $MAX_LEASE_TTL_MS")
+    }
+    let ttl_ns = ttl_ms * 1_000_000
+    let rec = try {
+        hub.store.acquire_file_lease(LeaseRequest {
+            room_id: hub.room_id.clone(),
+            path: args.path.clone(),
+            holder_agent: args.agent.clone(),
+            card_id: args.card_id.clone(),
+            ttl_ns,
+        })?
+    } catch {
+        e => return map_store_error(e)
+    }
+    structured_ok(LeaseOut {
+        room_id: rec.room_id,
+        path: rec.path,
+        holder_agent: rec.holder_agent,
+        card_id: rec.card_id,
+        acquired_at_ns: rec.acquired_at_ns,
+        expires_at_ns: rec.expires_at_ns,
+    })
+}
+
+priv fn tool_lease_release(mut hub: McpHub, args: LeaseReleaseArgs) -> mcp.Tool.Result needs { std.sys.Fs } {
+    let scope_check: Vec<str> = [args.path.clone()]
+    if (try validate_solve_scope(scope_check.view_of())) is .Err(e) {
+        return map_solve_error(e)
+    }
+    if args.agent.trim().is_empty() || contains_nul(args.agent) {
+        return tool_domain_error("InvalidInput", "agent must be non-empty without NUL bytes")
+    }
+    let released = try {
+        hub.store.release_file_lease(hub.room_id, args.path, args.agent)?
+    } catch {
+        e => return map_store_error(e)
+    }
+    structured_ok(LeaseReleaseOut {
+        room_id: hub.room_id.clone(),
+        path: args.path.clone(),
+        agent: args.agent.clone(),
+        released,
+    })
+}
+
+priv fn tool_budget_status(mut hub: McpHub, args: BudgetStatusArgs) -> mcp.Tool.Result needs { std.sys.Fs } {
+    let room_ledger = try {
+        hub.store.get_room_budget_ledger(hub.room_id)?
+    } catch {
+        e => return map_store_error(e)
+    }
+    let card_ledger_out: Option<BudgetLedgerOut> = .None
+    if args.card_id is .Some(cid) {
+        if cid.trim().is_empty() || contains_nul(cid) {
+            return tool_domain_error("InvalidInput", "card_id must be non-empty without NUL bytes")
+        }
+        let exists = try {
+            hub.store.get_card(cid)?
+        } catch {
+            e => return map_store_error(e)
+        }
+        if exists is .None {
+            return tool_domain_error("NotFound", "solve_card '$cid' not found")
+        }
+        let c_led = try {
+            hub.store.get_card_budget_ledger(cid)?
+        } catch {
+            e => return map_store_error(e)
+        }
+        card_ledger_out = .Some(ledger_to_out(c_led))
+    }
+    structured_ok(BudgetStatusOut {
+        room_id: hub.room_id.clone(),
+        card_id: args.card_id.clone(),
+        policy: policy_to_out(hub.policy),
+        room_ledger: ledger_to_out(room_ledger),
+        card_ledger: card_ledger_out,
+        remaining: remaining_to_out(hub.policy, room_ledger),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Unified Tool & Message Dispatch
+// ---------------------------------------------------------------------------
+
+priv fn decode_params_error(tool_name: str, bad: std.json.Bad) -> jsonrpc.RpcError {
+    jsonrpc.RpcError.invalid_params("invalid arguments for '$tool_name': $bad")
+}
+
+/// Dispatches one decoded `mcp.Tool.Call` against `hub` and queues the reply onto `session`.
+pub fn McpHub.dispatch_tool_call(
+    mut hub: McpHub,
+    mut session: mcp.Session,
+    call: mcp.Tool.Call,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let id = call.id
+    match call.name {
+        "room_status" => {
+            match try call.decode<EmptyArgs>() {
+                .Ok(_) => { let _ = session.reply_tool(id, tool_room_status(mut hub)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "solve_create" => {
+            match try call.decode<SolveCreateArgs>() {
+                .Ok(args) => match tool_solve_create(mut hub, args) {
+                    .Ok(res) => { let _ = session.reply_tool(id, move res) }
+                    .Err(rpc) => { let _ = session.reply_error(id, move rpc) }
+                }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "solve_plan" => {
+            match try call.decode<SolvePlanArgs>() {
+                .Ok(args) => { let _ = session.reply_tool(id, tool_solve_plan(mut hub, args)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "solve_approve" => {
+            match try call.decode<SolveApproveArgs>() {
+                .Ok(args) => { let _ = session.reply_tool(id, tool_solve_approve(mut hub, args)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "solve_submit" => {
+            match try call.decode<SolveSubmitArgs>() {
+                .Ok(args) => { let _ = session.reply_tool(id, tool_solve_submit(mut hub, args)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "solve_review" => {
+            match try call.decode<SolveReviewArgs>() {
+                .Ok(args) => match tool_solve_review(mut hub, args) {
+                    .Ok(res) => { let _ = session.reply_tool(id, move res) }
+                    .Err(rpc) => { let _ = session.reply_error(id, move rpc) }
+                }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "solve_dispute" => {
+            match try call.decode<SolveDisputeArgs>() {
+                .Ok(args) => { let _ = session.reply_tool(id, tool_solve_dispute(mut hub, args)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "solve_arbitrate" => {
+            match try call.decode<SolveArbitrateArgs>() {
+                .Ok(args) => { let _ = session.reply_tool(id, tool_solve_arbitrate(mut hub, args)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "evidence_list" => {
+            match try call.decode<EmptyArgs>() {
+                .Ok(_) => { let _ = session.reply_tool(id, tool_evidence_list(hub)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "evidence_read" => {
+            match try call.decode<EvidenceReadArgs>() {
+                .Ok(args) => { let _ = session.reply_tool(id, tool_evidence_read(hub, args)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "evidence_diff" => {
+            match try call.decode<EvidenceDiffArgs>() {
+                .Ok(args) => { let _ = session.reply_tool(id, tool_evidence_diff(hub, args)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "lease_acquire" => {
+            match try call.decode<LeaseAcquireArgs>() {
+                .Ok(args) => { let _ = session.reply_tool(id, tool_lease_acquire(mut hub, args)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "lease_release" => {
+            match try call.decode<LeaseReleaseArgs>() {
+                .Ok(args) => { let _ = session.reply_tool(id, tool_lease_release(mut hub, args)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        "budget_status" => {
+            match try call.decode<BudgetStatusArgs>() {
+                .Ok(args) => { let _ = session.reply_tool(id, tool_budget_status(mut hub, args)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
+        other => {
+            let _ = session.reply_error(id, jsonrpc.RpcError.invalid_params("unknown tool: $other"))
+        }
+    }
+}
+
+/// Transport-agnostic MCP dispatch: feeds one raw JSON-RPC message into `session`, executes any
+/// yielded tool call against `hub`, and drains all outbound frames in FIFO order.
+pub fn McpHub.handle_message(
+    mut hub: McpHub,
+    mut session: mcp.Session,
+    raw_bytes: [u8],
+) -> Vec<mcp.Outbound> needs { std.sys.Fs, std.sys.Clock } {
+    if session.feed(raw_bytes) is .Some(event) {
+        match move event {
+            .CallTool(call) => hub.dispatch_tool_call(mut session, call)
+            .ListResources(req) => {
+                let _ = session.reply_error(req.id, jsonrpc.RpcError.method_not_found_name("resources/list"))
+            }
+            .ReadResource(req) => {
+                let _ = session.reply_error(req.id, jsonrpc.RpcError.method_not_found_name("resources/read"))
+            }
+            .ListPrompts(req) => {
+                let _ = session.reply_error(req.id, jsonrpc.RpcError.method_not_found_name("prompts/list"))
+            }
+            .GetPrompt(req) => {
+                let _ = session.reply_error(req.id, jsonrpc.RpcError.method_not_found_name("prompts/get"))
+            }
+            .Initialized { .. } | .Cancelled { .. } | .LogLevelChanged { .. } => ()
+        }
+    }
+    session.take_outbound()
+}

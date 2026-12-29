@@ -1,0 +1,387 @@
+namespace ai_room
+
+priv fn empty_orchestrator() -> OrchestratorState {
+    OrchestratorState {
+        screen: ScreenState {
+            repo_name: "sample", branch: "main", commit_oid: "abcdef0123456789", short_commit: "abcdef01",
+            files: [LoadedFile { path: "sample.blood", blob_oid: "a", lines: [NumberedLine { line_no: 1, text: "pub fn main() { }" }] }],
+        },
+        snapshot: RoomUiSnapshot { cards: [], leases: [], ledger: BudgetLedger {}, history: [] },
+        repo_path: ".", mode_label: "LOCAL DB", search: tui.TextInputState.single_line(),
+    }
+}
+
+test "four-tab orchestrator renders empty room at small and wide viewports" {
+    let state = empty_orchestrator()
+    for tab in 0..4u64 {
+        state.tab = tab
+        for size in [(80u16, 8u16), (80u16, 10u16), (120u16, 30u16), (160u16, 40u16)] {
+            let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
+            let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+            assert app.contains("AI Room") || size.1 <= 10u16
+            if size.0 >= 120u16 && size.1 >= 30u16 {
+                assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+                assert tui.audit_focus(app.rt).is_empty()
+                assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+            }
+        }
+    }
+}
+
+test "orchestrator source syntax and markdown sanitize terminal escape bytes" {
+    let state = empty_orchestrator()
+    state.screen.repo_name = "evil\x1b]2;secret\x07repo"
+    state.screen.files[0].path = "evil\x1b[31m.blood"
+    state.screen.files[0].lines[0].text = "pub\x1b[31m fn main() {}"
+    state.tab = 1
+    let app = tui.TestApp.new<OrchestratorMsg>(120, 30)
+    let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+    assert !app.contains("\x1b")
+    assert app.contains("pub")
+    let spans: Vec<syntax.Span> = []
+    let lexer = syntax.start("blood")
+    syntax.lex_line(mut lexer, "pub fn main() {}", mut spans)
+    assert spans.len() > 0
+    let text = "# Header\n\n- `code` and text\n\n> quote\x1b[31m"
+    md.parse_events(text, .Gfm) { batch, _ =>
+        for b in batch.events {
+            if b is .Heading { .. } { assert true }
+        }
+    }
+}
+
+test "orchestrator loads real RoomStore cards, searches history, and rejects invalid approvals" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room_ui_store_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_dir = create_sample_fixture_repo(tmp.path())?
+        let db_path = std.path.join(tmp.path(), "room_ui.db")
+        {
+        let store = RoomStore.open(db_path)?
+        defer RoomStore.close(move store)
+        let _ = store.create_room("ui-room", "UI", repo_dir)?
+        let card = store.create_card(NewSolveCard {
+            id: "ui-card", room_id: "ui-room", goal: "Safely search Windows contention",
+            base_commit_oid: "5555555555555555555555555555555555555555",
+        })?
+        let state = new_orchestrator(repo_dir, "LOCAL DB", mut store)?
+        assert state.snapshot.cards.len() == 1
+        assert state.snapshot.cards[0].card.id == card.id
+        let app = tui.TestApp.new<OrchestratorMsg>(120, 30)
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert app.contains("ui-card")
+        assert !approve_blind_card(mut store, "ui-card")
+        state.search.set_text("Windows")
+        let _ = update_orchestrator(mut state, .Search, mut store)
+        assert state.snapshot.history.len() == 1
+        state.search.set_text("\" ) OR 1=1 -- \x1b[31m")
+        let _ = update_orchestrator(mut state, .Search, mut store)
+        assert state.snapshot.history.is_empty()
+        }
+        let reopened = RoomStore.open(db_path)?
+        defer RoomStore.close(move reopened)
+        assert reopened.get_card("ui-card")? is .Some(_)
+    }
+}
+
+test "live MCP layer shares RoomStore and posts refresh after authenticated mutation" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let tmp = std.r#test.TempDir.with_prefix("room_ui_live_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_dir = create_sample_fixture_repo(tmp.path())?
+        let db_path = std.path.join(tmp.path(), "live.db")
+        {
+        let state_mutex = open_mcp_http_state(db_path, repo_dir)?
+        let state = std.sync.Shared.new_mutex<McpHttpState>(std.sync.Mutex.into_inner<McpHttpState>(move state_mutex))
+        defer close_live_state(move state)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let ch = std.sync.Channel.new<OrchestratorMsg>(16)
+        defer std.sync.Channel.release(ch)
+        let sink = std.sync.Channel.sink(ch)
+        defer release_live_sink(move sink)
+        let secret = "test-token-not-for-display"
+        let cfg = McpHttpConfig { bearer_token: .Some(std.Redacted.new<str>(secret.clone())), max_body_bytes: MAX_MCP_MESSAGE_BYTES, max_sessions: MAX_HTTP_SESSIONS }
+        provide { McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
+            let call = mcp_test_modern_tool_call("1", "solve_create", r#"{"card_id":"live-ui-card","goal":"Check live refresh","mode":"normal","scope":["src/budget.txt"]}"#)
+            let denied = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", call, "", "", "")?)?
+            assert denied.status == 401
+            assert ch.try_recv() is .Err(_)
+            let created = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", call, secret, "", "")?)?
+            assert created.status == 200
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(created.bytes())?)?)
+            assert ch.try_recv() is .Ok(.Refresh)
+            let snapshot = std.sync.Shared.with_mutex<McpHttpState, RoomUiSnapshot>(state) { mut inner => load_room_ui(mut inner.hub.store)? }
+            assert snapshot.cards.len() == 1
+            assert snapshot.cards[0].card.id == "live-ui-card"
+        }
+        }
+        let store = RoomStore.open(db_path)?
+        defer RoomStore.close(move store)
+        assert store.get_card("live-ui-card")? is .Some(_)
+    }
+}
+
+test "Evidence view toggles read-only commit diff with safe fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room_ui_diff_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_dir = create_sample_fixture_repo(tmp.path())?
+        let store = RoomStore.open(std.path.join(tmp.path(), "diff.db"))?
+        defer RoomStore.close(move store)
+        let state = new_orchestrator(repo_dir, "LOCAL DB", mut store)?
+        let _ = store.create_room("diff-room", "Diff", repo_dir)?
+        let _ = store.create_card(NewSolveCard {
+            id: "diff-card", room_id: "diff-room", goal: "Show changes", base_commit_oid: state.screen.commit_oid.clone(),
+        })?
+        state.snapshot = load_room_ui(mut store)?
+        state.tab = 1
+        assert handle_orchestrator_key(mut state, terminal.Event.Key { code: 'v', mods: 0, kind: terminal.KEY_PRESS }, mut store) == .Redraw
+        assert state.show_diff && state.diff_text.contains("Commit Diff")
+        let app = tui.TestApp.new<OrchestratorMsg>(120, 30)
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert app.contains("Commit Diff")
+        assert handle_orchestrator_key(mut state, terminal.Event.Key { code: 'v', mods: 0, kind: terminal.KEY_PRESS }, mut store) == .Redraw
+        assert !state.show_diff
+    }
+}
+
+test "long History and Evidence lists keep selection reachable" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room_ui_nav_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_dir = create_sample_fixture_repo(tmp.path())?
+        let store = RoomStore.open(std.path.join(tmp.path(), "nav.db"))?
+        defer RoomStore.close(move store)
+        let _ = store.create_room("nav-room", "Navigation", repo_dir)?
+        for i in 0..30u64 {
+            let _ = store.create_card(NewSolveCard {
+                id: "nav-$i", room_id: "nav-room", goal: "Navigation history $i",
+                base_commit_oid: "5555555555555555555555555555555555555555",
+            })?
+        }
+        let state = new_orchestrator(repo_dir, "LOCAL DB", mut store)?
+        for i in 0..30u64 {
+            state.screen.files.push(LoadedFile { path: "file-$i.blood", blob_oid: "a", lines: [], error: "" })
+        }
+        state.tab = 1
+        state.screen.selected_index = 25
+        let files = tui.TestApp.new<OrchestratorMsg>(120, 20)
+        let _ = files.draw { mut v => draw_orchestrator(state, mut v) }
+        assert files.contains("file-25")
+        state.tab = 2
+        let leases = tui.TestApp.new<OrchestratorMsg>(80, 10)
+        let _ = leases.draw { mut v => draw_orchestrator(state, mut v) }
+        assert leases.contains("Budget ledger")
+        state.tab = 3
+        state.search.set_text("Navigation")
+        let _ = update_orchestrator(mut state, .Search, mut store)
+        assert state.snapshot.history.len() == 30
+        for _i in 0..20u64 {
+            let _ = handle_orchestrator_key(mut state, terminal.Event.Key { code: 'j', mods: 0, kind: terminal.KEY_PRESS }, mut store)
+        }
+        assert state.history_selected == 20
+        let history = tui.TestApp.new<OrchestratorMsg>(120, 20)
+        let _ = history.draw { mut v => draw_orchestrator(state, mut v) }
+        assert history.contains(state.snapshot.history[20].card_id)
+        let _ = handle_orchestrator_key(mut state, terminal.Event.Key { code: 'k', mods: 0, kind: terminal.KEY_PRESS }, mut store)
+        assert state.history_selected == 19
+        // Live MCP Refresh MUST preserve active Tab 4 history results and clamp out-of-range selection
+        let _ = update_orchestrator(mut state, .Refresh, mut store)
+        assert state.snapshot.history.len() == 30
+        assert state.history_selected == 19
+        state.history_selected = 99
+        let _ = update_orchestrator(mut state, .Refresh, mut store)
+        assert state.snapshot.history.len() == 30
+        assert state.history_selected == 29
+    }
+}
+
+test "CLI sanitization retains lines and proxy pins localhost before bearer use" {
+    let safe = safe_cli_output("safe\n\x1b]2;bad\x07last\x1b[31m")
+    assert safe.contains("safe") && safe.contains("last") && !safe.contains("\x1b")
+    let url = validate_loopback_proxy_url("http://LOCALHOST:9001/mcp?x=1")?
+    assert pinned_loopback_proxy_url(url) == "http://127.0.0.1:9001/mcp?x=1"
+}
+
+test "live hub-tui blind approval and stale check synchronize McpHub in-memory cache" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let tmp = std.r#test.TempDir.with_prefix("room_ui_sync_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        set_repo_head(fx.repo_dir, fx.commit1_oid)?
+        let db_path = std.path.join(tmp.path(), "sync.db")
+        {
+        let state_mutex = open_mcp_http_state(db_path, fx.repo_dir)?
+        let state = std.sync.Shared.new_mutex<McpHttpState>(std.sync.Mutex.into_inner<McpHttpState>(move state_mutex))
+        defer close_live_state(move state)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let ch = std.sync.Channel.new<OrchestratorMsg>(16)
+        defer std.sync.Channel.release(ch)
+        let sink = std.sync.Channel.sink(ch)
+        defer release_live_sink(move sink)
+        let secret = "sync-regression-token"
+        let cfg = McpHttpConfig { bearer_token: .Some(std.Redacted.new<str>(secret.clone())), max_body_bytes: MAX_MCP_MESSAGE_BYTES, max_sessions: MAX_HTTP_SESSIONS }
+        provide { McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
+            let mk = mcp_test_modern_tool_call("1", "solve_create", r#"{"card_id":"blind-sync","goal":"Verify live cache sync","mode":"blind","scope":["src/budget.txt"]}"#)
+            let r_mk = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mk, secret, "", "")?)?
+            assert r_mk.status == 200
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(r_mk.bytes())?)?)
+
+            let p1 = mcp_test_modern_tool_call("2", "solve_plan", r#"{"card_id":"blind-sync","agent":"planner-a","hash":"plan-h1","edge_cases":"zero"}"#)
+            let r_p1 = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", p1, secret, "", "")?)?
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(r_p1.bytes())?)?)
+
+            let p2 = mcp_test_modern_tool_call("3", "solve_plan", r#"{"card_id":"blind-sync","agent":"planner-b","hash":"plan-h2","edge_cases":"overflow"}"#)
+            let r_p2 = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", p2, secret, "", "")?)?
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(r_p2.bytes())?)?)
+
+            // Approve blind plan through the exact `--hub-tui` update handler
+            let ui_state = std.sync.Shared.with_mutex<McpHttpState, OrchestratorState>(state) { mut server =>
+                new_orchestrator(fx.repo_dir, "HUB LIVE 127.0.0.1:8300 auth=bearer", mut server.hub.store)?
+            }
+            assert ui_state.snapshot.cards.len() == 1
+            assert ui_state.snapshot.cards[0].card.status == "plan_ready"
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                update_live_orchestrator(mut ui_state, .ApproveConfirm, mut server.hub)
+            }
+            assert ui_state.toast == "Plan approved"
+
+            // Connected MCP agent MUST immediately be able to solve_submit with plan-h1
+            let sub = mcp_test_modern_tool_call("4", "solve_submit", r#"{"card_id":"blind-sync","author":"dev-a","plan_hash":"plan-h1","summary":"Verified after TUI approval","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#)
+            let r_sub = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", sub, secret, "", "")?)?
+            assert r_sub.status == 200
+            let sub_val = mcp_test_result_val(jsonrpc.parse_response_bytes(r_sub.bytes())?)?
+            assert !mcp_test_is_tool_error(sub_val)
+
+            // Create a second accepted terminal card at commit 1 before shifting HEAD to commit 2
+            let mk_acc = mcp_test_modern_tool_call("5", "solve_create", r#"{"card_id":"accepted-card","goal":"Terminal immutability","mode":"normal","scope":["src/budget.txt"]}"#)
+            let r_acc1 = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mk_acc, secret, "", "")?)?
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(r_acc1.bytes())?)?)
+            let sub_acc = mcp_test_modern_tool_call("6", "solve_submit", r#"{"card_id":"accepted-card","author":"dev-a","summary":"Accepted submission","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#)
+            let r_acc2 = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", sub_acc, secret, "", "")?)?
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(r_acc2.bytes())?)?)
+            let rev_acc = mcp_test_modern_tool_call("7", "solve_review", r#"{"card_id":"accepted-card","reviewer":"rev-b","accept":true}"#)
+            let r_acc3 = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", rev_acc, secret, "", "")?)?
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(r_acc3.bytes())?)?)
+
+            // Insert a foreign-room card directly in SQLite; TUI actions MUST NOT inject it into hub.cards
+            std.sync.Shared.with_mutex<McpHttpState, ()>(state) { mut server =>
+                let _ = server.hub.store.create_room("foreign-room", "Foreign", "/other/repo")?
+                let _ = server.hub.store.create_card(NewSolveCard {
+                    id: "foreign-card", room_id: "foreign-room", goal: "Foreign room card",
+                    mode: "blind", status: "plan_ready", base_commit_oid: fx.commit1_oid.clone(),
+                })?
+                let foreign_snap = SolveCard {
+                    mode: .Blind, status: .PlanReady, scope: ["src/budget.txt"],
+                    plan_a_agent: "pa", plan_a_hash: "fh1", plan_b_agent: "pb", plan_b_hash: "fh2",
+                }
+                server.hub.store.upsert_card_state("foreign-card", std.json.encode(card_to_snapshot(foreign_snap)))?
+            }
+
+            // Shift repo HEAD to commit 2 (modifies src/budget.txt lines 9-12) and run CheckStale on blind-sync
+            set_repo_head(fx.repo_dir, fx.commit2_oid)?
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                update_live_orchestrator(mut ui_state, .Refresh, mut server.hub)
+            }
+            for idx in 0..ui_state.snapshot.cards.len() {
+                if ui_state.snapshot.cards[idx].card.id == "blind-sync" { ui_state.selected = idx }
+            }
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                update_live_orchestrator(mut ui_state, .CheckStale, mut server.hub)
+            }
+            assert ui_state.toast == "Stale"
+
+            let cached_stale = std.sync.Shared.with_mutex<McpHttpState, bool>(state) { mut server =>
+                if server.hub.cards.get_cloned_str("blind-sync") is .Some(c) {
+                    c.status == .StaleBlocked && c.revision_stale
+                } else {
+                    false
+                }
+            }
+            assert cached_stale
+
+            // CheckStale on terminal accepted-card MUST leave SQLite and McpHub.cards immutable at accepted
+            for idx in 0..ui_state.snapshot.cards.len() {
+                if ui_state.snapshot.cards[idx].card.id == "accepted-card" { ui_state.selected = idx }
+            }
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                update_live_orchestrator(mut ui_state, .CheckStale, mut server.hub)
+            }
+            assert ui_state.toast == "Terminal card status is immutable"
+            let accepted_intact = std.sync.Shared.with_mutex<McpHttpState, bool>(state) { mut server =>
+                let db_ok = match try server.hub.store.get_card("accepted-card") {
+                    .Ok(.Some(r)) => r.status == "accepted"
+                    _ => false
+                }
+                let mem_ok = match server.hub.cards.get_cloned_str("accepted-card") {
+                    .Some(c) => c.status == .Accepted && !c.revision_stale
+                    .None => false
+                }
+                db_ok && mem_ok
+            }
+            assert accepted_intact
+
+            // Foreign-room ApproveConfirm MUST NOT inject foreign-card into hub.cards
+            for idx in 0..ui_state.snapshot.cards.len() {
+                if ui_state.snapshot.cards[idx].card.id == "foreign-card" { ui_state.selected = idx }
+            }
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                update_live_orchestrator(mut ui_state, .ApproveConfirm, mut server.hub)
+            }
+            let foreign_isolated = std.sync.Shared.with_mutex<McpHttpState, bool>(state) { mut server =>
+                server.hub.cards.get_cloned_str("foreign-card") is .None
+            }
+            assert foreign_isolated
+        }
+        }
+        // Reopen database on Windows to prove LockFileEx released and state persisted cleanly
+        let reopened = RoomStore.open(db_path)?
+        defer RoomStore.close(move reopened)
+        let .Some(card_rec) = reopened.get_card("blind-sync")? else { assert false; return }
+        assert card_rec.status == "stale"
+        let .Some(raw_snap) = reopened.get_card_state("blind-sync")? else { assert false; return }
+        assert raw_snap.contains("\"stale\"")
+    }
+}
+
+test "card list window includes selected at max_rows and scroll clamps past EOF with diff highlight" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room_ui_bounds_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        let store = RoomStore.open(std.path.join(tmp.path(), "bounds.db"))?
+        defer RoomStore.close(move store)
+        let _ = store.create_room("bounds-room", "Bounds", fx.repo_dir)?
+        for i in 0..12u64 {
+            let _ = store.create_card(NewSolveCard {
+                id: "card-$i", room_id: "bounds-room", goal: "Card $i",
+                base_commit_oid: fx.commit1_oid.clone(),
+            })?
+        }
+        set_repo_head(fx.repo_dir, fx.commit2_oid)?
+        let state = new_orchestrator(fx.repo_dir, "LOCAL DB", mut store)?
+        // On height 10, draw_card_list uses max_rows = 5; selected == 5 must remain visible
+        state.tab = 0
+        state.selected = 5
+        let board_app = tui.TestApp.new<OrchestratorMsg>(100, 10)
+        let _ = board_app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert board_app.contains(state.snapshot.cards[5].card.id)
+
+        // Toggle diff view (commit1 -> commit2), mash 'd' past EOF, verify content still renders (no blank screen)
+        state.tab = 1
+        assert handle_orchestrator_key(mut state, terminal.Event.Key { code: 'v', mods: 0, kind: terminal.KEY_PRESS }, mut store) == .Redraw
+        assert state.show_diff
+        for _i in 0..30u64 {
+            let _ = handle_orchestrator_key(mut state, terminal.Event.Key { code: 'd', mods: 0, kind: terminal.KEY_PRESS }, mut store)
+        }
+        let diff_lines = std.text.lines(state.diff_text)
+        assert diff_lines.len() > 1
+        assert state.scroll <= diff_lines.len() - 1
+        let diff_app = tui.TestApp.new<OrchestratorMsg>(120, 24)
+        let _ = diff_app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert diff_app.contains("Commit diff") && diff_app.contains(" | ")
+        assert !diff_app.contains("\x1b")
+    }
+}

@@ -1,0 +1,71 @@
+namespace ai_room
+
+/// Render a source line with byte-accurate lexer spans; every fragment is terminal-sanitized.
+pub fn render_source_line(mut v: tui.View<OrchestratorMsg>, mut lexer: syntax.Lexer, line: str, number: u64) {
+    let spans: Vec<syntax.Span> = []
+    syntax.lex_line(mut lexer, line, mut spans)
+    v.rich(.{}) { mut v =>
+        v.span("$number | ", .{ dim: true })
+        for sp in spans {
+            if sp.end <= line.len() && sp.start <= sp.end {
+                let fragment: view str = line[sp.start..sp.end]
+                let safe = sanitize_terminal_label(fragment.to_owned())
+                let style = match sp.tone {
+                    .Keyword => tui.Style { bold: true }
+                    .Comment => tui.Style { dim: true }
+                    .Addition => tui.Style { bold: true }
+                    .Deletion => tui.Style { dim: true }
+                    .StringLit => tui.Style { italic: true }
+                    _ => tui.Style {}
+                }
+                v.span(safe, style)
+            }
+        }
+    }
+}
+
+/// Parse Markdown events without rendering raw HTML or control sequences to the terminal.
+pub fn render_summary(mut v: tui.View<OrchestratorMsg>, summary: str) {
+    md.parse_events(summary, .Gfm) { batch, _ =>
+        for block in batch.events {
+            match block {
+                .Heading { text, .. } => {
+                    let safe = safe_md_span(batch, text)
+                    v.text("$safe", .{ bold: true })
+                }
+                .Para { text, .. } => {
+                    let safe = safe_md_span(batch, text)
+                    v.text(safe, .{})
+                }
+                .Code { text, .. } => {
+                    let safe = safe_md_span(batch, text)
+                    v.text(safe, .{ dim: true })
+                }
+                .Item { .. } => v.text("-", .{ dim: true })
+                _ => ()
+            }
+        }
+    }
+}
+
+priv fn safe_md_span(batch: md.Batch, sp: md.Span) -> str {
+    let bytes = sp.slice(batch.text)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(bytes)
+    sanitize_terminal_label(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+pub fn syntax_language(path: str) -> str {
+    if path.ends_with(".blood") { return "blood" }
+    if path.ends_with(".rs") { return "rust" }
+    if path.ends_with(".py") { return "python" }
+    if path.ends_with(".ts") { return "typescript" }
+    if path.ends_with(".js") { return "javascript" }
+    if path.ends_with(".json") { return "json" }
+    if path.ends_with(".sql") { return "sql" }
+    if path.ends_with(".toml") { return "toml" }
+    if path.ends_with(".yml") || path.ends_with(".yaml") { return "yaml" }
+    if path.ends_with(".sh") { return "bash" }
+    if path.ends_with(".c") { return "c" }
+    "text"
+}

@@ -12,8 +12,8 @@ test "RoomStore disk persistence and migration idempotency survive close and reo
 
             assert store.path() == db_path
             let versions = store.schema_versions()?
-            assert versions.len() == 2
-            assert versions[0] == 1 && versions[1] == 2
+            assert versions.len() == 3
+            assert versions[0] == 1 && versions[1] == 2 && versions[2] == 3
 
             let room = store.create_room("room-1", "sample_repo", "/repo/sample")?
             assert room.id == "room-1"
@@ -84,8 +84,8 @@ test "RoomStore disk persistence and migration idempotency survive close and reo
             defer RoomStore.close(move store2)
 
             let versions2 = store2.schema_versions()?
-            assert versions2.len() == 2
-            assert versions2[0] == 1 && versions2[1] == 2
+            assert versions2.len() == 3
+            assert versions2[0] == 1 && versions2[1] == 2 && versions2[2] == 3
 
             let rooms = store2.list_rooms()?
             assert rooms.len() == 1

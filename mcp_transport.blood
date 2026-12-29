@@ -1,0 +1,903 @@
+namespace ai_room
+
+// Stage A3 MCP transports (100% pure Blood 0.0.25, zero `std.sys.Process`, zero `pkg/tls`):
+//   1. Loopback HTTP-MCP (`POST /mcp`, `DELETE /mcp`, `GET /health`) strictly on `127.0.0.1:<port>`
+//      with DNS-rebinding guards (`Host` + `Origin`), fail-closed constant-time `Bearer` auth via
+//      `std.Redacted<str>`, strict body limit (`<= 1 MiB`), bounded `std.SecureMap` session table,
+//      single-owner `std.sync.Mutex<McpHttpState>`, and deterministic `RoomStore.close` on
+//      `SIGINT`/`SIGTERM`.
+//   2. Direct `stdio` MCP runner (`pkg/mcp/stdio`) owning a single `McpHub` + `RoomStore`.
+//   3. Loopback `stdio -> HTTP` proxy (`--mcp-proxy`) validating strictly `http://127.0.0.1:<port>/...`
+//      or `http://localhost:<port>/...`, refusing `3xx` redirects (`ClientFetch` single-hop), and
+//      propagating `Mcp-Session-Id` without ever leaking `Authorization` to non-loopback hosts.
+
+pub const DEFAULT_MCP_HTTP_PORT: u16 = 8300
+pub const MAX_AUTH_TOKEN_BYTES: u64 = 4_096
+pub const MAX_HTTP_SESSIONS: u64 = 128
+priv const MAX_SESSION_ID_BYTES: u64 = 128
+priv const MAX_PROXY_URL_BYTES: u64 = 2_048
+priv const PROXY_READ_CHUNK_BYTES: u64 = 65_536
+
+priv const ROUTE_HEALTH: u32 = 1
+priv const ROUTE_MCP_POST: u32 = 2
+priv const ROUTE_MCP_DELETE: u32 = 3
+
+@derive(Eq, Show)
+pub enum ProxyUrlError {
+    EmptyOrTooLong
+    ForbiddenCharacters
+    InvalidUrl { detail: str }
+    InsecureOrDisallowedScheme { detail: str }
+    NonLoopbackHost { host: str }
+    InvalidPort
+}
+
+@derive(std.Json)
+priv struct HealthResponse {
+    pub status: str
+    pub transport: str
+    pub loopback_only: bool
+}
+
+@derive(std.Json)
+priv struct HttpErrorBody {
+    pub error: str
+    pub message: str
+}
+
+/// Configuration for `McpHttpApp` (all secret tokens wrapped in `std.Redacted<str>`).
+pub struct McpHttpConfig {
+    pub bearer_token: Option<std.Redacted<str>> = .None
+    pub max_body_bytes: u64 = MAX_MCP_MESSAGE_BYTES
+    pub max_sessions: u64 = MAX_HTTP_SESSIONS
+}
+
+/// Single-owner server state shared safely under `std.sync.Mutex<McpHttpState>`.
+pub linear struct McpHttpState {
+    priv hub: McpHub
+    priv sessions: std.SecureMap<str, mcp.Session>
+    priv session_order: std.VecDeque<str>
+}
+
+/// Constructs a single-owner `McpHttpState` wrapping `hub` with a keyed `std.SecureMap` session table.
+pub fn McpHttpState.new(move hub: McpHub, sip_key: std.crypto.SipKey) -> McpHttpState {
+    McpHttpState {
+        hub,
+        sessions: std.SecureMap.with_key<str, mcp.Session>(sip_key),
+        session_order: std.VecDeque.new<str>(),
+    }
+}
+
+/// Deterministically releases the underlying `McpHub` and closes its linear `RoomStore`.
+pub fn McpHttpState.close(move st: McpHttpState) needs { std.sys.Fs } {
+    match move st {
+        McpHttpState { hub, .. } => McpHub.close(move hub)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Security Validators (100% Trap-Free, Fail-Closed)
+// ---------------------------------------------------------------------------
+
+priv fn byte_at(bs: [u8], idx: u64) -> Option<u8> {
+    if idx < bs.len() { .Some(bs[idx]) } else { .None }
+}
+
+priv fn is_valid_token_bytes(bs: [u8]) -> bool {
+    if bs.is_empty() || bs.len() > MAX_AUTH_TOKEN_BYTES {
+        return false
+    }
+    for b in bs {
+        if b <= ' ' || b >= 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Reads optional `AI_ROOM_TOKEN` from `std.sys.Env`, wrapped in `std.Redacted<str>`.
+/// Fails closed if `AI_ROOM_TOKEN` is explicitly present in the environment but empty or invalid.
+pub fn read_env_bearer_token() -> Result<Option<std.Redacted<str>>, str> needs { std.sys.Env } {
+    match std.sys.Env.var("AI_ROOM_TOKEN") {
+        .None => .Ok(.None)
+        .Some(raw) => {
+            if !is_valid_token_bytes(raw) {
+                return .Err("AI_ROOM_TOKEN is set but empty, too long, or contains invalid characters")
+            }
+            .Ok(.Some(std.Redacted.new<str>(move raw)))
+        }
+    }
+}
+
+priv fn parse_valid_port_bytes(bs: [u8]) -> Option<u16> {
+    if bs.is_empty() || bs.len() > 5 {
+        return .None
+    }
+    let val: u64 = 0
+    for b in bs {
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        if val > 65_535 {
+            return .None
+        }
+    }
+    if val == 0 {
+        return .None
+    }
+    .Some(val.to_u16())
+}
+
+/// Checks whether a `Host` header value is strictly loopback (`127.0.0.1[:port]`,
+/// `localhost[:port]`, or `[::1][:port]`). Rejects DNS-rebinding lookalikes and `0.0.0.0`.
+pub fn is_loopback_host_header(host: str) -> bool {
+    let bs: [u8] = host
+    let n = bs.len()
+    if n == 0 || n > 64 {
+        return false
+    }
+    for b in bs {
+        if b <= ' ' || b >= 127u8 {
+            return false
+        }
+    }
+    if host.starts_with("[::1]") {
+        if n == 5 {
+            return true
+        }
+        if n > 6 && byte_at(bs, 5) == .Some(':') {
+            return parse_valid_port_bytes(bs[6..n]) is .Some(_)
+        }
+        return false
+    }
+
+    // Find first ':' (if present, split host and port; port validator rejects any second ':').
+    let colon_idx = n
+    for i in 0..n {
+        if byte_at(bs, i) == .Some(':') {
+            colon_idx = i
+            break
+        }
+    }
+    if colon_idx == 0 {
+        return false
+    }
+    let host_part: view str = host[0..colon_idx]
+    let host_ok = host_part == "127.0.0.1" || host_part.eq_ignore_ascii_case("localhost")
+    if !host_ok {
+        return false
+    }
+    if colon_idx == n {
+        return true
+    }
+    if colon_idx + 1 >= n {
+        return false
+    }
+    parse_valid_port_bytes(bs[(colon_idx + 1)..n]) is .Some(_)
+}
+
+/// Checks whether an `Origin` header value is strictly `http://<loopback-host[:port]>` (no TLS,
+/// no path/query, no `null`, no external domain).
+pub fn is_loopback_origin(origin: str) -> bool {
+    let bs: [u8] = origin
+    let n = bs.len()
+    if n < 8 || n > 80 {
+        return false
+    }
+    // Check ASCII prefix `http://` case-insensitively before slicing at byte 7.
+    let prefix: [u8; 7] = ['h', 't', 't', 'p', ':', '/', '/']
+    for i in 0..7u64 {
+        let .Some(b) = byte_at(bs, i) else { return false }
+        let expected = prefix[i]
+        let lower = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lower != expected {
+            return false
+        }
+    }
+    let authority: view str = origin[7..n]
+    is_loopback_host_header(authority.to_owned())
+}
+
+priv fn is_json_content_type(ct: str) -> bool {
+    let bs: [u8] = ct
+    let semi = bs.len()
+    for i in 0..bs.len() {
+        if byte_at(bs, i) == .Some(';') {
+            semi = i
+            break
+        }
+    }
+    let media: view str = ct[0..semi]
+    media.trim().eq_ignore_ascii_case("application/json")
+}
+
+priv fn is_valid_session_id(sid: str) -> bool {
+    let bs: [u8] = sid
+    if bs.is_empty() || bs.len() > MAX_SESSION_ID_BYTES {
+        return false
+    }
+    for b in bs {
+        if b <= ' ' || b >= 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_bearer_auth(req: http.Request, expected: Option<std.Redacted<str>>) -> bool {
+    match expected {
+        .None => true
+        .Some(secret) => {
+            let .Some(presented) = req.bearer() else { return false }
+            if presented.is_empty() || presented.len() > MAX_AUTH_TOKEN_BYTES {
+                return false
+            }
+            std.Redacted.eq_str(secret, presented)
+        }
+    }
+}
+
+/// Strictly validates a loopback proxy target URL:
+/// accepts ONLY `http://127.0.0.1[:port]/...` or `http://localhost[:port]/...`.
+/// Rejects `https://`, non-loopback hosts, DNS-rebinding suffixes (`127.0.0.1.evil.com`),
+/// `0.0.0.0`, fragments, backslashes, userinfo (`@`), and control bytes.
+pub fn validate_loopback_proxy_url(raw_url: str) -> http.Url fails { ProxyUrlError } {
+    let bs: [u8] = raw_url
+    let n = bs.len()
+    if n == 0 || n > MAX_PROXY_URL_BYTES {
+        fail ProxyUrlError.EmptyOrTooLong
+    }
+    for b in bs {
+        if b <= ' ' || b >= 127u8 || b == '#' || b == '\\' || b == '@' {
+            fail ProxyUrlError.ForbiddenCharacters
+        }
+    }
+    let parsed = try {
+        http.parse_url(raw_url)?
+    } catch {
+        http.BadUrl { url } => fail ProxyUrlError.InvalidUrl { detail: "invalid url: $url" }
+    }
+    if !(parsed.scheme is http.Scheme.Http) {
+        fail ProxyUrlError.InsecureOrDisallowedScheme { detail: "only cleartext loopback http:// URLs are permitted (https:// is disallowed)" }
+    }
+    let host_ok = parsed.host == "127.0.0.1" || parsed.host.eq_ignore_ascii_case("localhost")
+    if !host_ok {
+        fail ProxyUrlError.NonLoopbackHost { host: parsed.host.clone() }
+    }
+    if parsed.port == 0 {
+        fail ProxyUrlError.InvalidPort
+    }
+    parsed
+}
+
+// ---------------------------------------------------------------------------
+// HTTP-MCP Application Layer (`http.App`)
+// ---------------------------------------------------------------------------
+
+priv fn json_error_response(status: u16, code: str, message: str) -> http.Response {
+    http.Response.json(status, HttpErrorBody { error: code.clone(), message: message.clone() })
+}
+
+priv fn mint_session_id() -> Option<str> needs { std.sys.Random } {
+    let raw = match try std.sys.Random.bytes(16) {
+        .Ok(bs) => bs
+        .Err(_) => return .None
+    }
+    let hex = ""
+    std.enc.push_hex(mut hex, raw.view_of(), raw.len())
+    .Some(move hex)
+}
+
+priv fn evict_sessions_if_full(mut st: McpHttpState, max_sessions: u64) {
+    let cap = if max_sessions == 0 { 1 } else { max_sessions }
+    while st.sessions.len() >= cap {
+        match st.session_order.pop_front() {
+            .Some(oldest) => {
+                let _ = st.sessions.remove(oldest)
+            }
+            .None => {
+                st.sessions.clear()
+                break
+            }
+        }
+    }
+}
+
+priv fn build_mcp_frames_response(frames: Vec<mcp.Outbound>, sid_header: Option<str>) -> http.Response {
+    let resp = if frames.is_empty() {
+        http.Response.empty(202)
+    } else if frames.get_view(0) is .Some(first) {
+        let body: Vec<u8> = Vec.with_capacity(first.bytes.len())
+        body.push_bytes(first.bytes.view_of())
+        http.Response.bytes(200, move body).with_content_type("application/json")
+    } else {
+        http.Response.empty(202)
+    }
+    match sid_header {
+        .Some(sid) => resp.with_header("Mcp-Session-Id", sid)
+        .None => resp
+    }
+}
+
+priv fn handle_mcp_post_locked(
+    mut st: McpHttpState,
+    body: [u8],
+    req_sid: Option<str>,
+    config: McpHttpConfig,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match req_sid {
+        .Some(sid) => {
+            if !is_valid_session_id(sid) {
+                return json_error_response(400, "invalid_session_id", "malformed Mcp-Session-Id header")
+            }
+            let .Some(session) = st.sessions.remove(sid) else {
+                return json_error_response(404, "session_not_found", "unknown or expired Mcp-Session-Id")
+            }
+            let frames = st.hub.handle_message(mut session, body)
+            st.sessions.insert(sid.clone(), move session)
+            build_mcp_frames_response(frames, .Some(sid.clone()))
+        }
+        .None => {
+            let session = match try new_mcp_session(config.max_body_bytes) {
+                .Ok(s) => s
+                .Err(e) => return json_error_response(500, "session_init_failed", e.message)
+            }
+            let frames = st.hub.handle_message(mut session, body)
+            if session.phase() is .Initializing { .. } {
+                let .Some(new_sid) = mint_session_id() else {
+                    return json_error_response(500, "rng_failed", "failed to generate session identifier")
+                }
+                evict_sessions_if_full(mut st, config.max_sessions)
+                st.sessions.insert(new_sid.clone(), move session)
+                st.session_order.push_back(new_sid.clone())
+                build_mcp_frames_response(frames, .Some(new_sid))
+            } else {
+                build_mcp_frames_response(frames, .None)
+            }
+        }
+    }
+}
+
+priv fn remove_from_session_order(mut order: std.VecDeque<str>, target: str) {
+    let kept = std.VecDeque.new<str>()
+    while order.pop_front() is .Some(item) {
+        if item != target {
+            kept.push_back(move item)
+        }
+    }
+    order = move kept
+}
+
+priv fn handle_mcp_delete_locked(mut st: McpHttpState, req_sid: Option<str>) -> http.Response {
+    let .Some(sid) = req_sid else {
+        return json_error_response(400, "missing_session_id", "DELETE /mcp requires Mcp-Session-Id header")
+    }
+    if !is_valid_session_id(sid) {
+        return json_error_response(400, "invalid_session_id", "malformed Mcp-Session-Id header")
+    }
+    if st.sessions.remove(sid) is .Some(_) {
+        remove_from_session_order(mut st.session_order, sid)
+        http.Response.no_content()
+    } else {
+        json_error_response(404, "session_not_found", "unknown or expired Mcp-Session-Id")
+    }
+}
+
+priv fn close_mcp_http_mutex(move state: std.sync.Mutex<McpHttpState>) needs { std.sys.Fs } {
+    let inner = std.sync.Mutex.into_inner<McpHttpState>(move state)
+    McpHttpState.close(move inner)
+}
+
+/// Loopback-only HTTP-MCP `http.App` layer owning a single-owner `Mutex<McpHttpState>`.
+/// Deterministically closes `McpHub` and `RoomStore` when its `provide` scope exits.
+pub layer McpHttpApp(
+    move state: std.sync.Mutex<McpHttpState>,
+    config: McpHttpConfig,
+): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    defer close_mcp_http_mutex(move state)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", ROUTE_HEALTH, http.RoutePolicy { max_body: .Some(0) })?
+        b.add(.Post, "/mcp", ROUTE_MCP_POST, http.RoutePolicy { max_body: .Some(config.max_body_bytes) })?
+        b.add(.Delete, "/mcp", ROUTE_MCP_DELETE, http.RoutePolicy { max_body: .Some(0) })?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        // 1. DNS-rebinding guard first (even on unknown paths): Host MUST be loopback;
+        //    Origin (if present) MUST be loopback http://.
+        let .Some(host_hdr) = req.header("host") else {
+            return json_error_response(403, "forbidden_host", "missing Host header")
+        }
+        if !is_loopback_host_header(host_hdr) {
+            return json_error_response(403, "forbidden_host", "non-loopback Host header rejected")
+        }
+        if req.header("origin") is .Some(origin_hdr) {
+            if !is_loopback_origin(origin_hdr) {
+                return json_error_response(403, "forbidden_origin", "non-loopback Origin header rejected")
+            }
+        }
+
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+
+        if req.route_id == ROUTE_HEALTH {
+            return http.Response.json(200, HealthResponse {
+                status: "ok",
+                transport: "http-mcp",
+                loopback_only: true,
+            })
+        }
+
+        // 2. Fail-closed Bearer auth fence BEFORE reading body, parsing JSON, or touching SQLite.
+        if !check_bearer_auth(req, config.bearer_token) {
+            return json_error_response(401, "unauthorized", "valid Authorization: Bearer token required")
+                .with_header("WWW-Authenticate", "Bearer")
+        }
+
+        if req.route_id == ROUTE_MCP_DELETE {
+            let req_sid = req.header("mcp-session-id")
+            return std.sync.Mutex.with<McpHttpState, http.Response>(state) { mut st =>
+                handle_mcp_delete_locked(mut st, req_sid)
+            }
+        }
+
+        // 3. Enforce max body size (defense-in-depth alongside router max_body).
+        let body = req.body_bytes()
+        if body.len() > config.max_body_bytes {
+            return json_error_response(413, "payload_too_large", "request body exceeds maximum allowed size")
+        }
+
+        // 4. Enforce Content-Type: application/json.
+        let .Some(ct) = req.header("content-type") else {
+            return json_error_response(415, "unsupported_media_type", "Content-Type: application/json is required")
+        }
+        if !is_json_content_type(ct) {
+            return json_error_response(415, "unsupported_media_type", "Content-Type must be application/json")
+        }
+
+        // 5. Serialize access to the single-owner RoomStore & McpHub under Mutex.
+        let req_sid = req.header("mcp-session-id")
+        std.sync.Mutex.with<McpHttpState, http.Response>(state) { mut st =>
+            handle_mcp_post_locked(mut st, body, req_sid, config)
+        }
+    }
+}
+
+pub layer McpHttpLiveApp(
+    move state: std.sync.Shared<std.sync.Mutex<McpHttpState>>,
+    config: McpHttpConfig,
+    move sink: std.sync.Sink<OrchestratorMsg>,
+    waker: terminal.Waker,
+): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, terminal.TermWakeSys } {
+
+    defer release_live_shared(move state)
+    defer release_live_sink(move sink)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", ROUTE_HEALTH, http.RoutePolicy { max_body: .Some(0) })?
+        b.add(.Post, "/mcp", ROUTE_MCP_POST, http.RoutePolicy { max_body: .Some(config.max_body_bytes) })?
+        b.add(.Delete, "/mcp", ROUTE_MCP_DELETE, http.RoutePolicy { max_body: .Some(0) })?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        // 1. DNS-rebinding guard first (even on unknown paths): Host MUST be loopback;
+        //    Origin (if present) MUST be loopback http://.
+        let .Some(host_hdr) = req.header("host") else {
+            return json_error_response(403, "forbidden_host", "missing Host header")
+        }
+        if !is_loopback_host_header(host_hdr) {
+            return json_error_response(403, "forbidden_host", "non-loopback Host header rejected")
+        }
+        if req.header("origin") is .Some(origin_hdr) {
+            if !is_loopback_origin(origin_hdr) {
+                return json_error_response(403, "forbidden_origin", "non-loopback Origin header rejected")
+            }
+        }
+
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+
+        if req.route_id == ROUTE_HEALTH {
+            return http.Response.json(200, HealthResponse {
+                status: "ok",
+                transport: "http-mcp",
+                loopback_only: true,
+            })
+        }
+
+        // 2. Fail-closed Bearer auth fence BEFORE reading body, parsing JSON, or touching SQLite.
+        if !check_bearer_auth(req, config.bearer_token) {
+            return json_error_response(401, "unauthorized", "valid Authorization: Bearer token required")
+                .with_header("WWW-Authenticate", "Bearer")
+        }
+
+        if req.route_id == ROUTE_MCP_DELETE {
+            let req_sid = req.header("mcp-session-id")
+            return std.sync.Shared.with_mutex<McpHttpState, http.Response>(state) { mut st =>
+                handle_mcp_delete_locked(mut st, req_sid)
+            }
+        }
+
+        // 3. Enforce max body size (defense-in-depth alongside router max_body).
+        let body = req.body_bytes()
+        if body.len() > config.max_body_bytes {
+            return json_error_response(413, "payload_too_large", "request body exceeds maximum allowed size")
+        }
+
+        // 4. Enforce Content-Type: application/json.
+        let .Some(ct) = req.header("content-type") else {
+            return json_error_response(415, "unsupported_media_type", "Content-Type: application/json is required")
+        }
+        if !is_json_content_type(ct) {
+            return json_error_response(415, "unsupported_media_type", "Content-Type must be application/json")
+        }
+
+        // 5. Serialize access to the single-owner RoomStore & McpHub under Mutex.
+        let req_sid = req.header("mcp-session-id")
+        let response = std.sync.Shared.with_mutex<McpHttpState, http.Response>(state) { mut st =>
+            handle_mcp_post_locked(mut st, body, req_sid, config)
+        }
+        let _ = std.sync.Sink.try_send(sink, OrchestratorMsg.Refresh)
+        let _ = waker.wake()
+        response
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Server Runners (HTTP Loopback, Direct Stdio, Loopback Proxy)
+// ---------------------------------------------------------------------------
+
+/// Opens a single-owner `Mutex<McpHttpState>` for `McpHttpApp`.
+pub fn open_mcp_http_state(
+    db_path: str,
+    repo_path: str,
+) -> std.sync.Mutex<McpHttpState> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { McpHubError } {
+    let sip_key = try {
+        std.crypto.SipKey.random()?
+    } catch {
+        e => fail McpHubError.Random(e)
+    }
+    let hub = McpHub.open(db_path, repo_path)?
+    let http_state = McpHttpState.new(move hub, sip_key)
+    std.sync.Mutex.new<McpHttpState>(move http_state)
+}
+
+/// Binds strictly on `127.0.0.1:<port>` (including ephemeral port `0`), registers `SIGINT`/`SIGTERM`,
+/// and serves the provided `http.App` until graceful signal shutdown.
+pub fn serve_mcp_http_loopback(
+    port: u16,
+    has_auth: bool,
+) -> u8 needs {
+    http.App,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+} {
+    let listener = try {
+        http.listen(port)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("mcp-http bind 127.0.0.1:$port failed: $e")
+            return 1
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let bound_port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("mcp-http local_port failed: $e")
+            return 1
+        }
+    }
+
+    let signals = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("mcp-http signal watcher failed: $e")
+            return 1
+        }
+    }
+    defer { std.sys.Signals.close(move signals) ?? () }
+
+    let auth_label = if has_auth { "bearer" } else { "none" }
+    std.sys.Stdio.eprintln("ai_room mcp-http listening on http://127.0.0.1:$bound_port/mcp (auth=$auth_label)")
+
+    let serve_opts = http.ServeOptions {
+        addr: http.LOOPBACK,
+        config: http.Config { max_body: MAX_MCP_MESSAGE_BYTES },
+        drain_ms: 5_000,
+    }
+    try {
+        http.serve_on_signals(
+            listener,
+            signals,
+            serve_opts,
+            |_ms: u64| -> http.TickAction { http.TickAction.Continue },
+        )?
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("mcp-http serve failed: $path: $kind")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("mcp-http route error: $e")
+            1
+        }
+    }
+}
+
+/// Runs the direct single-agent `stdio` MCP server over `pkg/mcp/stdio`, deterministically
+/// closing `RoomStore` on EOF, broken pipe, or error.
+pub fn run_mcp_stdio_server(
+    db_path: str,
+    repo_path: str,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let hub = try {
+        McpHub.open(db_path, repo_path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("mcp-stdio open failed: $e")
+            return 1
+        }
+    }
+    defer McpHub.close(move hub)
+
+    let session = try {
+        new_mcp_session(MAX_MCP_MESSAGE_BYTES)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("mcp-stdio session init failed: $e")
+            return 1
+        }
+    }
+    let runner = mcp.stdio.Runner.new()
+
+    try {
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => hub.dispatch_tool_call(mut session, call)
+                .ListResources(req) => {
+                    let _ = session.reply_error(req.id, jsonrpc.RpcError.method_not_found_name("resources/list"))
+                }
+                .ReadResource(req) => {
+                    let _ = session.reply_error(req.id, jsonrpc.RpcError.method_not_found_name("resources/read"))
+                }
+                .ListPrompts(req) => {
+                    let _ = session.reply_error(req.id, jsonrpc.RpcError.method_not_found_name("prompts/list"))
+                }
+                .GetPrompt(req) => {
+                    let _ = session.reply_error(req.id, jsonrpc.RpcError.method_not_found_name("prompts/get"))
+                }
+                .Initialized { .. } | .Cancelled { .. } | .LogLevelChanged { .. } => ()
+            }
+            if !runner.flush(mut session)? {
+                break
+            }
+        }
+        0
+    } catch {
+        mcp.stdio.Error { message, .. } => {
+            std.sys.Stdio.eprintln("mcp-stdio transport error: $message")
+            1
+        }
+    }
+}
+
+priv fn proxy_forward_line(
+    raw_url: str,
+    line: [u8],
+    bearer_token: Option<std.Redacted<str>>,
+    mut session_id: Option<str>,
+) -> Result<bool, str> needs { std.sys.Stdio, http.Client } {
+    let payload: Vec<u8> = Vec.with_capacity(line.len())
+    payload.push_bytes(line)
+    let req = try {
+        let base = http.ClientRequest.post(raw_url)
+            .with_header("Content-Type", "application/json")?
+            .with_header("Accept", "application/json")?
+            .with_bytes_body(move payload)
+            .with_max_response_bytes(MAX_MCP_MESSAGE_BYTES)
+            .with_timeout(http.ClientTimeout {
+                connect_ms: 5_000,
+                headers_ms: 30_000,
+                total_ms: 60_000,
+                idle_ms: 30_000,
+            })
+        let with_sid = match session_id {
+            .Some(sid) => base.with_header("Mcp-Session-Id", sid)?
+            .None => base
+        }
+        match bearer_token {
+            .Some(secret) => {
+                let tok = std.Redacted.expose(secret).to_owned()
+                defer std.text.zeroize(mut tok)
+                with_sid.with_bearer(tok)?
+            }
+            .None => with_sid
+        }
+    } catch {
+        e => return .Err("mcp-proxy request build failed: $e")
+    }
+
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        http.ClientError.Request { kind, .. } => return .Err("mcp-proxy request failed: $kind")
+        http.ClientError.Response { status, kind, .. } => return .Err("mcp-proxy response error ($status): $kind")
+    }
+
+    if resp.status >= 300 && resp.status < 400 {
+        return .Err("mcp-proxy refused HTTP redirect (${resp.status}); redirects are forbidden")
+    }
+    if resp.header("mcp-session-id") is .Some(sid) && is_valid_session_id(sid) {
+        session_id = .Some(move sid)
+    }
+    if resp.status == 202 || resp.status == 204 {
+        return .Ok(true)
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return .Err("mcp-proxy upstream HTTP error: status ${resp.status}")
+    }
+
+    let body = resp.bytes()
+    let end = body.len()
+    if end > 0 && byte_at(body, end - 1) == .Some('\n') {
+        end -= 1
+    }
+    if end > 0 && byte_at(body, end - 1) == .Some('\r') {
+        end -= 1
+    }
+    if end == 0 {
+        return .Ok(true)
+    }
+    let slice = body[0..end]
+    if std.bytes.find_byte2(slice, 0, slice.len(), '\r', '\n') < slice.len() {
+        return .Err("mcp-proxy upstream response contained embedded newline")
+    }
+    let out = std.bytes.Bytes.with_capacity(slice.len() + 1)
+    out.push_bytes(slice)
+    out.push_byte('\n')
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(out.view_of())?
+        .Ok(true)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .BrokenPipe {
+                .Ok(false)
+            } else {
+                .Err("mcp-proxy stdout write failed: $kind")
+            }
+        }
+    }
+}
+
+priv fn run_mcp_proxy_with_client(
+    raw_url: str,
+    bearer_token: Option<std.Redacted<str>>,
+) -> u8 needs { std.sys.Stdio, http.Client } {
+    if (try validate_loopback_proxy_url(raw_url)) is .Err(e) {
+        std.sys.Stdio.eprintln("mcp-proxy invalid loopback URL: $e")
+        return 2
+    }
+    let framer = try {
+        mcp.LineFramer.new(MAX_MCP_MESSAGE_BYTES)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("mcp-proxy framer init failed: $e")
+            return 1
+        }
+    }
+    let read_buf = std.bytes.Bytes.new()
+    let read_pos: u64 = 0
+    let line_buf = std.bytes.Bytes.new()
+    let session_id: Option<str> = .None
+
+    loop {
+        if read_pos < read_buf.len() {
+            let step = framer.feed(read_buf.view_range(read_pos, read_buf.len()), mut line_buf)
+            match step {
+                .Line(consumed) => {
+                    read_pos += consumed
+                    if read_pos >= read_buf.len() {
+                        read_buf.clear()
+                        read_pos = 0
+                    }
+                    match proxy_forward_line(raw_url, line_buf.view_of(), bearer_token, mut session_id) {
+                        .Ok(true) => continue
+                        .Ok(false) => return 0
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln(msg)
+                            return 1
+                        }
+                    }
+                }
+                .TooLong(consumed) => {
+                    read_pos += consumed
+                    if read_pos >= read_buf.len() {
+                        read_buf.clear()
+                        read_pos = 0
+                    }
+                    std.sys.Stdio.eprintln("mcp-proxy rejected oversized stdin line (> $MAX_MCP_MESSAGE_BYTES bytes)")
+                    return 1
+                }
+                .NeedMore => {
+                    read_buf.clear()
+                    read_pos = 0
+                }
+            }
+        }
+        read_buf.clear()
+        read_pos = 0
+        let n = try {
+            std.sys.Stdio.read_in_max(mut read_buf, PROXY_READ_CHUNK_BYTES)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("mcp-proxy stdin read failed: $e")
+                return 1
+            }
+        }
+        if n == 0 {
+            match framer.finish_into(mut line_buf) {
+                .Line => {
+                    match proxy_forward_line(raw_url, line_buf.view_of(), bearer_token, mut session_id) {
+                        .Ok(_) => return 0
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln(msg)
+                            return 1
+                        }
+                    }
+                }
+                .TooLong => {
+                    std.sys.Stdio.eprintln("mcp-proxy rejected oversized trailing stdin line")
+                    return 1
+                }
+                .Empty => return 0
+            }
+        }
+    }
+}
+
+priv fn pinned_loopback_proxy_url(parsed: http.Url) -> str {
+    "http://127.0.0.1:${parsed.port}${parsed.target}"
+}
+
+/// Runs the loopback `stdio -> HTTP` MCP proxy against `raw_url` (single-hop `ClientFetch`,
+/// zero redirect following, optional `Authorization: Bearer` token).
+pub fn run_mcp_proxy(
+    raw_url: str,
+    bearer_token: Option<std.Redacted<str>>,
+) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+} {
+    let parsed = try { validate_loopback_proxy_url(raw_url)? }
+    catch { e => { std.sys.Stdio.eprintln("mcp-proxy invalid loopback URL: $e"); return 2 } }
+    // Never resolve localhost after validating it: pin the actual TCP destination to IPv4 loopback.
+    let pinned_url = pinned_loopback_proxy_url(parsed)
+    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+        run_mcp_proxy_with_client(pinned_url, bearer_token)
+    }
+}
+
+priv fn release_live_shared(move state: std.sync.Shared<std.sync.Mutex<McpHttpState>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with<McpHttpState>(move state) { move inner => McpHttpState.close(move inner) }
+}
+
+priv fn release_live_sink(move sink: std.sync.Sink<OrchestratorMsg>) {
+    std.sync.Sink.release<OrchestratorMsg>(move sink)
+}
