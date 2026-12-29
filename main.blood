@@ -1,7 +1,7 @@
 namespace ai_room
 
 priv fn usage_text() -> str {
-    "Usage:\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --sim-seed <SEED> [--steps <N>]\n  ai_room --symbol-check <repo_path> <base_rev> <head_rev> <rel_path> <start_line> <end_line> [quote]\n  ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]\n  ai_room --mcp-stdio <db_path> <repo_path>\n  ai_room --mcp-proxy <loopback_url>\n  ai_room --mcp-config [--port <PORT>] [--url <loopback_url>]\n  ai_room --call <loopback_url> <tool_name> [json_args]\n  ai_room --tui <repo_path> [--db <db_path>]\n  ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]\n  ai_room --help\n"
+    "Usage:\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --sim-seed <SEED> [--steps <N>]\n  ai_room --symbol-check <repo_path> <base_rev> <head_rev> <rel_path> <start_line> <end_line> [quote]\n  ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]\n  ai_room --web <db_path> <repo_path> [--port <PORT>]\n  ai_room --mcp-stdio <db_path> <repo_path>\n  ai_room --mcp-proxy <loopback_url>\n  ai_room --mcp-config [--port <PORT>] [--url <loopback_url>]\n  ai_room --call <loopback_url> <tool_name> [json_args | - | --stdin | --file <json_path>]\n  ai_room --tui <repo_path> [--db <db_path>]\n  ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]\n  ai_room --help\n"
 }
 
 priv fn print_usage() -> u8 needs { std.sys.Stdio } {
@@ -686,6 +686,126 @@ priv fn run_symbol_check(req: SemanticCitationRequest) -> u8 needs { std.sys.Fs,
     }
 }
 
+priv fn strip_utf8_bom_and_validate_call_json(
+    raw: [u8],
+    max_bytes: u64,
+    source: str,
+) -> Result<str, str> {
+    if raw.len() > max_bytes {
+        return .Err("$source exceeds maximum size ($max_bytes bytes)")
+    }
+    let slice: [u8] = if raw.len() >= 3 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 {
+        raw[3..raw.len()]
+    } else {
+        raw
+    }
+    let text = try {
+        std.bytes.to_str(slice)?
+    } catch {
+        e => return .Err("$source is not valid UTF-8: $e")
+    }
+    if text.trim().is_empty() {
+        return .Err("$source is empty; expected a JSON object")
+    }
+    if contains_nul(text) {
+        return .Err("$source contains forbidden NUL byte")
+    }
+    .Ok(text)
+}
+
+priv fn read_call_args_from_stdin(max_bytes: u64) -> Result<str, str> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if buf.len() >= max_bytes {
+            let probe = std.bytes.Bytes.with_capacity(1)
+            let extra = try {
+                std.sys.Stdio.read_in_max(mut probe, 1)?
+            } catch {
+                e => return .Err("failed to read --call stdin: $e")
+            }
+            if extra > 0 || probe.len() > 0 {
+                return .Err("--call stdin exceeds maximum size ($max_bytes bytes)")
+            }
+            break
+        }
+        let rem = max_bytes - buf.len()
+        let chunk: u64 = if rem < 65_536 { rem } else { 65_536 }
+        let n = try {
+            std.sys.Stdio.read_in_max(mut buf, chunk)?
+        } catch {
+            e => return .Err("failed to read --call stdin: $e")
+        }
+        if n == 0 {
+            break
+        }
+    }
+    strip_utf8_bom_and_validate_call_json(buf.view_of(), max_bytes, "--call stdin")
+}
+
+priv fn read_call_args_from_file(path: str, max_bytes: u64) -> Result<str, str> needs { std.sys.Fs } {
+    if path.trim().is_empty() || contains_nul(path) {
+        return .Err("--file path must be non-empty without NUL bytes")
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, max_bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err("cannot read --file '$path' (regular file <= $max_bytes bytes required): $kind")
+        }
+    }
+    strip_utf8_bom_and_validate_call_json(bytes.view_of(), max_bytes, "--call file")
+}
+
+priv struct McpHttpCliArgs {
+    pub db_path: str
+    pub repo_path: str
+    pub port: u16
+}
+
+priv fn parse_mcp_http_cli_args(
+    cmd: str,
+    args: Vec<str>,
+) -> Option<McpHttpCliArgs> needs { std.sys.Stdio } {
+    let .Some(db_path) = args.get_view(1) else {
+        std.sys.Stdio.eprintln("missing <db_path> <repo_path> for $cmd")
+        return .None
+    }
+    let .Some(repo_path) = args.get_view(2) else {
+        std.sys.Stdio.eprintln("missing <repo_path> for $cmd")
+        return .None
+    }
+    let port: u16 = DEFAULT_MCP_HTTP_PORT
+    if args.len() == 5 {
+        let .Some(flag) = args.get_view(3) else { return .None }
+        let .Some(port_str) = args.get_view(4) else { return .None }
+        if flag != "--port" {
+            std.sys.Stdio.eprintln(safe_cli_output("unknown option for $cmd: $flag"))
+            return .None
+        }
+        let parsed_u64 = try {
+            std.num.parse_u64(port_str)?
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln(safe_cli_output("invalid port for $cmd: $port_str"))
+                return .None
+            }
+        }
+        if parsed_u64 > 65_535 {
+            std.sys.Stdio.eprintln(safe_cli_output("port out of range (0..=65535): $port_str"))
+            return .None
+        }
+        port = parsed_u64.to_u16()
+    } else if args.len() != 3 {
+        std.sys.Stdio.eprintln("usage: ai_room $cmd <db_path> <repo_path> [--port <PORT>]")
+        return .None
+    }
+    .Some(McpHttpCliArgs {
+        db_path: db_path.to_owned(),
+        repo_path: repo_path.to_owned(),
+        port,
+    })
+}
+
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
@@ -853,40 +973,8 @@ pub fn main() -> u8 {
             }
             return run_status(db_path)
         }
-        if cmd == "--mcp-http" {
-            let .Some(db_path) = args.get_view(1) else {
-                std.sys.Stdio.eprintln("missing <db_path> <repo_path> for --mcp-http")
-                return 2
-            }
-            let .Some(repo_path) = args.get_view(2) else {
-                std.sys.Stdio.eprintln("missing <repo_path> for --mcp-http")
-                return 2
-            }
-            let port: u16 = DEFAULT_MCP_HTTP_PORT
-            if args.len() == 5 {
-                let .Some(flag) = args.get_view(3) else { return 2 }
-                let .Some(port_str) = args.get_view(4) else { return 2 }
-                if flag != "--port" {
-                    std.sys.Stdio.eprintln(safe_cli_output("unknown option for --mcp-http: $flag"))
-                    return 2
-                }
-                let parsed_u64 = try {
-                    std.num.parse_u64(port_str)?
-                } catch {
-                    _ => {
-                        std.sys.Stdio.eprintln(safe_cli_output("invalid port for --mcp-http: $port_str"))
-                        return 2
-                    }
-                }
-                if parsed_u64 > 65_535 {
-                    std.sys.Stdio.eprintln(safe_cli_output("port out of range (0..=65535): $port_str"))
-                    return 2
-                }
-                port = parsed_u64.to_u16()
-            } else if args.len() != 3 {
-                std.sys.Stdio.eprintln("usage: ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]")
-                return 2
-            }
+        if cmd == "--mcp-http" || cmd == "--web" {
+            let .Some(parsed) = parse_mcp_http_cli_args(cmd, args) else { return 2 }
             let token = match read_env_bearer_token() {
                 .Ok(t) => t
                 .Err(msg) => {
@@ -896,7 +984,7 @@ pub fn main() -> u8 {
             }
             let has_auth = token is .Some(_)
             let state = try {
-                open_mcp_http_state(db_path.to_owned(), repo_path.to_owned())?
+                open_mcp_http_state(parsed.db_path, parsed.repo_path)?
             } catch {
                 e => {
                     std.sys.Stdio.eprintln(safe_cli_output("mcp-http open failed: $e"))
@@ -908,8 +996,15 @@ pub fn main() -> u8 {
                 max_body_bytes: MAX_MCP_MESSAGE_BYTES,
                 max_sessions: MAX_HTTP_SESSIONS,
             }
+            if cmd == "--web" {
+                if parsed.port > 0 {
+                    std.sys.Stdio.eprintln("Web UI: http://127.0.0.1:${parsed.port}/")
+                } else {
+                    std.sys.Stdio.eprintln("Web UI: http://127.0.0.1:<ephemeral>/ (see listening port below)")
+                }
+            }
             return provide { McpHttpApp(move state, cfg) } {
-                serve_mcp_http_loopback(port, has_auth)
+                serve_mcp_http_loopback(parsed.port, has_auth)
             }
         }
         if cmd == "--mcp-stdio" {
@@ -982,23 +1077,29 @@ pub fn main() -> u8 {
         }
         if cmd == "--call" {
             let .Some(url) = args.get_view(1) else {
-                std.sys.Stdio.eprintln("missing <loopback_url> <tool_name> [json_args] for --call")
+                std.sys.Stdio.eprintln("missing <loopback_url> <tool_name> [json_args | - | --stdin | --file <json_path>] for --call")
                 return 2
             }
             let .Some(tool_name) = args.get_view(2) else {
-                std.sys.Stdio.eprintln("missing <tool_name> [json_args] for --call")
+                std.sys.Stdio.eprintln("missing <tool_name> [json_args | - | --stdin | --file <json_path>] for --call")
                 return 2
             }
-            if args.len() > 4 {
-                std.sys.Stdio.eprintln("usage: ai_room --call <loopback_url> <tool_name> [json_args]")
+            let call_usage = "usage: ai_room --call <loopback_url> <tool_name> [json_args | - | --stdin | --file <json_path>]"
+            if args.len() > 5 {
+                std.sys.Stdio.eprintln(call_usage)
+                return 2
+            }
+            if args.len() == 4 && args[3] == "--file" {
+                std.sys.Stdio.eprintln("missing <json_path> after --file")
+                std.sys.Stdio.eprintln(call_usage)
+                return 2
+            }
+            if args.len() == 5 && args[3] != "--file" {
+                std.sys.Stdio.eprintln(call_usage)
                 return 2
             }
             let url_owned = url.to_owned()
             let tool_owned = tool_name.to_owned()
-            let args_owned = match args.get_view(3) {
-                .Some(raw) => raw.to_owned()
-                .None => "{}"
-            }
             if (try validate_loopback_proxy_url(url_owned)) is .Err(e) {
                 std.sys.Stdio.eprintln(safe_cli_output("mcp-call rejected URL: $e"))
                 return 2
@@ -1009,6 +1110,27 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln(safe_cli_output("mcp-call config error: $msg"))
                     return 2
                 }
+            }
+            let args_owned = if args.len() == 3 {
+                "{}"
+            } else if args.len() == 5 {
+                match read_call_args_from_file(args[4], MAX_MCP_MESSAGE_BYTES) {
+                    .Ok(s) => s
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln(safe_cli_output("mcp-call args error: $msg"))
+                        return 2
+                    }
+                }
+            } else if args[3] == "-" || args[3] == "--stdin" {
+                match read_call_args_from_stdin(MAX_MCP_MESSAGE_BYTES) {
+                    .Ok(s) => s
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln(safe_cli_output("mcp-call args error: $msg"))
+                        return 2
+                    }
+                }
+            } else {
+                args[3].clone()
             }
             return run_mcp_call(url_owned, tool_owned, args_owned, token)
         }

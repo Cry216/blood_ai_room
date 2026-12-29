@@ -1755,6 +1755,24 @@ pub fn sanitize_fts5_query(raw: str) -> Option<str> {
     }
 }
 
+priv fn decode_history_hits(rows: [Vec<bsqlite.OwnedVal>], op: str) -> Vec<HistoryHit> fails { StoreError } {
+    let out: Vec<HistoryHit> = Vec.with_capacity(rows.len())
+    for row in rows {
+        out.push(HistoryHit {
+            room_id: cell_str(row.view_of(), 0, op)?,
+            card_id: cell_str(row.view_of(), 1, op)?,
+            revision_id: cell_opt_i64(row.view_of(), 2, op)?,
+            goal: cell_str(row.view_of(), 3, op)?,
+            summary: cell_str(row.view_of(), 4, op)?,
+            citation_paths: cell_str(row.view_of(), 5, op)?,
+            citation_quotes: cell_str(row.view_of(), 6, op)?,
+            created_at_ns: cell_i64(row.view_of(), 7, op)?,
+            rank_score: cell_f64(row.view_of(), 8, op)?,
+        })
+    }
+    out
+}
+
 /// Searches `decisions_fts` across solve goals, revision summaries, citation paths, and quotes.
 pub fn RoomStore.search_history(
     mut store: RoomStore,
@@ -1774,21 +1792,35 @@ pub fn RoomStore.search_history(
         [bsqlite.OwnedVal.text(safe_q), bsqlite.OwnedVal.Int(bounded_limit.to_i64())],
         "search_history",
     )?
-    let out: Vec<HistoryHit> = Vec.with_capacity(rows.len())
-    for row in rows {
-        out.push(HistoryHit {
-            room_id: cell_str(row.view_of(), 0, "search_history")?,
-            card_id: cell_str(row.view_of(), 1, "search_history")?,
-            revision_id: cell_opt_i64(row.view_of(), 2, "search_history")?,
-            goal: cell_str(row.view_of(), 3, "search_history")?,
-            summary: cell_str(row.view_of(), 4, "search_history")?,
-            citation_paths: cell_str(row.view_of(), 5, "search_history")?,
-            citation_quotes: cell_str(row.view_of(), 6, "search_history")?,
-            created_at_ns: cell_i64(row.view_of(), 7, "search_history")?,
-            rank_score: cell_f64(row.view_of(), 8, "search_history")?,
-        })
+    decode_history_hits(rows.view_of(), "search_history")?
+}
+
+/// Searches `decisions_fts` scoped strictly to `room_id` in SQL so foreign-room records
+/// can never starve or truncate active-room results.
+pub fn RoomStore.search_history_for_room(
+    mut store: RoomStore,
+    room_id: str,
+    query: str,
+    limit: u64,
+) -> Vec<HistoryHit> needs { std.sys.Fs } fails { StoreError } {
+    if limit == 0 || room_id.trim().is_empty() || has_nul_byte(room_id) {
+        return []
     }
-    out
+    let .Some(safe_q) = sanitize_fts5_query(query) else {
+        return []
+    }
+    let bounded_limit = if limit > MAX_HISTORY_LIMIT { MAX_HISTORY_LIMIT } else { limit }
+    let rows = query_rows(
+        mut store.db,
+        "SELECT d.room_id, d.card_id, d.revision_id, d.goal, d.summary, d.citation_paths, d.citation_quotes, d.created_at_ns, bm25(decisions_fts) FROM decisions_fts JOIN decisions_index d ON d.id = decisions_fts.rowid WHERE decisions_fts MATCH ?1 AND d.room_id = ?2 ORDER BY bm25(decisions_fts) ASC, d.created_at_ns DESC, d.id DESC LIMIT ?3",
+        [
+            bsqlite.OwnedVal.text(safe_q),
+            bsqlite.OwnedVal.text(room_id),
+            bsqlite.OwnedVal.Int(bounded_limit.to_i64()),
+        ],
+        "search_history_for_room",
+    )?
+    decode_history_hits(rows.view_of(), "search_history_for_room")?
 }
 
 // ---------------------------------------------------------------------------

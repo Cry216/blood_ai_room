@@ -768,3 +768,738 @@ test "TUI focus dispatch: n composer creates card with Enter on non-empty room a
         }
     }
 }
+
+priv fn find_button_center(app: tui.TestApp<OrchestratorMsg>, needle: str) -> Option<(u16, u16)> {
+    let d = app.rt.view.decl
+    let l = app.rt.laid
+    let n = if d.len() < l.rect.len() { d.len() } else { l.rect.len() }
+    for i in 0..n {
+        if !(d.kind[i] is tui.engine.NodeKind.Button) {
+            continue
+        }
+        let off = d.text_off[i].to_u64()
+        let len = d.text_len[i].to_u64()
+        if off + len <= d.text.len() {
+            let lbl: view str = d.text[off..(off + len)]
+            if lbl.contains(needle) {
+                let r = l.rect[i]
+                if r.w > 0 && r.h > 0 {
+                    return .Some((r.x + r.w / 2u16, r.y + r.h / 2u16))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn grid_fg_for_token(app: tui.TestApp<OrchestratorMsg>, row_idx: u64, needle: str) -> Option<u32> {
+    let row_text = app.row(row_idx)
+    let bs_row: [u8] = row_text
+    let bs_pat: [u8] = needle
+    if bs_pat.is_empty() || bs_pat.len() > bs_row.len() {
+        return .None
+    }
+    for byte_pos in 0..(bs_row.len() - bs_pat.len() + 1) {
+        let matched = true
+        for k in 0..bs_pat.len() {
+            if bs_row[byte_pos + k] != bs_pat[k] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            let prefix: view str = row_text[0..byte_pos]
+            let col = ui.tokens.str_width_with(prefix.to_owned(), app.rt.grid.width_method)
+            let cell_idx = row_idx * app.rt.grid.cols + col
+            if cell_idx < app.rt.grid.next_b.len() {
+                return .Some(terminal.unpack_fg_raw(app.rt.grid.next_b[cell_idx]))
+            }
+        }
+    }
+    .None
+}
+
+priv fn grid_fg_anywhere(app: tui.TestApp<OrchestratorMsg>, needle: str) -> Option<u32> {
+    for row in 0..app.rt.grid.rows {
+        if grid_fg_for_token(app, row, needle) is .Some(fg) {
+            return .Some(fg)
+        }
+    }
+    .None
+}
+
+priv fn focused_node_is_input(app: tui.TestApp<OrchestratorMsg>) -> bool {
+    let f = app.rt.focus.current
+    if f.is_none() { return false }
+    let idx = app.rt.view.decl.find(f)
+    if idx == tui.engine.NO_NODE { return false }
+    app.rt.view.decl.kind[idx.to_u64()] is tui.engine.NodeKind.Input
+}
+
+priv fn orch_store_press(
+    mut app: tui.TestApp<OrchestratorMsg>,
+    mut s: OrchestratorState,
+    code: u32,
+    mods: u8,
+    mut store: RoomStore,
+) -> tui.Action needs { std.sys.Fs, std.sys.Clock } {
+    if app.press(code, mods) is .Some(msg_idx) {
+        update_orchestrator(mut s, app.rt.view.msgs[msg_idx], mut store)
+    } else {
+        handle_orchestrator_key(mut s, terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }, mut store)
+    }
+}
+
+priv fn orch_store_click(
+    mut app: tui.TestApp<OrchestratorMsg>,
+    mut s: OrchestratorState,
+    col: u16,
+    row: u16,
+    mut store: RoomStore,
+) -> Option<OrchestratorMsg> needs { std.sys.Fs, std.sys.Clock } {
+    if app.click(col, row) is .Some(msg_idx) {
+        let msg = app.rt.view.msgs[msg_idx]
+        let _ = update_orchestrator(mut s, msg, mut store)
+        .Some(msg)
+    } else {
+        .None
+    }
+}
+
+priv fn rich_populated_orchestrator() -> OrchestratorState {
+    let lines: Vec<NumberedLine> = []
+    for i in 1..=25u64 {
+        lines.push(NumberedLine { line_no: i, text: "pub fn step_$i() -> str { \"value_$i\" } // line $i" })
+    }
+    let files: Vec<LoadedFile> = [
+        LoadedFile { path: "src/main.blood", blob_oid: "b0", lines: lines.clone() },
+        LoadedFile { path: "src/budget.blood", blob_oid: "b1", lines: lines.clone() },
+        LoadedFile { path: "src/evidence.blood", blob_oid: "b2", lines },
+    ]
+    let statuses: Vec<str> = ["accepted", "stale", "plan_ready", "in_review", "cancelled", "open"]
+    let cards: Vec<CardUi> = []
+    for i in 0..statuses.len() {
+        let st = statuses[i].clone()
+        let rev = RevisionRecord {
+            id: (i + 1).to_i64(),
+            card_id: "card-$i",
+            commit_oid: "abcdef0123456789abcdef0123456789abcdef01",
+            author_agent: "dev-$i",
+            summary: "# Summary $i\n\n- Verified guard $i\n\n> Quoted rationale\n\n```blood\nlet ok = true\n```",
+            is_stale: st == "stale",
+            stale_reason: "",
+            created_at_ns: 1,
+        }
+        let cites: Vec<CitationRecord> = [
+            CitationRecord {
+                id: (i + 1).to_i64(),
+                revision_id: rev.id,
+                path: "src/budget.blood",
+                start_line: 2,
+                end_line: 4,
+                quote: "pub fn step_2()",
+                verified: st != "stale",
+                blob_oid: "b1",
+            },
+        ]
+        cards.push(CardUi {
+            card: SolveCardRecord {
+                id: "card-$i",
+                room_id: "room:sample",
+                goal: "Audit status $st workflow",
+                mode: if st == "plan_ready" { "blind" } else { "normal" },
+                status: st,
+                base_commit_oid: "abcdef0123456789abcdef0123456789abcdef01",
+                scope_json: r#"["src/budget.blood"]"#,
+                plan_hash: "",
+                created_at_ns: 1,
+                updated_at_ns: 1,
+            },
+            revision: .Some(rev),
+            citations: cites,
+        })
+    }
+    let leases: Vec<FileLeaseRecord> = [
+        FileLeaseRecord {
+            room_id: "room:sample",
+            path: "src/budget.blood",
+            holder_agent: "dev-1",
+            card_id: "card-2",
+            acquired_at_ns: 1,
+            expires_at_ns: 99_999_999,
+        },
+        FileLeaseRecord {
+            room_id: "room:sample",
+            path: "src/evidence.blood",
+            holder_agent: "dev-2",
+            card_id: "card-3",
+            acquired_at_ns: 2,
+            expires_at_ns: 99_999_999,
+        },
+    ]
+    let history: Vec<HistoryHit> = [
+        HistoryHit {
+            room_id: "room:sample",
+            card_id: "card-0",
+            revision_id: .Some(1),
+            goal: "Audit status accepted workflow",
+            summary: "# Decision\n\n- Accepted fix\n\n> Verified evidence",
+            citation_paths: "src/budget.blood",
+            citation_quotes: "pub fn step_2()",
+            created_at_ns: 1,
+            rank_score: -1.0,
+        },
+        HistoryHit {
+            room_id: "room:sample",
+            card_id: "card-1",
+            revision_id: .Some(2),
+            goal: "Audit status stale workflow",
+            summary: "- Marked stale after HEAD move",
+            citation_paths: "src/evidence.blood",
+            citation_quotes: "pub fn step_2()",
+            created_at_ns: 2,
+            rank_score: -0.5,
+        },
+    ]
+    let messages: Vec<RoomMessageRecord> = [
+        RoomMessageRecord {
+            id: 1,
+            room_id: "room:sample",
+            card_id: .None,
+            author_agent: "orchestrator",
+            recipient_agent: .Some("dev-1"),
+            kind: "chat",
+            body: "Please check @dev-1 budget limits and @dev-2 leases",
+            created_at_ns: 1,
+        },
+        RoomMessageRecord {
+            id: 2,
+            room_id: "room:sample",
+            card_id: .Some("card-2"),
+            author_agent: "system",
+            recipient_agent: .None,
+            kind: "event",
+            body: "Lease acquired on src/budget.blood",
+            created_at_ns: 2,
+        },
+        RoomMessageRecord {
+            id: 3,
+            room_id: "room:sample",
+            card_id: .None,
+            author_agent: "dev-1",
+            recipient_agent: .Some("orchestrator"),
+            kind: "chat",
+            body: "Ack @orchestrator all checks green",
+            created_at_ns: 3,
+        },
+    ]
+    OrchestratorState {
+        screen: ScreenState {
+            repo_name: "blood_ai_room",
+            branch: "main",
+            commit_oid: "abcdef0123456789abcdef0123456789abcdef01",
+            short_commit: "abcdef01",
+            files,
+        },
+        snapshot: RoomUiSnapshot {
+            cards,
+            leases,
+            ledger: BudgetLedger {
+                calls_used: 12,
+                input_tokens_used: 200_000,
+                output_tokens_used: 50_000,
+                cost_micro_usd_used: 1_200_000,
+            },
+            history,
+            messages,
+        },
+        repo_path: ".",
+        mode_label: "HUB LIVE 127.0.0.1:8300 auth=bearer",
+        search: tui.TextInputState.single_line(),
+        chat_input: tui.TextInputState.single_line(),
+        card_goal_input: tui.TextInputState.single_line(),
+    }
+}
+
+test "clickable tabs, arrow/PageUp/PageDown navigation across all 5 tabs, and 2:Evidence file clicks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room_ui_mouse_nav_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = RoomStore.open(std.path.join(tmp.path(), "nav.db"))?
+        defer RoomStore.close(move store)
+
+        let state = rich_populated_orchestrator()
+        let app = tui.TestApp.new<OrchestratorMsg>(120, 30)
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+
+        // Tab headers show live counters
+        assert app.contains("1:/solve (6)")
+        assert app.contains("2:Evidence")
+        assert app.contains("3:Leases & Budget")
+        assert app.contains("4:History")
+        assert app.contains("5:Chat (3)")
+
+        // Click each tab button with mouse via TestApp.click
+        let .Some(t1) = find_button_center(app, "2:Evidence") else { assert false; return }
+        assert orch_store_click(mut app, mut state, t1.0, t1.1, mut store) == .Some(.Tab(1))
+        assert state.tab == 1
+
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        let .Some(t2) = find_button_center(app, "3:Leases & Budget") else { assert false; return }
+        assert orch_store_click(mut app, mut state, t2.0, t2.1, mut store) == .Some(.Tab(2))
+        assert state.tab == 2
+
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        let .Some(t3) = find_button_center(app, "4:History") else { assert false; return }
+        assert orch_store_click(mut app, mut state, t3.0, t3.1, mut store) == .Some(.Tab(3))
+        assert state.tab == 3
+
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        let .Some(t4) = find_button_center(app, "5:Chat (3)") else { assert false; return }
+        assert orch_store_click(mut app, mut state, t4.0, t4.1, mut store) == .Some(.Tab(4))
+        assert state.tab == 4
+
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        let .Some(t0) = find_button_center(app, "1:/solve (6)") else { assert false; return }
+        assert orch_store_click(mut app, mut state, t0.0, t0.1, mut store) == .Some(.Tab(0))
+        assert state.tab == 0
+
+        // Keyboard Tab + Enter activates focused tab button (tab_0 -> Tab -> tab_1 -> Enter)
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        let _ = orch_store_press(mut app, mut state, terminal.KEY_TAB, 0, mut store)
+        let _ = orch_store_press(mut app, mut state, terminal.KEY_ENTER, 0, mut store)
+        assert state.tab == 1
+
+        // KEY_RIGHT and KEY_LEFT cycle across all 5 tabs through real TestApp.press dispatch (focused buttons MUST NOT swallow arrows)
+        state.tab = 0
+        for expected in [1u64, 2u64, 3u64, 4u64, 0u64] {
+            let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+            assert orch_store_press(mut app, mut state, terminal.KEY_RIGHT, 0, mut store) == .Redraw
+            assert state.tab == expected
+        }
+        for expected in [4u64, 3u64, 2u64, 1u64, 0u64] {
+            let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+            assert orch_store_press(mut app, mut state, terminal.KEY_LEFT, 0, mut store) == .Redraw
+            assert state.tab == expected
+        }
+
+        // Tab 0: KEY_DOWN / KEY_UP navigate cards through real TestApp.press dispatch
+        assert state.selected == 0
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert orch_store_press(mut app, mut state, terminal.KEY_DOWN, 0, mut store) == .Redraw
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert orch_store_press(mut app, mut state, terminal.KEY_DOWN, 0, mut store) == .Redraw
+        assert state.selected == 2
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert orch_store_press(mut app, mut state, terminal.KEY_UP, 0, mut store) == .Redraw
+        assert state.selected == 1
+
+        // Tab 1 (2:Evidence): KEY_DOWN/KEY_UP, PageDown/PageUp, clicking ev_file_$i, AND dynamic > 10 rows window
+        state.tab = 1
+        state.highlight_path = "src/main.blood"
+        state.highlight_start = 2
+        state.highlight_end = 4
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        let .Some(f2_pos) = find_button_center(app, "src/evidence.blood") else { assert false; return }
+        assert orch_store_click(mut app, mut state, f2_pos.0, f2_pos.1, mut store) == .Some(.SelectFile(2))
+        assert state.screen.selected_index == 2
+        assert state.scroll == 0
+        assert state.highlight_path.is_empty()
+
+        // Direct SelectFile message & bounds safety
+        assert update_orchestrator(mut state, .SelectFile(1), mut store) == .Redraw
+        assert state.screen.selected_index == 1
+        assert update_orchestrator(mut state, .SelectFile(999), mut store) == .Redraw
+        assert state.screen.selected_index == 1
+
+        // PageDown / PageUp scroll file lines by 5 via real TestApp.press
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert orch_store_press(mut app, mut state, terminal.KEY_PAGE_DOWN, 0, mut store) == .Redraw
+        assert state.scroll == 5
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert orch_store_press(mut app, mut state, terminal.KEY_PAGE_UP, 0, mut store) == .Redraw
+        assert state.scroll == 0
+
+        // KEY_UP / KEY_DOWN switch files on 2:Evidence via real TestApp.press
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert orch_store_press(mut app, mut state, terminal.KEY_UP, 0, mut store) == .Redraw
+        assert state.screen.selected_index == 0
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert orch_store_press(mut app, mut state, terminal.KEY_DOWN, 0, mut store) == .Redraw
+        assert state.screen.selected_index == 1
+
+        // Verify dynamic height window on 2:Evidence renders > 10 clickable file buttons at 120x30 (no hardcoded 10 cap!)
+        let many_files_state = rich_populated_orchestrator()
+        for fi in 3..25u64 {
+            many_files_state.screen.files.push(LoadedFile { path: "src/extra_$fi.blood", blob_oid: "e$fi", lines: [] })
+        }
+        many_files_state.tab = 1
+        let ev_many = tui.TestApp.new<OrchestratorMsg>(120, 30)
+        let _ = ev_many.draw { mut v => draw_orchestrator(many_files_state, mut v) }
+        let ev_file_buttons: u64 = 0
+        let d_ev = ev_many.rt.view.decl
+        for ni in 0..d_ev.len() {
+            if d_ev.kind[ni] is tui.engine.NodeKind.Button {
+                let off = d_ev.text_off[ni].to_u64()
+                let len = d_ev.text_len[ni].to_u64()
+                if off + len <= d_ev.text.len() {
+                    let lbl: view str = d_ev.text[off..(off + len)]
+                    if lbl.contains("src/") {
+                        ev_file_buttons += 1
+                    }
+                }
+            }
+        }
+        assert ev_file_buttons > 10
+
+        // Tab 2 (3:Leases & Budget): KEY_DOWN/KEY_UP scroll leases via real TestApp.press
+        state.tab = 2
+        state.scroll = 0
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert orch_store_press(mut app, mut state, terminal.KEY_DOWN, 0, mut store) == .Redraw
+        assert state.scroll == 1
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert orch_store_press(mut app, mut state, terminal.KEY_UP, 0, mut store) == .Redraw
+        assert state.scroll == 0
+
+        // Tab 3 (4:History): KEY_DOWN/KEY_UP navigate matches + click-to-search + Space/Left/Right + Esc drops Input focus!
+        state.tab = 3
+        state.history_selected = 0
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert !focused_node_is_input(app)
+        assert orch_store_press(mut app, mut state, terminal.KEY_DOWN, 0, mut store) == .Redraw
+        assert state.history_selected == 1
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert orch_store_press(mut app, mut state, terminal.KEY_UP, 0, mut store) == .Redraw
+        assert state.history_selected == 0
+
+        // Click search bar -> activates searching & focuses Input; Space/Left/Right stay in input; Esc releases Input focus!
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        let .Some(s_trig) = find_button_center(app, "Press / to search") else { assert false; return }
+        assert orch_store_click(mut app, mut state, s_trig.0, s_trig.1, mut store) == .Some(.StartSearch)
+        assert state.searching
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert focused_node_is_input(app)
+        assert orch_store_press(mut app, mut state, 'a', 0, mut store) == .Redraw
+        assert orch_store_press(mut app, mut state, ' ', 0, mut store) == .Redraw
+        assert orch_store_press(mut app, mut state, 'b', 0, mut store) == .Redraw
+        assert orch_store_press(mut app, mut state, terminal.KEY_LEFT, 0, mut store) == .Redraw
+        assert orch_store_press(mut app, mut state, terminal.KEY_RIGHT, 0, mut store) == .Redraw
+        assert state.tab == 3 && state.searching && state.search.text() == "a b"
+        assert orch_store_press(mut app, mut state, terminal.KEY_ESCAPE, 0, mut store) == .Redraw
+        assert !state.searching
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert !focused_node_is_input(app)
+
+        // Tab 0 (creating_card): Space/Left/Right stay in input, Esc releases focus
+        state.tab = 0
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert orch_store_press(mut app, mut state, 'n', 0, mut store) == .Redraw
+        assert state.creating_card
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert focused_node_is_input(app)
+        assert orch_store_press(mut app, mut state, 'g', 0, mut store) == .Redraw
+        assert orch_store_press(mut app, mut state, ' ', 0, mut store) == .Redraw
+        assert orch_store_press(mut app, mut state, '1', 0, mut store) == .Redraw
+        assert orch_store_press(mut app, mut state, terminal.KEY_LEFT, 0, mut store) == .Redraw
+        assert state.tab == 0 && state.creating_card && state.card_goal_input.text() == "g 1"
+        assert orch_store_press(mut app, mut state, terminal.KEY_ESCAPE, 0, mut store) == .Redraw
+        assert !state.creating_card
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert !focused_node_is_input(app)
+
+        // Tab 4 (5:Chat): KEY_DOWN/KEY_UP/PageDown/PageUp + click-to-compose + Space/Left/Right + Enter drops Input focus!
+        state.tab = 4
+        state.scroll = 0
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert !focused_node_is_input(app)
+        assert orch_store_press(mut app, mut state, terminal.KEY_DOWN, 0, mut store) == .Redraw
+        assert state.scroll == 1
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert orch_store_press(mut app, mut state, terminal.KEY_PAGE_DOWN, 0, mut store) == .Redraw
+        assert state.scroll == 2
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert orch_store_press(mut app, mut state, terminal.KEY_PAGE_UP, 0, mut store) == .Redraw
+        assert state.scroll == 0
+
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        let .Some(c_trig) = find_button_center(app, "Press m to compose") else { assert false; return }
+        assert orch_store_click(mut app, mut state, c_trig.0, c_trig.1, mut store) == .Some(.StartChatCompose)
+        assert state.composing_chat
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert focused_node_is_input(app)
+        assert orch_store_press(mut app, mut state, 'h', 0, mut store) == .Redraw
+        assert orch_store_press(mut app, mut state, ' ', 0, mut store) == .Redraw
+        assert orch_store_press(mut app, mut state, 'a', 0, mut store) == .Redraw
+        assert orch_store_press(mut app, mut state, terminal.KEY_LEFT, 0, mut store) == .Redraw
+        assert state.tab == 4 && state.composing_chat && state.chat_input.text() == "h a"
+        assert orch_store_press(mut app, mut state, terminal.KEY_ENTER, 0, mut store) == .Redraw
+        assert !state.composing_chat
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert !focused_node_is_input(app)
+    }
+}
+
+test "layout, frame, and focus audit across all 5 tabs (empty, populated, non-terminal actions, edit modes, split-pane heights) and 80x8/80x10 zero traps" {
+    // 1. Empty state across all 5 tabs: onboarding hint on Tab 0 + zero audit issues
+    let empty = empty_orchestrator()
+    for tab in 0..5u64 {
+        empty.tab = tab
+        for size in [(100u16, 16u16), (100u16, 24u16), (120u16, 30u16), (160u16, 40u16)] {
+            let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
+            let _ = app.draw { mut v => draw_orchestrator(empty, mut v) }
+            assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+            assert tui.audit_focus(app.rt).is_empty()
+            assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+            if tab == 0 && size.1 >= 24u16 {
+                assert app.contains("Press n to create a /solve card")
+                assert app.contains("ai_room --mcp-config")
+                assert app.contains("LOCAL")
+            }
+        }
+    }
+
+    // 2. Populated state across all 5 tabs + non-terminal Tab 0 action buttons + budget meters + split-pane 100x16/120x16
+    let full = rich_populated_orchestrator()
+    full.toast = "Plan approved"
+    for tab in 0..5u64 {
+        full.tab = tab
+        for size in [(100u16, 16u16), (120u16, 16u16), (100u16, 24u16), (120u16, 30u16), (160u16, 40u16)] {
+            let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
+            let _ = app.draw { mut v => draw_orchestrator(full, mut v) }
+            assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+            assert tui.audit_focus(app.rt).is_empty()
+            assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+            assert app.contains("AUTH: BEARER")
+            if tab == 2 && size.1 >= 24u16 {
+                assert app.contains("Calls: 12 / 64 (18%)")
+                assert app.contains("Tokens: 250,000 / 1,250,000")
+                assert app.contains("Cost: 1,200,000 / 5,000,000 micro-USD")
+                let prog_count: u64 = 0
+                for k in app.rt.view.decl.kind {
+                    if k is tui.engine.NodeKind.Progress {
+                        prog_count += 1
+                    }
+                }
+                assert prog_count == 3
+            }
+        }
+        // Zero traps on constrained viewports 80x10, 80x8, and narrow 40x24
+        for tiny in [(80u16, 10u16), (80u16, 8u16), (40u16, 24u16)] {
+            let app = tui.TestApp.new<OrchestratorMsg>(tiny.0, tiny.1)
+            let _ = app.draw { mut v => draw_orchestrator(full, mut v) }
+            assert !app.contains("\x1b")
+        }
+    }
+
+    // Audit non-terminal Tab 0 cards (plan_ready with all 4 action buttons + in_review) at 100x24, 120x30, 160x40
+    for sel_idx in [2u64, 3u64] {
+        full.tab = 0
+        full.selected = sel_idx
+        for size in [(100u16, 24u16), (120u16, 30u16), (160u16, 40u16)] {
+            let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
+            let _ = app.draw { mut v => draw_orchestrator(full, mut v) }
+            assert app.contains("Check Stale") && app.contains("Cancel Card") && app.contains("Jump Citation")
+            if sel_idx == 2 { assert app.contains("Approve Plan") }
+            assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+            assert tui.audit_focus(app.rt).is_empty()
+            assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+        }
+    }
+
+    // 3. All 3 edit modes (creating_card, searching, composing_chat) pass layout/focus/frame audit at 100x24, 120x30, 160x40
+    for size in [(100u16, 24u16), (120u16, 30u16), (160u16, 40u16)] {
+        let s_create = rich_populated_orchestrator()
+        s_create.tab = 0
+        s_create.creating_card = true
+        s_create.card_goal_input.set_text("Verify budget caps")
+        let a1 = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
+        let _ = a1.draw { mut v => draw_orchestrator(s_create, mut v) }
+        assert a1.contains("[EDITING")
+        assert focused_node_is_input(a1)
+        assert tui.lint_layout(a1.rt.view.decl, a1.rt.laid).is_empty()
+        assert tui.audit_focus(a1.rt).is_empty()
+        assert tui.audit_frame(a1.rt.view.decl, a1.rt.laid, a1.rt.grid).is_empty()
+
+        let s_search = rich_populated_orchestrator()
+        s_search.tab = 3
+        s_search.searching = true
+        s_search.search.set_text("accepted")
+        let a2 = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
+        let _ = a2.draw { mut v => draw_orchestrator(s_search, mut v) }
+        assert a2.contains("[EDITING")
+        assert focused_node_is_input(a2)
+        assert tui.lint_layout(a2.rt.view.decl, a2.rt.laid).is_empty()
+        assert tui.audit_focus(a2.rt).is_empty()
+        assert tui.audit_frame(a2.rt.view.decl, a2.rt.laid, a2.rt.grid).is_empty()
+
+        let s_chat = rich_populated_orchestrator()
+        s_chat.tab = 4
+        s_chat.composing_chat = true
+        s_chat.chat_input.set_text("@dev-1 check diff")
+        let a3 = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
+        let _ = a3.draw { mut v => draw_orchestrator(s_chat, mut v) }
+        assert a3.contains("[EDITING")
+        assert focused_node_is_input(a3)
+        assert tui.lint_layout(a3.rt.view.decl, a3.rt.laid).is_empty()
+        assert tui.audit_focus(a3.rt).is_empty()
+        assert tui.audit_frame(a3.rt.view.decl, a3.rt.laid, a3.rt.grid).is_empty()
+    }
+}
+
+test "render_source_line, card statuses, chat roles/@mentions, and Markdown paint distinct theme colors and sanitize escapes" {
+    // 1. Blood syntax line: Keyword, StringLit, Comment must have distinct non-default foreground colors
+    let app = tui.TestApp.new<OrchestratorMsg>(120, 12)
+    let _ = app.draw { mut v =>
+        v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            let code_lex = syntax.start("blood")
+            render_source_line(mut v, mut code_lex, "pub fn demo() -> str { \"hello\" } // note", 1)
+            let diff_lex = syntax.start("diff")
+            render_source_line(mut v, mut diff_lex, "@@ -1,2 +1,2 @@", 2)
+            render_source_line(mut v, mut diff_lex, "+added_line", 3)
+            render_source_line(mut v, mut diff_lex, "-removed_line", 4)
+            let dirty_lex = syntax.start("blood")
+            render_source_line(mut v, mut dirty_lex, "pub \x1b[31mfn\x1b]2;pwn\x07 bad() {}", 5)
+        }
+    }
+    assert !app.contains("\x1b") && !app.contains("\x07")
+    assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+
+    let .Some(fg_kw) = grid_fg_for_token(app, 0, "pub") else { assert false; return }
+    let .Some(fg_str) = grid_fg_for_token(app, 0, "\"hello\"") else { assert false; return }
+    let .Some(fg_cmt) = grid_fg_for_token(app, 0, "// note") else { assert false; return }
+    assert fg_kw != 0u32 && fg_str != 0u32 && fg_cmt != 0u32
+    assert fg_kw != fg_str && fg_str != fg_cmt && fg_kw != fg_cmt
+
+    let .Some(fg_info) = grid_fg_for_token(app, 1, "@@") else { assert false; return }
+    let .Some(fg_add) = grid_fg_for_token(app, 2, "+added_line") else { assert false; return }
+    let .Some(fg_del) = grid_fg_for_token(app, 3, "-removed_line") else { assert false; return }
+    assert fg_info != 0u32 && fg_add != 0u32 && fg_del != 0u32
+    assert fg_add != fg_del && fg_add != fg_info && fg_del != fg_info
+
+    // 2. Rich Markdown: accent headings, bullet items, quotes, syntax-colored code blocks, zero raw HTML/escapes
+    let md_app = tui.TestApp.new<OrchestratorMsg>(120, 14)
+    let md_doc = "# Plan Heading\n\n- First item\x1b[31m\n- Second item\n\n> Quoted note\x1b]2;bad\x07\n\n```blood\npub fn ok() { }\n```\n\n<script>alert(1)</script>\n"
+    let _ = md_app.draw { mut v =>
+        v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            render_summary(mut v, md_doc)
+        }
+    }
+    assert md_app.contains("# Plan Heading")
+    assert md_app.contains("• First item")
+    assert md_app.contains("• Second item")
+    assert md_app.contains("│ Quoted note")
+    assert md_app.contains("pub fn ok()")
+    assert !md_app.contains("<script>")
+    assert !md_app.contains("\x1b") && !md_app.contains("\x07")
+    assert tui.audit_frame(md_app.rt.view.decl, md_app.rt.laid, md_app.rt.grid).is_empty()
+    let .Some(fg_hdg) = grid_fg_anywhere(md_app, "Plan Heading") else { assert false; return }
+    let .Some(fg_md_kw) = grid_fg_anywhere(md_app, "pub") else { assert false; return }
+    let .Some(fg_qt) = grid_fg_anywhere(md_app, "Quoted note") else { assert false; return }
+    assert fg_hdg != 0u32 && fg_md_kw != 0u32 && fg_qt != 0u32
+    assert fg_hdg != fg_md_kw && fg_hdg != fg_qt
+
+    // 3. Card status colors on 1:/solve are distinct across accepted / stale / plan_ready / in_review / cancelled
+    let st_state = rich_populated_orchestrator()
+    st_state.tab = 0
+    let board_app = tui.TestApp.new<OrchestratorMsg>(120, 30)
+    let _ = board_app.draw { mut v => draw_orchestrator(st_state, mut v) }
+    let .Some(fg_acc) = grid_fg_anywhere(board_app, "[accepted]") else { assert false; return }
+    let .Some(fg_stale) = grid_fg_anywhere(board_app, "[stale]") else { assert false; return }
+    let .Some(fg_plan) = grid_fg_anywhere(board_app, "[plan_ready]") else { assert false; return }
+    let .Some(fg_rev) = grid_fg_anywhere(board_app, "[in_review]") else { assert false; return }
+    let .Some(fg_can) = grid_fg_anywhere(board_app, "[cancelled]") else { assert false; return }
+    assert fg_acc != fg_stale && fg_acc != fg_plan && fg_acc != fg_rev && fg_acc != fg_can
+    assert fg_stale != fg_plan && fg_stale != fg_rev && fg_plan != fg_rev && fg_rev != fg_can
+
+    // 4. Chat author role colors (orchestrator / system / agent) and @mention highlight on 5:Chat
+    st_state.tab = 4
+    let chat_app = tui.TestApp.new<OrchestratorMsg>(120, 30)
+    let _ = chat_app.draw { mut v => draw_orchestrator(st_state, mut v) }
+    let .Some(fg_orch) = grid_fg_anywhere(chat_app, "orchestrator ->") else { assert false; return }
+    let .Some(fg_sys) = grid_fg_anywhere(chat_app, "system ->") else { assert false; return }
+    let .Some(fg_agt) = grid_fg_anywhere(chat_app, "dev-1 ->") else { assert false; return }
+    let .Some(fg_ment) = grid_fg_anywhere(chat_app, "@dev-2") else { assert false; return }
+    let .Some(fg_plain) = grid_fg_anywhere(chat_app, "budget limits") else { assert false; return }
+    assert fg_orch != fg_sys && fg_orch != fg_agt && fg_sys != fg_agt
+    assert fg_ment != fg_plain && fg_ment != 0u32
+}
+
+test "CLI --call stdin and --file helpers strip UTF-8 BOM, preserve spaces/Cyrillic, and enforce size limits" {
+    // 1. Stdin helper via Stdio.Capture: spaces + Cyrillic + UTF-8 BOM
+    provide { std.sys.Stdio.Capture } {
+        let bom_payload = std.bytes.Bytes.new()
+        bom_payload.push_byte(0xEFu8)
+        bom_payload.push_byte(0xBBu8)
+        bom_payload.push_byte(0xBFu8)
+        bom_payload.push_str(r#"{"author":"оркестратор","body":"привет мир с пробелами"}"#)
+        std.sys.Stdio.Capture.feed(bom_payload.view_of())
+        let .Ok(parsed) = read_call_args_from_stdin(MAX_MCP_MESSAGE_BYTES) else { assert false; return }
+        assert parsed == r#"{"author":"оркестратор","body":"привет мир с пробелами"}"#
+        assert build_modern_tool_call_body("room_post", parsed) is .Ok(_)
+    }
+
+    // 2. Stdin helper rejects empty input and BOM-only whitespace
+    provide { std.sys.Stdio.Capture } {
+        assert read_call_args_from_stdin(MAX_MCP_MESSAGE_BYTES) is .Err(_)
+    }
+    provide { std.sys.Stdio.Capture } {
+        let bom_only = std.bytes.Bytes.new()
+        bom_only.push_byte(0xEFu8)
+        bom_only.push_byte(0xBBu8)
+        bom_only.push_byte(0xBFu8)
+        bom_only.push_str("  \r\n ")
+        std.sys.Stdio.Capture.feed(bom_only.view_of())
+        assert read_call_args_from_stdin(MAX_MCP_MESSAGE_BYTES) is .Err(_)
+    }
+
+    // 3. Stdin helper enforces exact max_bytes boundary and rejects +1 byte overflow & invalid UTF-8
+    provide { std.sys.Stdio.Capture } {
+        let exact = r#"{"a":"1234"}"#
+        std.sys.Stdio.Capture.feed_text(exact)
+        let .Ok(got) = read_call_args_from_stdin(exact.len()) else { assert false; return }
+        assert got == exact
+    }
+    provide { std.sys.Stdio.Capture } {
+        let over = r#"{"a":"12345"}"#
+        std.sys.Stdio.Capture.feed_text(over)
+        let .Err(msg) = read_call_args_from_stdin(over.len() - 1) else { assert false; return }
+        assert msg.contains("exceeds maximum size")
+    }
+    provide { std.sys.Stdio.Capture } {
+        let bad_utf8: [u8; 3] = [0xFFu8, 0xFEu8, 0xFDu8]
+        std.sys.Stdio.Capture.feed(bad_utf8)
+        assert read_call_args_from_stdin(64) is .Err(_)
+    }
+
+    // 4. --file helper via TempDir: path & JSON content with spaces and Cyrillic, BOM strip, size cap, errors
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("call_file_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let sub_dir = std.path.join(tmp.path(), "папка с пробелами")
+        std.sys.Fs.create_dir(sub_dir)?
+        let json_path = std.path.join(sub_dir, "запрос payload.json")
+        let file_bytes = std.bytes.Bytes.new()
+        file_bytes.push_byte(0xEFu8)
+        file_bytes.push_byte(0xBBu8)
+        file_bytes.push_byte(0xBFu8)
+        file_bytes.push_str(r#"{"goal":"Проверка пробелов и кириллицы","author":"агент 1"}"#)
+        std.sys.Fs.write_atomic(json_path, file_bytes.view_of())?
+
+        let .Ok(from_file) = read_call_args_from_file(json_path, MAX_MCP_MESSAGE_BYTES) else { assert false; return }
+        assert from_file == r#"{"goal":"Проверка пробелов и кириллицы","author":"агент 1"}"#
+        assert build_modern_tool_call_body("room_post", from_file) is .Ok(_)
+
+        // Oversized file rejected
+        assert read_call_args_from_file(json_path, 16) is .Err(_)
+        // Missing file rejected
+        assert read_call_args_from_file(std.path.join(sub_dir, "missing.json"), MAX_MCP_MESSAGE_BYTES) is .Err(_)
+        // Directory path refused (non-regular file)
+        assert read_call_args_from_file(sub_dir, MAX_MCP_MESSAGE_BYTES) is .Err(_)
+        // Empty file rejected
+        let empty_path = std.path.join(sub_dir, "empty.json")
+        std.sys.Fs.write_atomic(empty_path, "")?
+        assert read_call_args_from_file(empty_path, MAX_MCP_MESSAGE_BYTES) is .Err(_)
+    }
+}

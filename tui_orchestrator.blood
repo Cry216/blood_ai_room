@@ -4,6 +4,9 @@ namespace ai_room
 pub enum OrchestratorMsg {
     Tab(u64)
     Select(u64)
+    SelectFile(u64)
+    StartSearch
+    StartChatCompose
     ApproveRequest
     ApproveConfirm
     ApproveCancel
@@ -126,31 +129,341 @@ priv fn clear_citation_highlight(mut s: OrchestratorState) {
     s.highlight_end = 0
 }
 
+priv fn status_ink(th: tui.Theme, status: str) -> tui.InkPen {
+    if status == "accepted" { return th.ok }
+    if status == "stale" || status == "rejected" || status == "budget_halted" { return th.danger }
+    if status == "plan_ready" || status == "in_arbitration" { return th.warn }
+    if status == "in_review" || status == "submitted" { return th.link }
+    if status == "cancelled" { return th.quiet }
+    th.text
+}
+
+priv fn author_ink(th: tui.Theme, author: str) -> tui.InkPen {
+    if author == "orchestrator" { return th.accent }
+    if author == "system" { return th.warn }
+    th.ok
+}
+
+priv fn toast_kind_for(msg: str) -> tui.kit.ToastKind {
+    if msg.contains("failed") || msg.contains("Stale") || msg.contains("cannot")
+        || msg.contains("must be") || msg.contains("Cannot") || msg.contains("No HEAD")
+        || msg.contains("Invalid")
+    {
+        return .Danger
+    }
+    if msg.contains("cancelled") || msg.contains("immutable") || msg.contains("no citations")
+        || msg.contains("not tracked") || msg.contains("No card")
+    {
+        return .Warn
+    }
+    if msg.contains("approved") || msg.contains("Created") || msg.contains("sent")
+        || msg == "Fresh" || msg.contains("Jumped")
+    {
+        return .Ok
+    }
+    .Info
+}
+
+priv fn format_u64_commas(n: u64) -> str {
+    let raw = "$n"
+    let bs: [u8] = raw
+    let len = bs.len()
+    if len <= 3 {
+        return raw
+    }
+    let out = std.bytes.Bytes.with_capacity(len + len / 3)
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push_byte(',')
+        }
+        out.push_byte(bs[i])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn ratio_permille(used: u64, limit: u64) -> u16 {
+    if limit == 0 || used >= limit {
+        return 1000u16
+    }
+    if used <= 18_000_000_000_000_000u64 {
+        return ((used * 1_000u64) / limit).to_u16()
+    }
+    let denom = limit / 1_000u64
+    if denom == 0 {
+        return 1000u16
+    }
+    let pm = used / denom
+    if pm > 1000 { 1000u16 } else { pm.to_u16() }
+}
+
+priv fn progress_color(th: tui.Theme, permille: u16) -> tui.Color {
+    if permille >= 900u16 {
+        th.danger.foreground
+    } else if permille >= 700u16 {
+        th.warn.foreground
+    } else {
+        th.ok.foreground
+    }
+}
+
+priv fn input_cursor_col(input: tui.TextInputState, draft: str, method: ui.tokens.WidthMethod) -> u32 {
+    if draft.is_empty() {
+        return 0u32
+    }
+    let raw = input.text()
+    let caret = input.caret()
+    let prefix = if caret < raw.len() {
+        let sub: view str = raw[0..caret]
+        sanitize_terminal_label(sub.to_owned())
+    } else {
+        draft
+    }
+    let w = ui.tokens.str_width_with(prefix, method)
+    if w > 65_535 { 65_535u32 } else { w.to_u32() }
+}
+
+priv fn is_mention_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+}
+
+priv fn emit_chat_body_spans(mut v: tui.View<OrchestratorMsg>, safe_body: str, th: tui.Theme) {
+    let bs: [u8] = safe_body
+    let len = bs.len()
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        if bs[i] == '@' && (i == 0 || !is_mention_byte(bs[i - 1])) && i + 1 < len && is_mention_byte(bs[i + 1]) {
+            if i > seg_start {
+                let plain: view str = safe_body[seg_start..i]
+                v.span(plain.to_owned(), tui.Style { foreground: th.text.foreground })
+            }
+            let j = i + 1
+            while j < len && is_mention_byte(bs[j]) {
+                j += 1
+            }
+            let mention: view str = safe_body[i..j]
+            v.span(mention.to_owned(), tui.Style { foreground: th.warn.foreground, attributes: th.warn.attributes, bold: true })
+            seg_start = j
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    if seg_start < len {
+        let tail: view str = safe_body[seg_start..len]
+        v.span(tail.to_owned(), tui.Style { foreground: th.text.foreground })
+    }
+}
+
+priv fn panel_box(
+    th: tui.Theme,
+    compact: bool,
+    width: tui.Sizing,
+    height: tui.Sizing,
+    focused_border: bool,
+) -> tui.Box {
+    if compact {
+        tui.Box {
+            width,
+            height,
+            background: th.base,
+            padding: tui.Insets { left: 1, right: 1 },
+        }
+    } else {
+        tui.Box {
+            width,
+            height,
+            background: th.base,
+            border: .Single,
+            border_color: if focused_border { th.border_focus } else { th.border },
+            padding: tui.Insets { left: 1, right: 1 },
+            clip: true,
+        }
+    }
+}
+
+priv fn emit_panel_header(
+    mut v: tui.View<OrchestratorMsg>,
+    title: str,
+    th: tui.Theme,
+    compact: bool,
+    accent: bool,
+) {
+    let pen = if accent { th.accent } else { th.title }
+    v.text_untrusted(title, .{ width: .Fill, foreground: pen.foreground, attributes: pen.attributes, bold: true })
+    if !compact {
+        v.divider(.{ foreground: th.border })
+    }
+}
+
+priv fn draw_header(
+    s: OrchestratorState,
+    mut v: tui.View<OrchestratorMsg>,
+    th: tui.Theme,
+    width: u16,
+    compact: bool,
+) {
+    let is_hub = s.mode_label.starts_with("HUB LIVE ")
+    let status_pen = if is_hub { th.ok } else { th.link }
+    let header_box = if compact {
+        tui.Box {
+            width: .Fill,
+            height: .Fixed { cells: 1 },
+            background: th.raised,
+            padding: tui.Insets { left: 1, right: 1 },
+        }
+    } else {
+        tui.Box {
+            width: .Fill,
+            height: .Fixed { cells: 3 },
+            background: th.raised,
+            border: .Single,
+            border_color: th.border,
+            padding: tui.Insets { left: 1, right: 1 },
+        }
+    }
+    v.box(header_box) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 1, background: th.raised }) { mut v =>
+            v.badge("AI Room", tui.Style { foreground: th.sunken, background: th.accent.foreground, bold: true })
+            v.text_untrusted(
+                "${s.screen.repo_name} (${s.screen.branch}@${s.screen.short_commit})",
+                .{ width: .Fill, foreground: th.text.foreground, background: th.raised, bold: true },
+            )
+            v.text_untrusted(
+                s.mode_label,
+                .{ foreground: status_pen.foreground, background: th.raised, attributes: status_pen.attributes, bold: true },
+            )
+            if width >= 100u16 {
+                if is_hub {
+                    if s.mode_label.contains("auth=bearer") {
+                        v.badge("AUTH: BEARER", tui.Style { foreground: th.warn.foreground, background: th.selected, bold: true })
+                    } else {
+                        v.badge("AUTH: NONE", tui.Style { foreground: th.quiet.foreground, background: th.selected })
+                    }
+                } else {
+                    v.badge("LOCAL", tui.Style { foreground: th.link.foreground, background: th.selected, bold: true })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_tabs(
+    s: OrchestratorState,
+    mut v: tui.View<OrchestratorMsg>,
+    th: tui.Theme,
+    width: u16,
+) {
+    let labels: Vec<str> = [
+        "1:/solve (${s.snapshot.cards.len()})",
+        "2:Evidence",
+        "3:Leases & Budget",
+        "4:History",
+        "5:Chat (${s.snapshot.messages.len()})",
+    ]
+    let editing = s.creating_card || s.searching || s.composing_chat
+    let tab_pad = if width >= 84u16 { tui.Insets { left: 1, right: 1 } } else { tui.Insets.zero() }
+    v.row_keyed(
+        "orchestrator_tabs",
+        tui.Box {
+            width: .Fill,
+            height: .Fixed { cells: 1 },
+            gap: 1,
+            background: th.sunken,
+            padding: tui.Insets { left: 1, right: 1 },
+        },
+    ) { mut v =>
+        for i in 0..labels.len() {
+            let active = i == s.tab
+            if editing {
+                let st = if active {
+                    tui.Style {
+                        foreground: th.accent.foreground,
+                        background: th.selected,
+                        attributes: th.accent.attributes,
+                        bold: true,
+                        underline: true,
+                    }
+                } else {
+                    tui.Style {
+                        foreground: th.quiet.foreground,
+                        background: th.sunken,
+                        attributes: th.quiet.attributes,
+                    }
+                }
+                v.badge(labels[i], st)
+            } else if active {
+                v.button(
+                    "tab_$i",
+                    labels[i],
+                    .Tab(i),
+                    .{
+                        foreground: th.accent.foreground,
+                        background: th.selected,
+                        attributes: th.accent.attributes,
+                        padding: tab_pad,
+                        bold: true,
+                        underline: true,
+                    },
+                )
+            } else {
+                v.button(
+                    "tab_$i",
+                    labels[i],
+                    .Tab(i),
+                    .{
+                        foreground: th.quiet.foreground,
+                        background: th.sunken,
+                        attributes: th.quiet.attributes,
+                        padding: tab_pad,
+                    },
+                )
+            }
+        }
+    }
+}
+
 pub fn draw_orchestrator(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>) {
+    let th = v.theme()
     let width = v.width()
-    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-        v.text_untrusted("AI Room | ${s.screen.repo_name} ${s.screen.branch} ${s.screen.short_commit} | ${s.mode_label}", .{ bold: true })
-        tui.kit.tabs(mut v, "orchestrator_tabs", [
-            tui.kit.TabItem { label: "1:/solve" },
-            tui.kit.TabItem { label: "2:Evidence" },
-            tui.kit.TabItem { label: "3:Leases & Budget" },
-            tui.kit.TabItem { label: "4:History" },
-            tui.kit.TabItem { label: "5:Chat" },
-        ], s.tab)
-        v.box_keyed("tab_content", tui.Box { width: .Fill, height: .Fill }) { mut v =>
-            if s.tab == 0 { draw_board(s, mut v, width) }
-            else if s.tab == 1 { v.col(tui.Box { width: .Fill, height: .Fill }) { mut v => draw_evidence(s, mut v, width) } }
-            else if s.tab == 2 { v.col(tui.Box { width: .Fill, height: .Fill }) { mut v => draw_leases(s, mut v) } }
-            else if s.tab == 3 { v.col(tui.Box { width: .Fill, height: .Fill }) { mut v => draw_history(s, mut v, width) } }
-            else { v.col(tui.Box { width: .Fill, height: .Fill }) { mut v => draw_chat(s, mut v) } }
+    let height = v.height()
+    let compact = height <= 12u16
+    let has_toast = !s.toast.is_empty()
+    let app_chrome: u64 = (if compact { 1 } else { 3 }) + 1 + 1 + (if has_toast { 1 } else { 0 })
+    let content_h = height.to_u64().saturating_sub(app_chrome)
+
+    v.col(tui.Box { width: .Fill, height: .Fill, background: th.base }) { mut v =>
+        draw_header(s, mut v, th, width, compact)
+        draw_tabs(s, mut v, th, width)
+        v.box_keyed("tab_content", tui.Box { width: .Fill, height: .Fill, background: th.base }) { mut v =>
+            if s.tab == 0 {
+                draw_board(s, mut v, th, width, content_h, compact)
+            } else if s.tab == 1 {
+                v.col(tui.Box { width: .Fill, height: .Fill }) { mut v => draw_evidence(s, mut v, th, width, content_h, compact) }
+            } else if s.tab == 2 {
+                v.col(tui.Box { width: .Fill, height: .Fill }) { mut v => draw_leases(s, mut v, th, width, content_h, compact) }
+            } else if s.tab == 3 {
+                v.col(tui.Box { width: .Fill, height: .Fill }) { mut v => draw_history(s, mut v, th, width, content_h, compact) }
+            } else {
+                v.col(tui.Box { width: .Fill, height: .Fill }) { mut v => draw_chat(s, mut v, th, content_h, compact) }
+            }
+        }
+        let hints = if width >= 115u16 {
+            "1-5/←→ tabs  ↑↓/jk nav  PgUp/Dn pg  n/x/g card  m chat  v diff  / find  r sync  q quit"
+        } else if width >= 90u16 {
+            "1-5/←→ tabs  ↑↓ nav  n/x/g card  m chat  v diff  / find  q quit"
+        } else {
+            "1-5 tabs  ↑↓ nav  / find  r sync  q quit"
         }
         tui.kit.status_bar(
             mut v,
             "status",
-            "1-5 tabs  j/k nav  d/u pg  n/x/g card  m chat  v diff  / find  r sync  q quit",
+            hints,
             "${s.snapshot.cards.len()} cards | ${s.snapshot.messages.len()} msgs",
         )
-        if !s.toast.is_empty() { tui.kit.toast(mut v, "feedback", .Info, sanitize_terminal_label(s.toast)) }
+        if has_toast {
+            tui.kit.toast(mut v, "feedback", toast_kind_for(s.toast), sanitize_terminal_label(s.toast))
+        }
         if s.confirming {
             tui.kit.confirm_dialog(mut v, "approve_confirm", "Approve blind plan", "Approve the selected planned card?", .ApproveConfirm, .ApproveCancel)
         } else if s.confirming_cancel {
@@ -159,107 +472,328 @@ pub fn draw_orchestrator(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>)
     }
 }
 
-priv fn draw_board(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>, width: u16) {
+priv fn draw_board(
+    s: OrchestratorState,
+    mut v: tui.View<OrchestratorMsg>,
+    th: tui.Theme,
+    width: u16,
+    content_h: u64,
+    compact: bool,
+) {
+    let panel_chrome: u64 = if compact { 1 } else { 4 }
+    let inner_h = content_h.saturating_sub(panel_chrome)
     if width < 70u16 {
+        let list_h = if inner_h > 2 { inner_h / 2 } else { 1 }
+        let detail_h = inner_h.saturating_sub(list_h)
         v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-            draw_card_list(s, mut v)
-            draw_card_detail(s, mut v)
+            draw_card_list(s, mut v, th, list_h, compact)
+            draw_card_detail(s, mut v, th, width, detail_h, compact)
         }
     } else {
+        let left_w: u16 = if width >= 100u16 { 34u16 } else { 28u16 }
         v.row(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { mut v =>
-            v.col(tui.Box { width: .Fixed { cells: 30 }, height: .Fill }) { mut v => draw_card_list(s, mut v) }
-            v.col(tui.Box { width: .Fill, height: .Fill }) { mut v => draw_card_detail(s, mut v) }
-        }
-    }
-}
-
-priv fn draw_card_list(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>) {
-    v.text("/solve (${s.snapshot.cards.len()})  n:new x:cancel g:cite", .{ bold: true })
-    let max_rows = if v.height() > 5u16 { (v.height() - 5u16).to_u64() } else { 1 }
-    let (start, end) = list_visible_window(s.snapshot.cards.len(), s.selected, max_rows)
-    for i in start..end {
-        let card = s.snapshot.cards[i].card
-        let label = sanitize_terminal_label("${card.id} [${card.status}] ${card.mode}")
-        if s.creating_card {
-            v.text_untrusted(label, .{ bold: i == s.selected })
-        } else {
-            v.button("card_$i", label, .Select(i), .{ width: .Fill, bold: i == s.selected })
-        }
-    }
-    if s.snapshot.cards.is_empty() { v.text("(no cards)", .{ dim: true }) }
-}
-
-priv fn draw_card_detail(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>) {
-    if s.creating_card {
-        v.text("New /solve card goal (Enter create, Esc cancel)", .{ bold: true })
-        let draft = sanitize_terminal_label(s.card_goal_input.text())
-        let display = if draft.is_empty() { "Enter goal for new normal card..." } else { draft }
-        v.input_box("new_card_goal", display, .{ is_placeholder: draft.is_empty() })
-    }
-    let .Some(item) = s.snapshot.cards.get_view(s.selected) else { return }
-    v.text_untrusted("Goal: ${item.card.goal}", .{ bold: true })
-    v.text_untrusted("Scope: ${item.card.scope_json}", .{})
-    v.text_untrusted("Status: ${item.card.status}  Base: ${item.card.base_commit_oid}", .{})
-    if item.revision is .Some(rev) {
-        v.text_untrusted("Revision ${rev.id} by ${rev.author_agent}", .{})
-        render_summary(mut v, rev.summary)
-    }
-    for citation in item.citations {
-        v.text_untrusted("${citation.path}:${citation.start_line}-${citation.end_line}  ${if citation.verified { "Fresh" } else { "Stale" }}", .{})
-    }
-    if !s.creating_card {
-        let is_terminal = match SolveStatus.from_str(item.card.status) {
-            .Some(st) => solve_terminal(st)
-            .None => false
-        }
-        let has_approve = item.card.status == "plan_ready"
-        let has_cites = !item.citations.is_empty()
-        if has_approve || !is_terminal || has_cites {
-            v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
-                if has_approve {
-                    v.button("approve", "Approve Plan", .ApproveRequest, .{})
-                }
-                if !is_terminal {
-                    v.button("check_stale", "Check Stale", .CheckStale, .{})
-                    v.button("cancel_card", "Cancel Card", .CancelRequest, .{})
-                }
-                if has_cites {
-                    v.button("jump_cite", "Jump Citation", .JumpToCitation, .{})
-                }
+            v.col(panel_box(th, compact, .Fixed { cells: left_w }, .Fill, false)) { mut v =>
+                draw_card_list(s, mut v, th, inner_h, compact)
+            }
+            v.col(panel_box(th, compact, .Fill, .Fill, s.creating_card)) { mut v =>
+                draw_card_detail(s, mut v, th, width, inner_h, compact)
             }
         }
     }
 }
 
-priv fn draw_evidence(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>, width: u16) {
+priv fn draw_card_list(
+    s: OrchestratorState,
+    mut v: tui.View<OrchestratorMsg>,
+    th: tui.Theme,
+    avail_rows: u64,
+    compact: bool,
+) {
+    emit_panel_header(mut v, "/solve Cards (${s.snapshot.cards.len()})", th, compact, false)
+    if avail_rows == 0 {
+        return
+    }
+    if s.snapshot.cards.is_empty() {
+        v.text("(no cards yet)", .{ width: .Fill, foreground: th.faint.foreground, dim: true })
+        return
+    }
+    let (start, end) = list_visible_window(s.snapshot.cards.len(), s.selected, avail_rows)
+    for i in start..end {
+        let card = s.snapshot.cards[i].card
+        let is_sel = i == s.selected
+        let marker = if is_sel { ">" } else { " " }
+        let label = sanitize_terminal_label("$marker ${card.id} [${card.status}]")
+        let pen = status_ink(th, card.status)
+        if s.creating_card {
+            v.text_untrusted(label, .{ width: .Fill, foreground: pen.foreground, attributes: pen.attributes, bold: is_sel })
+        } else {
+            v.button(
+                "card_$i",
+                label,
+                .Select(i),
+                .{
+                    width: .Fill,
+                    foreground: pen.foreground,
+                    background: if is_sel { th.selected } else { th.base },
+                    attributes: pen.attributes,
+                    padding: tui.Insets.zero(),
+                    bold: is_sel,
+                },
+            )
+        }
+    }
+}
+
+priv fn draw_card_detail(
+    s: OrchestratorState,
+    mut v: tui.View<OrchestratorMsg>,
+    th: tui.Theme,
+    width: u16,
+    avail_rows: u64,
+    compact: bool,
+) {
+    let header_title = if s.creating_card {
+        "New /solve Card"
+    } else if s.snapshot.cards.get_view(s.selected) is .Some(item) {
+        "Card Detail: ${sanitize_terminal_label(item.card.id)}"
+    } else {
+        "Getting Started"
+    }
+    emit_panel_header(mut v, header_title, th, compact, s.creating_card)
+    if avail_rows == 0 {
+        return
+    }
+    let used: u64 = 0
+    if s.creating_card {
+        let draft = sanitize_terminal_label(s.card_goal_input.text())
+        let display = if draft.is_empty() { "Enter goal for new /solve card..." } else { draft }
+        let cursor_col = input_cursor_col(s.card_goal_input, draft, v.width_method)
+        let inline_composer = compact || avail_rows < 4
+        let composer_h: u64 = if inline_composer { 2 } else { 4 }
+        if inline_composer {
+            v.text("[EDITING — Enter: create, Esc: cancel]", .{ width: .Fill, foreground: th.accent.foreground, bold: true })
+            v.input_box(
+                "new_card_goal",
+                display,
+                .{
+                    is_placeholder: draft.is_empty(),
+                    foreground: th.text.foreground,
+                    placeholder_color: th.faint.foreground,
+                    background: th.sunken,
+                    cursor_col,
+                    width: .Fill,
+                },
+            )
+        } else {
+            v.col(tui.Box {
+                width: .Fill,
+                height: .Fixed { cells: 4 },
+                background: th.sunken,
+                border: .Single,
+                border_color: th.border_focus,
+                padding: tui.Insets { left: 1, right: 1 },
+            }) { mut v =>
+                v.text("[EDITING — Enter: create, Esc: cancel]", .{ width: .Fill, foreground: th.accent.foreground, background: th.sunken, bold: true })
+                v.input_box(
+                    "new_card_goal",
+                    display,
+                    .{
+                        is_placeholder: draft.is_empty(),
+                        foreground: th.text.foreground,
+                        placeholder_color: th.faint.foreground,
+                        background: th.sunken,
+                        cursor_col,
+                        width: .Fill,
+                    },
+                )
+            }
+        }
+        used = saturating_add_u64(used, composer_h)
+    }
+    let .Some(item) = s.snapshot.cards.get_view(s.selected) else {
+        if !s.creating_card {
+            if used < avail_rows {
+                v.text("No /solve cards in this room yet.", .{ width: .Fill, foreground: th.text.foreground, bold: true })
+                used += 1
+            }
+            if used < avail_rows {
+                v.text("Press n to create a /solve card, or connect an agent via:", .{ width: .Fill, foreground: th.quiet.foreground })
+                used += 1
+            }
+            if used < avail_rows {
+                v.text("  ai_room --mcp-config", .{ width: .Fill, foreground: th.ok.foreground, bold: true })
+                used += 1
+            }
+            if used < avail_rows {
+                v.text("Tips: Left/Right or 1-5 switch tabs, Up/Down navigate, r refreshes.", .{ width: .Fill, foreground: th.faint.foreground })
+            }
+        }
+        return
+    }
+
+    let is_terminal = match SolveStatus.from_str(item.card.status) {
+        .Some(st) => solve_terminal(st)
+        .None => false
+    }
+    let has_approve = item.card.status == "plan_ready"
+    let has_cites = !item.citations.is_empty()
+    let show_buttons = !s.creating_card && (has_approve || !is_terminal || has_cites)
+    let btn_reserve: u64 = if show_buttons && avail_rows > used { 1 } else { 0 }
+    let body_limit = avail_rows.saturating_sub(btn_reserve)
+
+    if used < body_limit {
+        v.rich(.{ width: .Fill }) { mut v =>
+            v.span("Goal: ", tui.Style { foreground: th.quiet.foreground, bold: true })
+            v.span(sanitize_terminal_label(item.card.goal), tui.Style { foreground: th.text.foreground, bold: true })
+        }
+        used += 1
+    }
+    if used < body_limit {
+        let st_pen = status_ink(th, item.card.status)
+        v.rich(.{ width: .Fill }) { mut v =>
+            v.span("Status: ", tui.Style { foreground: th.quiet.foreground })
+            v.span(sanitize_terminal_label(item.card.status), tui.Style { foreground: st_pen.foreground, attributes: st_pen.attributes, bold: true })
+            v.span("  Mode: ", tui.Style { foreground: th.quiet.foreground })
+            v.span(sanitize_terminal_label(item.card.mode), tui.Style { foreground: th.text.foreground })
+            v.span("  Base: ", tui.Style { foreground: th.quiet.foreground })
+            v.span(sanitize_terminal_label(item.card.base_commit_oid), tui.Style { foreground: th.faint.foreground })
+        }
+        used += 1
+    }
+    if used < body_limit {
+        v.rich(.{ width: .Fill }) { mut v =>
+            v.span("Scope: ", tui.Style { foreground: th.quiet.foreground })
+            v.span(sanitize_terminal_label(item.card.scope_json), tui.Style { foreground: th.link.foreground })
+        }
+        used += 1
+    }
+    if item.revision is .Some(rev) {
+        if used < body_limit {
+            v.rich(.{ width: .Fill }) { mut v =>
+                v.span("Revision ${rev.id} ", tui.Style { foreground: th.title.foreground, bold: true })
+                v.span("by ", tui.Style { foreground: th.quiet.foreground })
+                v.span(sanitize_terminal_label(rev.author_agent), tui.Style { foreground: th.ok.foreground, bold: true })
+            }
+            used += 1
+        }
+        let cite_reserve: u64 = if item.citations.len() > 3 { 3 } else { item.citations.len() }
+        let md_budget = body_limit.saturating_sub(used + cite_reserve)
+        if md_budget > 0 {
+            used += render_summary_bounded(mut v, rev.summary, md_budget)
+        }
+    }
+    for citation in item.citations {
+        if used >= body_limit { break }
+        let fresh = citation.verified
+        let badge_pen = if fresh { th.ok } else { th.danger }
+        v.rich(.{ width: .Fill }) { mut v =>
+            v.span(
+                sanitize_terminal_label("${citation.path}:${citation.start_line}-${citation.end_line}  "),
+                tui.Style { foreground: th.link.foreground },
+            )
+            v.span(
+                if fresh { "Fresh" } else { "Stale" },
+                tui.Style { foreground: badge_pen.foreground, attributes: badge_pen.attributes, bold: true },
+            )
+        }
+        used += 1
+    }
+    if show_buttons && used < avail_rows {
+        let btn_pad = if width >= 100u16 { tui.Insets { left: 1, right: 1 } } else { tui.Insets.zero() }
+        v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 1 }) { mut v =>
+            if has_approve {
+                v.button("approve", "Approve Plan", .ApproveRequest, .{ emphasis: .Primary, padding: btn_pad })
+            }
+            if !is_terminal {
+                v.button(
+                    "check_stale",
+                    "Check Stale",
+                    .CheckStale,
+                    .{ foreground: th.link.foreground, background: th.raised, padding: btn_pad, bold: true },
+                )
+                v.button(
+                    "cancel_card",
+                    "Cancel Card",
+                    .CancelRequest,
+                    .{ foreground: th.danger.foreground, background: th.raised, padding: btn_pad, bold: true },
+                )
+            }
+            if has_cites {
+                v.button(
+                    "jump_cite",
+                    "Jump Citation",
+                    .JumpToCitation,
+                    .{ foreground: th.ok.foreground, background: th.raised, padding: btn_pad, bold: true },
+                )
+            }
+        }
+    }
+}
+
+priv fn draw_evidence(
+    s: OrchestratorState,
+    mut v: tui.View<OrchestratorMsg>,
+    th: tui.Theme,
+    width: u16,
+    content_h: u64,
+    compact: bool,
+) {
+    let panel_chrome: u64 = if compact { 1 } else { 4 }
+    let inner_h = content_h.saturating_sub(panel_chrome)
     if s.show_diff {
-        v.text("Commit diff (selected card base -> HEAD); v returns to files", .{ bold: true })
-        let lines = std.text.lines(s.diff_text)
-        let max = if v.height() > 3u16 { (v.height() - 3u16).to_u64() } else { 1 }
-        let start = if lines.is_empty() { 0 } else if s.scroll < lines.len() { s.scroll } else { lines.len() - 1 }
-        let end = if start + max < lines.len() { start + max } else { lines.len() }
-        let lexer = syntax.start("diff")
-        if start < end { for i in start..end { render_source_line(mut v, mut lexer, lines[i], i + 1) } }
+        v.col(panel_box(th, compact, .Fill, .Fill, false)) { mut v =>
+            emit_panel_header(mut v, "Commit diff (selected card base -> HEAD); v returns to files", th, compact, false)
+            if inner_h == 0 { return }
+            let lines = std.text.lines(s.diff_text)
+            let start = if lines.is_empty() { 0 } else if s.scroll < lines.len() { s.scroll } else { lines.len() - 1 }
+            let end = if start + inner_h < lines.len() { start + inner_h } else { lines.len() }
+            let lexer = syntax.start("diff")
+            if start < end {
+                for i in start..end {
+                    render_source_line(mut v, mut lexer, lines[i], i + 1)
+                }
+            }
+        }
         return
     }
     let active = s.screen.files.get_view(s.screen.selected_index)
     if width >= 70u16 {
+        let left_w: u16 = if width >= 100u16 { 34u16 } else { 28u16 }
         v.row(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { mut v =>
-            v.col(tui.Box { width: .Fixed { cells: 30 }, height: .Fill }) { mut v =>
-                v.text("Tracked files", .{ bold: true })
-                let page = if v.height() > 12u16 { 10 } else { 4 }
-                let start = if s.screen.selected_index > 3 { s.screen.selected_index - 3 } else { 0 }
-                let end = if start + page < s.screen.files.len() { start + page } else { s.screen.files.len() }
-                for i in start..end {
-                    v.text_untrusted("${if i == s.screen.selected_index { ">" } else { " " }} ${s.screen.files[i].path}", .{})
+            v.col(panel_box(th, compact, .Fixed { cells: left_w }, .Fill, false)) { mut v =>
+                emit_panel_header(mut v, "Tracked Files (${s.screen.files.len()})", th, compact, false)
+                if inner_h == 0 { return }
+                if s.screen.files.is_empty() {
+                    v.text("(no tracked files)", .{ width: .Fill, foreground: th.faint.foreground, dim: true })
+                } else {
+                    let (start, end) = list_visible_window(s.screen.files.len(), s.screen.selected_index, inner_h)
+                    for i in start..end {
+                        let is_sel = i == s.screen.selected_index
+                        let prefix = if is_sel { ">" } else { " " }
+                        let label = sanitize_terminal_label("$prefix ${s.screen.files[i].path}")
+                        v.button(
+                            "ev_file_$i",
+                            label,
+                            .SelectFile(i),
+                            .{
+                                width: .Fill,
+                                foreground: if is_sel { th.accent.foreground } else { th.text.foreground },
+                                background: if is_sel { th.selected } else { th.base },
+                                padding: tui.Insets.zero(),
+                                bold: is_sel,
+                            },
+                        )
+                    }
                 }
             }
-            v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-                draw_file_lines(active, s.scroll, s.highlight_path, s.highlight_start, s.highlight_end, mut v)
+            v.col(panel_box(th, compact, .Fill, .Fill, false)) { mut v =>
+                draw_file_lines(active, s.scroll, s.highlight_path, s.highlight_start, s.highlight_end, mut v, th, inner_h, compact)
             }
         }
     } else {
-        draw_file_lines(active, s.scroll, s.highlight_path, s.highlight_start, s.highlight_end, mut v)
+        v.col(panel_box(th, compact, .Fill, .Fill, false)) { mut v =>
+            draw_file_lines(active, s.scroll, s.highlight_path, s.highlight_start, s.highlight_end, mut v, th, inner_h, compact)
+        }
     }
 }
 
@@ -270,20 +804,39 @@ priv fn draw_file_lines(
     hl_start: u64,
     hl_end: u64,
     mut v: tui.View<OrchestratorMsg>,
+    th: tui.Theme,
+    avail_rows: u64,
+    compact: bool,
 ) {
-    let .Some(file) = active else { v.text("(no tracked files)", .{}); return }
-    let hl_active = hl_start > 0 && hl_end >= hl_start && file.path == hl_path
-    if hl_active {
-        v.text_untrusted("File: ${file.path}  [highlight ${hl_start}-${hl_end}]", .{ bold: true })
-    } else {
-        v.text_untrusted("File: ${file.path}", .{ bold: true })
+    let .Some(file) = active else {
+        emit_panel_header(mut v, "File Viewer", th, compact, false)
+        if avail_rows > 0 {
+            v.text("(no tracked files)", .{ width: .Fill, foreground: th.faint.foreground, dim: true })
+        }
+        return
     }
-    if !file.error.is_empty() { v.text_untrusted(file.error, .{}); return }
+    let hl_active = hl_start > 0 && hl_end >= hl_start && file.path == hl_path
+    let title = if hl_active {
+        "File: ${file.path}  [highlight ${hl_start}-${hl_end}]"
+    } else {
+        "File: ${file.path} (${file.lines.len()} lines)"
+    }
+    emit_panel_header(mut v, title, th, compact, hl_active)
+    if avail_rows == 0 {
+        return
+    }
+    if !file.error.is_empty() {
+        v.text_untrusted(file.error, .{ width: .Fill, foreground: th.danger.foreground })
+        return
+    }
+    if file.lines.is_empty() {
+        v.text("(empty file)", .{ width: .Fill, foreground: th.faint.foreground, dim: true })
+        return
+    }
     let lang = syntax_language(file.path)
     let lexer = syntax.start(lang)
-    let max = if v.height() > 3u16 { (v.height() - 3u16).to_u64() } else { 1 }
-    let start = if file.lines.is_empty() { 0 } else if scroll < file.lines.len() { scroll } else { file.lines.len() - 1 }
-    let end = if start + max < file.lines.len() { start + max } else { file.lines.len() }
+    let start = if scroll < file.lines.len() { scroll } else { file.lines.len() - 1 }
+    let end = if start + avail_rows < file.lines.len() { start + avail_rows } else { file.lines.len() }
     if start < end {
         for i in start..end {
             let line_no = file.lines[i].line_no
@@ -293,71 +846,380 @@ priv fn draw_file_lines(
     }
 }
 
-priv fn draw_leases(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>) {
-    v.text("Active leases (${s.snapshot.leases.len()}); d/u page", .{ bold: true })
-    let rows = if v.height() > 6u16 { (v.height() - 6u16).to_u64() } else { 0 }
-    let start = if s.snapshot.leases.is_empty() { 0 } else if s.scroll < s.snapshot.leases.len() { s.scroll } else { s.snapshot.leases.len() - 1 }
-    let end = if start + rows < s.snapshot.leases.len() { start + rows } else { s.snapshot.leases.len() }
-    if v.width() >= 75u16 {
-        let columns: Vec<tui.kit.TableCol> = [
-            tui.kit.TableCol { title: "Path", width: .Fixed { cells: 30 } },
-            tui.kit.TableCol { title: "Holder", width: .Fixed { cells: 20 } },
-            tui.kit.TableCol { title: "Card", width: .Fixed { cells: 20 } },
-        ]
-        tui.kit.table_header(mut v, "lease_headers", columns, tui.kit.TableState.new(), 1)
-        for i in start..end {
-            let lease = s.snapshot.leases[i]
-            tui.kit.table_row(mut v, i, false, 1) { mut v =>
-                tui.kit.table_cell(mut v, sanitize_terminal_label(lease.path), columns[0], .{}, 0)
-                tui.kit.table_cell(mut v, sanitize_terminal_label(lease.holder_agent), columns[1], .{}, 0)
-                tui.kit.table_cell(mut v, sanitize_terminal_label(lease.card_id), columns[2], .{}, 0)
+priv fn draw_budget_meter_row(
+    mut v: tui.View<OrchestratorMsg>,
+    th: tui.Theme,
+    label: str,
+    label_w: u16,
+    bar_w: u16,
+    permille: u16,
+) {
+    if bar_w == 0u16 {
+        v.text(label, .{ width: .Fill, foreground: th.text.foreground })
+        return
+    }
+    let fg = progress_color(th, permille)
+    v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 2 }) { mut v =>
+        v.text(label, .{ width: .Fixed { cells: label_w }, foreground: th.text.foreground })
+        v.progress(.{ width: .Fixed { cells: bar_w }, permille, foreground: fg, track_color: th.faint.foreground })
+    }
+}
+
+priv fn draw_leases(
+    s: OrchestratorState,
+    mut v: tui.View<OrchestratorMsg>,
+    th: tui.Theme,
+    width: u16,
+    content_h: u64,
+    compact: bool,
+) {
+    let policy = default_mcp_budget_policy()
+    let total_tokens = saturating_add_u64(s.snapshot.ledger.input_tokens_used, s.snapshot.ledger.output_tokens_used)
+    let calls_pm = ratio_permille(s.snapshot.ledger.calls_used, policy.max_calls)
+    let tok_pm = ratio_permille(total_tokens, policy.max_total_tokens)
+    let cost_pm = ratio_permille(s.snapshot.ledger.cost_micro_usd_used, policy.max_cost_micro_usd)
+    let calls_pct = calls_pm / 10u16
+    let tok_pct = tok_pm / 10u16
+    let cost_pct = cost_pm / 10u16
+
+    let calls_lbl = "Calls: ${format_u64_commas(s.snapshot.ledger.calls_used)} / ${format_u64_commas(policy.max_calls)} ($calls_pct%)"
+    let tok_lbl = "Tokens: ${format_u64_commas(total_tokens)} / ${format_u64_commas(policy.max_total_tokens)} ($tok_pct%)"
+    let cost_lbl = "Cost: ${format_u64_commas(s.snapshot.ledger.cost_micro_usd_used)} / ${format_u64_commas(policy.max_cost_micro_usd)} micro-USD ($cost_pct%)"
+
+    let use_compact = compact || content_h < 14
+    if use_compact {
+        let show_three_meters = content_h >= 7
+        let budget_rows: u64 = if show_three_meters { 4 } else { 3 }
+        let lease_rows = content_h.saturating_sub(budget_rows + 1)
+        v.col(tui.Box { width: .Fill, height: .Fill, background: th.base, padding: tui.Insets { left: 1, right: 1 } }) { mut v =>
+            v.text("Active leases (${s.snapshot.leases.len()}); PgUp/PgDn scroll", .{ width: .Fill, foreground: th.title.foreground, bold: true })
+            let start = if s.snapshot.leases.is_empty() { 0 } else if s.scroll < s.snapshot.leases.len() { s.scroll } else { s.snapshot.leases.len() - 1 }
+            let end = if start + lease_rows < s.snapshot.leases.len() { start + lease_rows } else { s.snapshot.leases.len() }
+            for i in start..end {
+                let lease = s.snapshot.leases[i]
+                v.text_untrusted("${lease.path} | ${lease.holder_agent} | ${lease.card_id}", .{ width: .Fill })
+            }
+            v.text("Budget ledger", .{ width: .Fill, foreground: th.title.foreground, bold: true })
+            if show_three_meters {
+                let inner_w: u16 = if width > 2u16 { width - 2u16 } else { 4u16 }
+                let label_w: u16 = if inner_w >= 86u16 { 48u16 }
+                    else if inner_w >= 66u16 { 44u16 }
+                    else if inner_w >= 46u16 { 34u16 }
+                    else if inner_w > 12u16 { inner_w - 12u16 }
+                    else { inner_w }
+                let rem_w: u16 = if inner_w > label_w + 2u16 { inner_w - label_w - 2u16 } else { 0u16 }
+                let bar_w: u16 = if rem_w > 44u16 { 44u16 } else { rem_w }
+                draw_budget_meter_row(mut v, th, calls_lbl, label_w, bar_w, calls_pm)
+                draw_budget_meter_row(mut v, th, tok_lbl, label_w, bar_w, tok_pm)
+                draw_budget_meter_row(mut v, th, cost_lbl, label_w, bar_w, cost_pm)
+            } else {
+                v.text(
+                    "$calls_lbl  $tok_lbl  $cost_lbl",
+                    .{ width: .Fill, foreground: th.text.foreground },
+                )
+                let compact_bar_w: u16 = if width > 6u16 {
+                    let avail_w = width - 4u16
+                    if avail_w > 36u16 { 36u16 } else { avail_w }
+                } else { 2u16 }
+                v.progress(.{ width: .Fixed { cells: compact_bar_w }, permille: calls_pm, foreground: progress_color(th, calls_pm), track_color: th.faint.foreground })
             }
         }
-    } else {
-        for i in start..end {
-            let lease = s.snapshot.leases[i]
-            v.text_untrusted("${lease.path} | ${lease.holder_agent} | ${lease.card_id}", .{})
+        return
+    }
+
+    let budget_h: u64 = 8
+    let leases_inner_h = content_h.saturating_sub(budget_h + 1 + 4)
+
+    v.col(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { mut v =>
+        v.col(panel_box(th, false, .Fill, .Fill, false)) { mut v =>
+            emit_panel_header(mut v, "Active Leases (${s.snapshot.leases.len()})  [↑/↓ or PgUp/PgDn: scroll]", th, false, false)
+            if leases_inner_h == 0 {
+                return
+            }
+            if s.snapshot.leases.is_empty() {
+                v.text("(no active file leases)", .{ width: .Fill, foreground: th.faint.foreground, dim: true })
+            } else if width >= 80u16 && leases_inner_h >= 2 {
+                let table_rows = leases_inner_h - 1
+                let start = if s.scroll < s.snapshot.leases.len() { s.scroll } else { s.snapshot.leases.len() - 1 }
+                let end = if start + table_rows < s.snapshot.leases.len() { start + table_rows } else { s.snapshot.leases.len() }
+                let columns: Vec<tui.kit.TableCol> = [
+                    tui.kit.TableCol { title: "Path", width: .Fixed { cells: 30 } },
+                    tui.kit.TableCol { title: "Holder", width: .Fixed { cells: 20 } },
+                    tui.kit.TableCol { title: "Card", width: .Fixed { cells: 20 } },
+                ]
+                tui.kit.table_header(mut v, "lease_headers", columns, tui.kit.TableState.new(), 1)
+                for i in start..end {
+                    let lease = s.snapshot.leases[i]
+                    tui.kit.table_row(mut v, i, false, 1) { mut v =>
+                        tui.kit.table_cell(mut v, sanitize_terminal_label(lease.path), columns[0], th.link.foreground, 0)
+                        tui.kit.table_cell(mut v, sanitize_terminal_label(lease.holder_agent), columns[1], th.ok.foreground, 0)
+                        tui.kit.table_cell(mut v, sanitize_terminal_label(lease.card_id), columns[2], th.text.foreground, 0)
+                    }
+                }
+            } else {
+                let start = if s.scroll < s.snapshot.leases.len() { s.scroll } else { s.snapshot.leases.len() - 1 }
+                let end = if start + leases_inner_h < s.snapshot.leases.len() { start + leases_inner_h } else { s.snapshot.leases.len() }
+                for i in start..end {
+                    let lease = s.snapshot.leases[i]
+                    v.text_untrusted("${lease.path} | ${lease.holder_agent} | ${lease.card_id}", .{ width: .Fill })
+                }
+            }
+        }
+
+        v.col(panel_box(th, false, .Fill, .Fixed { cells: budget_h.to_u16() }, false)) { mut v =>
+            emit_panel_header(mut v, "Budget ledger", th, false, false)
+            let inner_w: u16 = if width > 4u16 { width - 4u16 } else { 4u16 }
+            let label_w: u16 = if inner_w >= 86u16 { 48u16 }
+                else if inner_w >= 66u16 { 44u16 }
+                else if inner_w >= 46u16 { 34u16 }
+                else if inner_w > 12u16 { inner_w - 12u16 }
+                else { inner_w }
+            let rem_w: u16 = if inner_w > label_w + 2u16 { inner_w - label_w - 2u16 } else { 0u16 }
+            let bar_w: u16 = if rem_w > 44u16 { 44u16 } else { rem_w }
+
+            draw_budget_meter_row(mut v, th, calls_lbl, label_w, bar_w, calls_pm)
+            draw_budget_meter_row(mut v, th, tok_lbl, label_w, bar_w, tok_pm)
+            draw_budget_meter_row(mut v, th, cost_lbl, label_w, bar_w, cost_pm)
+            v.text(
+                "Input: ${format_u64_commas(s.snapshot.ledger.input_tokens_used)} / ${format_u64_commas(policy.max_input_tokens)}   Output: ${format_u64_commas(s.snapshot.ledger.output_tokens_used)} / ${format_u64_commas(policy.max_output_tokens)}",
+                .{ width: .Fill, foreground: th.quiet.foreground },
+            )
         }
     }
-    v.text("Budget ledger", .{ bold: true })
-    v.text("Calls: ${s.snapshot.ledger.calls_used}  Tokens: ${s.snapshot.ledger.input_tokens_used}/${s.snapshot.ledger.output_tokens_used}  Cost: ${s.snapshot.ledger.cost_micro_usd_used} micro-USD", .{})
-    let limit = default_mcp_budget_policy().max_calls
-    let used = if s.snapshot.ledger.calls_used >= limit { limit } else { s.snapshot.ledger.calls_used }
-    v.progress(.{ permille: (used * 1_000 / limit).to_u16() })
 }
 
-priv fn draw_history(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>, width: u16) {
-    v.text("History & Decisions", .{ bold: true })
+priv fn draw_history(
+    s: OrchestratorState,
+    mut v: tui.View<OrchestratorMsg>,
+    th: tui.Theme,
+    width: u16,
+    content_h: u64,
+    compact: bool,
+) {
     let query = sanitize_terminal_label(s.search.text())
-    v.input_box("history_search", query, .{ is_placeholder: query.is_empty() })
-    let page = if v.height() > 12u16 { 6 } else { 1 }
-    let start = s.history_selected
-    let end = if start + page < s.snapshot.history.len() { start + page } else { s.snapshot.history.len() }
-    for i in start..end {
-        let hit = s.snapshot.history[i]
-        let label = sanitize_terminal_label("${hit.card_id}: ${hit.goal}")
-        if s.searching {
-            v.text_untrusted(label, .{ bold: i == s.history_selected })
-        } else {
-            v.button("history_$i", label, .Select(i), .{ width: .Fill, bold: i == s.history_selected })
-        }
+    let search_display = if !query.is_empty() {
+        query
+    } else if s.searching {
+        "Type FTS5 query (Enter search, Esc cancel)..."
+    } else {
+        "Press / to search history & decisions..."
     }
-    if s.snapshot.history.get_view(s.history_selected) is .Some(hit) {
-        v.text_untrusted(hit.citation_paths, .{})
-        render_summary(mut v, hit.summary)
+    let cursor_col = input_cursor_col(s.search, query, v.width_method)
+    let search_bg = if s.searching { th.sunken } else { th.raised }
+    let search_hdr = if s.searching {
+        "[EDITING — Enter: search, Esc: cancel]"
+    } else {
+        "History & Decisions  [Press / to search]"
+    }
+    let use_compact = compact || content_h < 10
+    let search_h: u64 = if use_compact { 2 } else { 4 }
+
+    v.col(tui.Box { width: .Fill, height: .Fill, gap: if use_compact { 0 } else { 1 } }) { mut v =>
+        if use_compact {
+            v.text(search_hdr, .{ width: .Fill, foreground: if s.searching { th.accent.foreground } else { th.title.foreground }, bold: true })
+            if s.searching {
+                v.input_box(
+                    "history_search",
+                    search_display,
+                    .{
+                        is_placeholder: query.is_empty(),
+                        foreground: th.text.foreground,
+                        placeholder_color: th.faint.foreground,
+                        background: search_bg,
+                        cursor_col,
+                        width: .Fill,
+                    },
+                )
+            } else {
+                v.button(
+                    "history_search_trigger",
+                    search_display,
+                    .StartSearch,
+                    .{
+                        width: .Fill,
+                        foreground: if query.is_empty() { th.faint.foreground } else { th.text.foreground },
+                        background: search_bg,
+                        padding: tui.Insets.zero(),
+                    },
+                )
+            }
+        } else {
+            v.col(tui.Box {
+                width: .Fill,
+                height: .Fixed { cells: 4 },
+                background: search_bg,
+                border: .Single,
+                border_color: if s.searching { th.border_focus } else { th.border },
+                padding: tui.Insets { left: 1, right: 1 },
+            }) { mut v =>
+                v.text(
+                    search_hdr,
+                    .{
+                        width: .Fill,
+                        foreground: if s.searching { th.accent.foreground } else { th.title.foreground },
+                        background: search_bg,
+                        bold: true,
+                    },
+                )
+                if s.searching {
+                    v.input_box(
+                        "history_search",
+                        search_display,
+                        .{
+                            is_placeholder: query.is_empty(),
+                            foreground: th.text.foreground,
+                            placeholder_color: th.faint.foreground,
+                            background: search_bg,
+                            cursor_col,
+                            width: .Fill,
+                        },
+                    )
+                } else {
+                    v.button(
+                        "history_search_trigger",
+                        search_display,
+                        .StartSearch,
+                        .{
+                            width: .Fill,
+                            foreground: if query.is_empty() { th.faint.foreground } else { th.text.foreground },
+                            background: search_bg,
+                            padding: tui.Insets.zero(),
+                        },
+                    )
+                }
+            }
+        }
+
+        let gap_h: u64 = if use_compact { 0 } else { 1 }
+        let panel_chrome: u64 = if use_compact { 1 } else { 4 }
+        let inner_h = content_h.saturating_sub(search_h + gap_h + panel_chrome)
+
+        if width >= 70u16 {
+            let left_w: u16 = if width >= 100u16 { 38u16 } else { 30u16 }
+            v.row(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { mut v =>
+                v.col(panel_box(th, use_compact, .Fixed { cells: left_w }, .Fill, false)) { mut v =>
+                    emit_panel_header(mut v, "Matches (${s.snapshot.history.len()})", th, use_compact, false)
+                    if inner_h == 0 { return }
+                    if s.snapshot.history.is_empty() {
+                        v.text(
+                            if query.is_empty() { "Press / and type a query." } else { "(no matching history entries)" },
+                            .{ width: .Fill, foreground: th.faint.foreground, dim: true },
+                        )
+                    } else {
+                        let (start, end) = list_visible_window(s.snapshot.history.len(), s.history_selected, inner_h)
+                        for i in start..end {
+                            let hit = s.snapshot.history[i]
+                            let is_sel = i == s.history_selected
+                            let marker = if is_sel { ">" } else { " " }
+                            let label = sanitize_terminal_label("$marker ${hit.card_id}: ${hit.goal}")
+                            if s.searching {
+                                v.text_untrusted(label, .{ width: .Fill, foreground: if is_sel { th.accent.foreground } else { th.text.foreground }, bold: is_sel })
+                            } else {
+                                v.button(
+                                    "history_$i",
+                                    label,
+                                    .Select(i),
+                                    .{
+                                        width: .Fill,
+                                        foreground: if is_sel { th.accent.foreground } else { th.text.foreground },
+                                        background: if is_sel { th.selected } else { th.base },
+                                        padding: tui.Insets.zero(),
+                                        bold: is_sel,
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+                v.col(panel_box(th, use_compact, .Fill, .Fill, false)) { mut v =>
+                    emit_panel_header(mut v, "Decision Detail", th, use_compact, false)
+                    if inner_h == 0 { return }
+                    if s.snapshot.history.get_view(s.history_selected) is .Some(hit) {
+                        let used: u64 = 0
+                        if used < inner_h {
+                            v.rich(.{ width: .Fill }) { mut v =>
+                                v.span("Card: ", tui.Style { foreground: th.quiet.foreground })
+                                v.span(sanitize_terminal_label(hit.card_id), tui.Style { foreground: th.accent.foreground, bold: true })
+                            }
+                            used += 1
+                        }
+                        if used < inner_h {
+                            v.rich(.{ width: .Fill }) { mut v =>
+                                v.span("Goal: ", tui.Style { foreground: th.quiet.foreground })
+                                v.span(sanitize_terminal_label(hit.goal), tui.Style { foreground: th.text.foreground, bold: true })
+                            }
+                            used += 1
+                        }
+                        if !hit.citation_paths.is_empty() && used < inner_h {
+                            v.rich(.{ width: .Fill }) { mut v =>
+                                v.span("Paths: ", tui.Style { foreground: th.quiet.foreground })
+                                v.span(sanitize_terminal_label(hit.citation_paths), tui.Style { foreground: th.link.foreground })
+                            }
+                            used += 1
+                        }
+                        let rem = inner_h.saturating_sub(used)
+                        if rem > 0 && !hit.summary.is_empty() {
+                            render_summary(mut v, hit.summary, rem)
+                        }
+                    } else {
+                        v.text("Select a history match to inspect citations and summary.", .{ width: .Fill, foreground: th.faint.foreground, dim: true })
+                    }
+                }
+            }
+        } else {
+            v.col(panel_box(th, use_compact, .Fill, .Fill, false)) { mut v =>
+                emit_panel_header(mut v, "Matches (${s.snapshot.history.len()})", th, use_compact, false)
+                if inner_h == 0 { return }
+                let (start, end) = list_visible_window(s.snapshot.history.len(), s.history_selected, inner_h)
+                for i in start..end {
+                    let hit = s.snapshot.history[i]
+                    let is_sel = i == s.history_selected
+                    let label = sanitize_terminal_label("${hit.card_id}: ${hit.goal}")
+                    if s.searching {
+                        v.text_untrusted(label, .{ width: .Fill, bold: is_sel })
+                    } else {
+                        v.button("history_$i", label, .Select(i), .{ width: .Fill, padding: tui.Insets.zero(), bold: is_sel })
+                    }
+                }
+            }
+        }
     }
 }
 
-priv fn format_chat_line(msg: RoomMessageRecord) -> str {
-    let target = match msg.recipient_agent {
-        .Some(rec) => "@$rec"
+priv fn draw_chat_message(mut v: tui.View<OrchestratorMsg>, msg: RoomMessageRecord, th: tui.Theme) {
+    let safe_author = sanitize_terminal_label(msg.author_agent)
+    let safe_kind = sanitize_terminal_label(msg.kind)
+    let safe_body = sanitize_terminal_label(msg.body)
+    let a_pen = author_ink(th, msg.author_agent)
+    let has_rec = msg.recipient_agent is .Some(_)
+    let safe_target = match msg.recipient_agent {
+        .Some(rec) => sanitize_terminal_label("@$rec")
         .None => "@all"
     }
-    sanitize_terminal_label("[#${msg.id}] ${msg.author_agent} -> $target (${msg.kind}): ${msg.body}")
+    v.rich(.{ width: .Fill }) { mut v =>
+        v.span("[#${msg.id}] ", tui.Style { foreground: th.faint.foreground })
+        v.span(safe_author, tui.Style { foreground: a_pen.foreground, attributes: a_pen.attributes, bold: true })
+        v.span(" -> ", tui.Style { foreground: th.faint.foreground })
+        v.span(
+            safe_target,
+            if has_rec {
+                tui.Style { foreground: th.link.foreground, attributes: th.link.attributes, bold: true }
+            } else {
+                tui.Style { foreground: th.quiet.foreground }
+            },
+        )
+        v.span(" ($safe_kind): ", tui.Style { foreground: th.quiet.foreground })
+        emit_chat_body_spans(mut v, safe_body, th)
+    }
 }
 
-priv fn draw_chat(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>) {
-    v.text("Room Chat (${s.snapshot.messages.len()})  m:compose  j/k,d/u:scroll", .{ bold: true })
+priv fn draw_chat(
+    s: OrchestratorState,
+    mut v: tui.View<OrchestratorMsg>,
+    th: tui.Theme,
+    content_h: u64,
+    compact: bool,
+) {
     let draft = sanitize_terminal_label(s.chat_input.text())
     let input_text = if !draft.is_empty() {
         draft
@@ -366,18 +1228,110 @@ priv fn draw_chat(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>) {
     } else {
         "Press m to compose message as orchestrator..."
     }
-    v.input_box("chat_composer", input_text, .{ is_placeholder: draft.is_empty() })
-
-    let max_rows = if v.height() > 10u16 { (v.height() - 10u16).to_u64() } else { 1 }
-    if s.snapshot.messages.is_empty() {
-        v.text("(no messages yet)", .{ dim: true })
-        return
+    let cursor_col = input_cursor_col(s.chat_input, draft, v.width_method)
+    let comp_bg = if s.composing_chat { th.sunken } else { th.raised }
+    let comp_hdr = if s.composing_chat {
+        "[EDITING — Enter: send, Esc: cancel]  (use @agent to mention)"
+    } else {
+        "Room Chat (${s.snapshot.messages.len()})  [Press m to compose]"
     }
-    let start = if s.scroll < s.snapshot.messages.len() { s.scroll } else { s.snapshot.messages.len() - 1 }
-    let end = if start + max_rows < s.snapshot.messages.len() { start + max_rows } else { s.snapshot.messages.len() }
-    for i in start..end {
-        let line = format_chat_line(s.snapshot.messages[i])
-        v.text_untrusted(line, .{})
+    let use_compact = compact || content_h < 10
+    let comp_h: u64 = if use_compact { 2 } else { 4 }
+    let gap_h: u64 = if use_compact { 0 } else { 1 }
+    let panel_chrome: u64 = if use_compact { 1 } else { 4 }
+    let max_rows = content_h.saturating_sub(comp_h + gap_h + panel_chrome)
+
+    v.col(tui.Box { width: .Fill, height: .Fill, gap: if use_compact { 0 } else { 1 } }) { mut v =>
+        if use_compact {
+            v.text(comp_hdr, .{ width: .Fill, foreground: if s.composing_chat { th.accent.foreground } else { th.title.foreground }, bold: true })
+            if s.composing_chat {
+                v.input_box(
+                    "chat_composer",
+                    input_text,
+                    .{
+                        is_placeholder: draft.is_empty(),
+                        foreground: th.text.foreground,
+                        placeholder_color: th.faint.foreground,
+                        background: comp_bg,
+                        cursor_col,
+                        width: .Fill,
+                    },
+                )
+            } else {
+                v.button(
+                    "chat_composer_trigger",
+                    input_text,
+                    .StartChatCompose,
+                    .{
+                        width: .Fill,
+                        foreground: if draft.is_empty() { th.faint.foreground } else { th.text.foreground },
+                        background: comp_bg,
+                        padding: tui.Insets.zero(),
+                    },
+                )
+            }
+        } else {
+            v.col(tui.Box {
+                width: .Fill,
+                height: .Fixed { cells: 4 },
+                background: comp_bg,
+                border: .Single,
+                border_color: if s.composing_chat { th.border_focus } else { th.border },
+                padding: tui.Insets { left: 1, right: 1 },
+            }) { mut v =>
+                v.text(
+                    comp_hdr,
+                    .{
+                        width: .Fill,
+                        foreground: if s.composing_chat { th.accent.foreground } else { th.title.foreground },
+                        background: comp_bg,
+                        bold: true,
+                    },
+                )
+                if s.composing_chat {
+                    v.input_box(
+                        "chat_composer",
+                        input_text,
+                        .{
+                            is_placeholder: draft.is_empty(),
+                            foreground: th.text.foreground,
+                            placeholder_color: th.faint.foreground,
+                            background: comp_bg,
+                            cursor_col,
+                            width: .Fill,
+                        },
+                    )
+                } else {
+                    v.button(
+                        "chat_composer_trigger",
+                        input_text,
+                        .StartChatCompose,
+                        .{
+                            width: .Fill,
+                            foreground: if draft.is_empty() { th.faint.foreground } else { th.text.foreground },
+                            background: comp_bg,
+                            padding: tui.Insets.zero(),
+                        },
+                    )
+                }
+            }
+        }
+
+        v.col(panel_box(th, use_compact, .Fill, .Fill, false)) { mut v =>
+            emit_panel_header(mut v, "Messages (${s.snapshot.messages.len()})  [↑/↓ or PgUp/PgDn: scroll]", th, use_compact, false)
+            if max_rows == 0 {
+                return
+            }
+            if s.snapshot.messages.is_empty() {
+                v.text("(no messages yet — press m to post as orchestrator)", .{ width: .Fill, foreground: th.faint.foreground, dim: true })
+                return
+            }
+            let start = if s.scroll < s.snapshot.messages.len() { s.scroll } else { s.snapshot.messages.len() - 1 }
+            let end = if start + max_rows < s.snapshot.messages.len() { start + max_rows } else { s.snapshot.messages.len() }
+            for i in start..end {
+                draw_chat_message(mut v, s.snapshot.messages[i], th)
+            }
+        }
     }
 }
 
@@ -453,6 +1407,16 @@ priv fn classify_orchestrator_key(mut s: OrchestratorState, ev: terminal.Event) 
     if tui.matches_chord(tui.chord('3', 0), ev) { s.tab = 2; s.scroll = 0; return .Done(.Redraw) }
     if tui.matches_chord(tui.chord('4', 0), ev) { s.tab = 3; s.scroll = 0; return .Done(.Redraw) }
     if tui.matches_chord(tui.chord('5', 0), ev) { s.tab = 4; s.scroll = 0; return .Done(.Redraw) }
+    if tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0), ev) {
+        s.tab = (s.tab + 1) % 5
+        s.scroll = 0
+        return .Done(.Redraw)
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev) {
+        s.tab = if s.tab == 0 { 4 } else { s.tab - 1 }
+        s.scroll = 0
+        return .Done(.Redraw)
+    }
     if tui.matches_chord(tui.chord('n', 0), ev) && s.tab == 0 {
         s.creating_card = true
         s.card_goal_input.set_text("")
@@ -468,13 +1432,21 @@ priv fn classify_orchestrator_key(mut s: OrchestratorState, ev: terminal.Event) 
         s.composing_chat = true
         return .Done(.Redraw)
     }
-    if tui.matches_chord(tui.chord('j', 0), ev) {
-        if s.tab == 1 && s.screen.selected_index + 1 < s.screen.files.len() {
-            s.screen.selected_index += 1
-            s.scroll = 0
-            clear_citation_highlight(mut s)
+    if tui.matches_chord(tui.chord('j', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) {
+        if s.tab == 1 {
+            if s.show_diff {
+                let cap = max_scroll_offset(s)
+                if s.scroll < cap { s.scroll += 1 }
+            } else if s.screen.selected_index + 1 < s.screen.files.len() {
+                s.screen.selected_index += 1
+                s.scroll = 0
+                clear_citation_highlight(mut s)
+            }
         } else if s.tab == 0 && s.selected + 1 < s.snapshot.cards.len() {
             s.selected += 1
+        } else if s.tab == 2 {
+            let cap = max_scroll_offset(s)
+            if s.scroll < cap { s.scroll += 1 }
         } else if s.tab == 3 && s.history_selected + 1 < s.snapshot.history.len() {
             s.history_selected += 1
         } else if s.tab == 4 {
@@ -483,13 +1455,19 @@ priv fn classify_orchestrator_key(mut s: OrchestratorState, ev: terminal.Event) 
         }
         return .Done(.Redraw)
     }
-    if tui.matches_chord(tui.chord('k', 0), ev) {
-        if s.tab == 1 && s.screen.selected_index > 0 {
-            s.screen.selected_index -= 1
-            s.scroll = 0
-            clear_citation_highlight(mut s)
+    if tui.matches_chord(tui.chord('k', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) {
+        if s.tab == 1 {
+            if s.show_diff {
+                if s.scroll > 0 { s.scroll -= 1 }
+            } else if s.screen.selected_index > 0 {
+                s.screen.selected_index -= 1
+                s.scroll = 0
+                clear_citation_highlight(mut s)
+            }
         } else if s.tab == 0 && s.selected > 0 {
             s.selected -= 1
+        } else if s.tab == 2 && s.scroll > 0 {
+            s.scroll -= 1
         } else if s.tab == 3 && s.history_selected > 0 {
             s.history_selected -= 1
         } else if s.tab == 4 && s.scroll > 0 {
@@ -497,13 +1475,13 @@ priv fn classify_orchestrator_key(mut s: OrchestratorState, ev: terminal.Event) 
         }
         return .Done(.Redraw)
     }
-    if tui.matches_chord(tui.chord('d', 0), ev) {
+    if tui.matches_chord(tui.chord('d', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, 0), ev) {
         let cap = max_scroll_offset(s)
         let next = saturating_add_u64(s.scroll, 5)
         s.scroll = if next > cap { cap } else { next }
         return .Done(.Redraw)
     }
-    if tui.matches_chord(tui.chord('u', 0), ev) {
+    if tui.matches_chord(tui.chord('u', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev) {
         if s.scroll >= 5 { s.scroll -= 5 } else { s.scroll = 0 }
         return .Done(.Redraw)
     }
@@ -783,7 +1761,38 @@ priv fn jump_to_selected_citation(mut s: OrchestratorState) {
 pub fn update_orchestrator(mut s: OrchestratorState, msg: OrchestratorMsg, mut store: RoomStore) -> tui.Action needs { std.sys.Fs, std.sys.Clock } {
     match msg {
         .Tab(tab) => { if tab < 5 { s.tab = tab; s.scroll = 0 }; .Redraw }
-        .Select(index) => { if s.tab == 3 { s.history_selected = index } else { s.selected = index }; .Redraw }
+        .Select(index) => {
+            if s.tab == 3 {
+                if index < s.snapshot.history.len() { s.history_selected = index }
+            } else if s.tab == 1 {
+                if index < s.screen.files.len() {
+                    s.screen.selected_index = index
+                    s.scroll = 0
+                    clear_citation_highlight(mut s)
+                }
+            } else {
+                if index < s.snapshot.cards.len() { s.selected = index }
+            }
+            .Redraw
+        }
+        .SelectFile(index) => {
+            if index < s.screen.files.len() {
+                s.screen.selected_index = index
+                s.scroll = 0
+                clear_citation_highlight(mut s)
+            }
+            .Redraw
+        }
+        .StartSearch => {
+            s.tab = 3
+            s.searching = true
+            .Redraw
+        }
+        .StartChatCompose => {
+            s.tab = 4
+            s.composing_chat = true
+            .Redraw
+        }
         .ApproveRequest => { s.confirming = true; .Redraw }
         .ApproveCancel => { s.confirming = false; .Redraw }
         .ApproveConfirm => {

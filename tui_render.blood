@@ -1,11 +1,29 @@
 namespace ai_room
 
+priv fn syntax_tone_style(th: tui.Theme, tone: syntax.Tone, highlighted: bool) -> tui.Style {
+    let bg = if highlighted { th.selected } else { tui.Color {} }
+    match tone {
+        .Keyword => tui.Style { foreground: th.link.foreground, background: bg, attributes: th.link.attributes, bold: true }
+        .Type => tui.Style { foreground: th.warn.foreground, background: bg, attributes: th.warn.attributes, bold: true }
+        .Function => tui.Style { foreground: th.accent.foreground, background: bg, attributes: th.accent.attributes }
+        .StringLit => tui.Style { foreground: th.ok.foreground, background: bg, attributes: th.ok.attributes }
+        .Comment => tui.Style { foreground: th.quiet.foreground, background: bg, attributes: th.quiet.attributes, italic: true }
+        .Number | .Constant => tui.Style { foreground: th.warn.foreground, background: bg, attributes: th.warn.attributes }
+        .Property | .Parameter => tui.Style { foreground: th.link.foreground, background: bg, attributes: th.link.attributes }
+        .Operator | .Punctuation => tui.Style { foreground: th.quiet.foreground, background: bg }
+        .Addition => tui.Style { foreground: th.ok.foreground, background: bg, attributes: th.ok.attributes, bold: true }
+        .Deletion => tui.Style { foreground: th.danger.foreground, background: bg, attributes: th.danger.attributes }
+        .Info => tui.Style { foreground: th.accent.foreground, background: bg, attributes: th.accent.attributes, bold: true }
+        _ => tui.Style { foreground: th.text.foreground, background: bg }
+    }
+}
+
 /// Render a source line with byte-accurate lexer spans; every fragment is terminal-sanitized.
 pub fn render_source_line(mut v: tui.View<OrchestratorMsg>, mut lexer: syntax.Lexer, line: str, number: u64) {
     render_source_line_highlighted(mut v, mut lexer, line, number, false)
 }
 
-/// Render a source line with optional visual highlight for jumped citation ranges.
+/// Render a source line with real theme syntax colors and optional highlight for jumped citations.
 pub fn render_source_line_highlighted(
     mut v: tui.View<OrchestratorMsg>,
     mut lexer: syntax.Lexer,
@@ -13,37 +31,21 @@ pub fn render_source_line_highlighted(
     number: u64,
     highlighted: bool,
 ) {
+    let th = v.theme()
     let spans: Vec<syntax.Span> = []
     syntax.lex_line(mut lexer, line, mut spans)
-    v.rich(.{}) { mut v =>
+    let row_bg = if highlighted { th.selected } else { tui.Color {} }
+    v.rich(.{ width: .Fill, background: row_bg }) { mut v =>
         if highlighted {
-            v.span(">> $number | ", tui.Style { bold: true, reverse: true })
+            v.span(">> $number | ", tui.Style { foreground: th.accent.foreground, background: th.selected, bold: true })
         } else {
-            v.span("$number | ", .{ dim: true })
+            v.span("$number | ", tui.Style { foreground: th.faint.foreground, attributes: th.faint.attributes })
         }
         for sp in spans {
             if sp.end <= line.len() && sp.start <= sp.end {
                 let fragment: view str = line[sp.start..sp.end]
                 let safe = sanitize_terminal_label(fragment.to_owned())
-                let style = if highlighted {
-                    match sp.tone {
-                        .Keyword => tui.Style { bold: true, reverse: true }
-                        .Comment => tui.Style { dim: true, reverse: true }
-                        .Addition => tui.Style { bold: true, reverse: true }
-                        .Deletion => tui.Style { dim: true, reverse: true }
-                        .StringLit => tui.Style { italic: true, reverse: true }
-                        _ => tui.Style { reverse: true }
-                    }
-                } else {
-                    match sp.tone {
-                        .Keyword => tui.Style { bold: true }
-                        .Comment => tui.Style { dim: true }
-                        .Addition => tui.Style { bold: true }
-                        .Deletion => tui.Style { dim: true }
-                        .StringLit => tui.Style { italic: true }
-                        _ => tui.Style {}
-                    }
-                }
+                let style = syntax_tone_style(th, sp.tone, highlighted)
                 v.span(safe, style)
             }
         }
@@ -51,34 +53,158 @@ pub fn render_source_line_highlighted(
 }
 
 /// Parse Markdown events without rendering raw HTML or control sequences to the terminal.
-pub fn render_summary(mut v: tui.View<OrchestratorMsg>, summary: str) {
+pub fn render_summary(mut v: tui.View<OrchestratorMsg>, summary: str, max_lines: u64 = 0) {
+    let _ = render_summary_bounded(mut v, summary, max_lines)
+}
+
+/// Render sanitized Markdown blocks (headings, bullets, quotes, code blocks, rules) within an optional line budget.
+/// Pass `max_lines == 0` for unbounded rendering; returns the number of emitted lines.
+priv fn render_summary_bounded(
+    mut v: tui.View<OrchestratorMsg>,
+    summary: str,
+    max_lines: u64,
+) -> u64 {
+    let th = v.theme()
+    let emitted: u64 = 0
+    let quote_depth: u64 = 0
+    let pending_bullet = false
     md.parse_events(summary, .Gfm) { batch, _ =>
         for block in batch.events {
+            if max_lines > 0 && emitted >= max_lines { break }
             match block {
-                .Heading { text, .. } => {
+                .Quote { count } => {
+                    quote_depth = saturating_add_u64(quote_depth, count)
+                }
+                .EndQuote { count } => {
+                    quote_depth = if quote_depth >= count { quote_depth - count } else { 0 }
+                }
+                .Item { .. } => {
+                    pending_bullet = true
+                }
+                .EndItem | .EndList { .. } => {
+                    pending_bullet = false
+                }
+                .Heading { level, text } => {
+                    pending_bullet = false
                     let safe = safe_md_span(batch, text)
-                    v.text("$safe", .{ bold: true })
+                    let prefix = if level <= 1 { "# " } else if level == 2 { "## " } else { "### " }
+                    v.rich(.{ width: .Fill }) { mut v =>
+                        v.span(prefix, tui.Style { foreground: th.faint.foreground })
+                        v.span(safe, tui.Style { foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true })
+                    }
+                    emitted += 1
                 }
                 .Para { text, .. } => {
-                    let safe = safe_md_span(batch, text)
-                    v.text(safe, .{})
+                    let raw = md_span_raw_str(batch, text)
+                    let lines = std.text.lines(raw)
+                    for li in 0..lines.len() {
+                        if max_lines > 0 && emitted >= max_lines { break }
+                        let safe_line = sanitize_terminal_label(lines[li].clone())
+                        if quote_depth > 0 && pending_bullet && li == 0 {
+                            pending_bullet = false
+                            v.rich(.{ width: .Fill }) { mut v =>
+                                v.span("│ ", tui.Style { foreground: th.link.foreground, bold: true })
+                                v.span("• ", tui.Style { foreground: th.accent.foreground, bold: true })
+                                v.span(safe_line, tui.Style { foreground: th.quiet.foreground, italic: true })
+                            }
+                            emitted += 1
+                        } else if quote_depth > 0 {
+                            v.rich(.{ width: .Fill }) { mut v =>
+                                v.span("│ ", tui.Style { foreground: th.link.foreground, bold: true })
+                                v.span(safe_line, tui.Style { foreground: th.quiet.foreground, italic: true })
+                            }
+                            emitted += 1
+                        } else if pending_bullet && li == 0 {
+                            pending_bullet = false
+                            v.rich(.{ width: .Fill }) { mut v =>
+                                v.span("• ", tui.Style { foreground: th.accent.foreground, bold: true })
+                                v.span(safe_line, tui.Style { foreground: th.text.foreground })
+                            }
+                            emitted += 1
+                        } else if !safe_line.is_empty() || lines.len() == 1 {
+                            v.text(safe_line, .{ width: .Fill, foreground: th.text.foreground })
+                            emitted += 1
+                        }
+                    }
+                    pending_bullet = false
                 }
-                .Code { text, .. } => {
-                    let safe = safe_md_span(batch, text)
-                    v.text(safe, .{ dim: true })
+                .Code { info, text } => {
+                    pending_bullet = false
+                    let lang_raw = safe_md_span(batch, info).trim()
+                    let raw_code = md_span_raw_str(batch, text)
+                    let code_lines = std.text.lines(raw_code)
+                    let line_count = code_lines.len()
+                    if line_count > 1 && code_lines[line_count - 1].is_empty() {
+                        line_count -= 1
+                    }
+                    let lang = if lang_raw.is_empty() { "text" } else { lang_raw }
+                    let lexer = syntax.start(lang)
+                    for ci in 0..line_count {
+                        if max_lines > 0 && emitted >= max_lines { break }
+                        let code_line = code_lines[ci]
+                        let spans: Vec<syntax.Span> = []
+                        syntax.lex_line(mut lexer, code_line, mut spans)
+                        v.rich(.{ width: .Fill, background: th.sunken }) { mut v =>
+                            v.span("│ ", tui.Style { foreground: th.faint.foreground, background: th.sunken })
+                            if spans.is_empty() {
+                                let safe_code = sanitize_terminal_label(code_line.clone())
+                                v.span(safe_code, tui.Style { foreground: th.ok.foreground, background: th.sunken })
+                            } else {
+                                for sp in spans {
+                                    if sp.end <= code_line.len() && sp.start <= sp.end {
+                                        let frag: view str = code_line[sp.start..sp.end]
+                                        let safe_frag = sanitize_terminal_label(frag.to_owned())
+                                        let base_st = syntax_tone_style(th, sp.tone, false)
+                                        let fg = if base_st.foreground.is_default() { th.text.foreground } else { base_st.foreground }
+                                        v.span(safe_frag, tui.Style {
+                                            foreground: fg,
+                                            background: th.sunken,
+                                            attributes: base_st.attributes,
+                                            bold: base_st.bold,
+                                            italic: base_st.italic,
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                        emitted += 1
+                    }
                 }
-                .Item { .. } => v.text("-", .{ dim: true })
-                _ => ()
+                .Rule => {
+                    pending_bullet = false
+                    v.divider(.{ foreground: th.border })
+                    emitted += 1
+                }
+                .Table { text, .. } => {
+                    pending_bullet = false
+                    let raw_tbl = md_span_raw_str(batch, text)
+                    let tbl_lines = std.text.lines(raw_tbl)
+                    for ti in 0..tbl_lines.len() {
+                        if max_lines > 0 && emitted >= max_lines { break }
+                        let safe_tbl = sanitize_terminal_label(tbl_lines[ti].clone())
+                        v.text(safe_tbl, .{ width: .Fill, foreground: th.quiet.foreground })
+                        emitted += 1
+                    }
+                }
+                .Raw { .. } => {
+                    // Never emit raw HTML blocks to the terminal.
+                    pending_bullet = false
+                }
             }
         }
     }
+    emitted
 }
 
-priv fn safe_md_span(batch: md.Batch, sp: md.Span) -> str {
+priv fn md_span_raw_str(batch: md.Batch, sp: md.Span) -> str {
     let bytes = sp.slice(batch.text)
     let out = std.bytes.Bytes.new()
     out.push_bytes(bytes)
-    sanitize_terminal_label(std.bytes.Bytes.into_str_lossy(move out))
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn safe_md_span(batch: md.Batch, sp: md.Span) -> str {
+    sanitize_terminal_label(md_span_raw_str(batch, sp))
 }
 
 pub fn syntax_language(path: str) -> str {

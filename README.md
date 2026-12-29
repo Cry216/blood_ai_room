@@ -2,12 +2,12 @@
 
 [![CI](https://github.com/Cry216/blood_ai_room/actions/workflows/ci.yml/badge.svg)](https://github.com/Cry216/blood_ai_room/actions/workflows/ci.yml)
 [![Blood Toolchain](https://img.shields.io/badge/blood-0.0.25-8b0000)](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
-[![Tests](https://img.shields.io/badge/tests-85%2F85%20passing-brightgreen)](#verification--formal-proofs)
+[![Tests](https://img.shields.io/badge/tests-93%2F93%20passing-brightgreen)](#verification--formal-proofs)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **A single-binary, formally verified, evidence-first `/solve`, Room Chat, and loopback MCP orchestration hub written in native [Blood](https://github.com/anomalyco/blood) (`0.0.25`).**
 
-Connect heterogeneous coding agents (**Antigravity, Claude Code, Cursor, Codex, Devin, Capy AI, DeepSeek, or shell scripts**) to one shared local repository room with verified 1-based `HEAD` line citations, exclusive TTL file leases, hard budget caps, FTS5 decision history, `@mention` room chat, and a live 5-tab native TUI — zero Python/Node runtime required.
+Connect heterogeneous coding agents (**Antigravity, Claude Code, Cursor, Codex, Devin, Capy AI, DeepSeek, or shell scripts**) to one shared local repository room with verified 1-based `HEAD` line citations, exclusive TTL file leases, hard budget caps, FTS5 decision history, `@mention` room chat, a **built-in dark-mode Web UI (`http://127.0.0.1:<port>/`)**, and a live 5-tab native TUI — zero Python/Node runtime required.
 
 > **Pre-alpha notice:** Blood `0.x` and Windows support are experimental. Blood AI Room is **loopback-only (`127.0.0.1`)** and inspects local Git repositories **read-only** (no remote `git clone`/`fetch`, no public-internet TLS). On Windows, `pkg/bsqlite` enforces exclusive `LockFileEx` locking, so one process owns the SQLite database while all additional agents connect over loopback HTTP, `--mcp-proxy`, or `--call`.
 
@@ -24,7 +24,7 @@ flowchart LR
     end
 
     subgraph Hub["Single-Owner Process: ai_room --hub-tui (127.0.0.1)"]
-        API["Loopback HTTP-MCP Server\n(2025-11-25 & 2026-07-28, Bearer Auth,\nHost/Origin Guard, 19 Tools)"]
+        API["Loopback HTTP-MCP + Built-in Web UI\n(GET /, /api/*, POST /mcp, Bearer Auth,\nHost/Origin Guard, 19 Tools)"]
         CORE["/solve Engine + Lease & Budget Guard\n(Verified via pkg/verify)"]
         DB["RoomStore SQLite + FTS5\n(pkg/bsqlite, Migrations v1-v4)"]
         GIT["Read-Only Git, Diff & Symbol Engine\n(pkg/git + pkg/diff + pkg/syntax)"]
@@ -106,9 +106,9 @@ $env:AI_ROOM_TOKEN = "replace-with-a-random-local-secret"
 .\ai_room.exe --hub-tui "$PWD\room.db" C:\path\to\your\git-repo --port 8765
 ```
 
-- When `AI_ROOM_TOKEN` is set, all `/mcp` requests require `Authorization: Bearer <token>` (compared in constant time via `std.Redacted<str>`). The TUI header displays only `auth=bearer` or `auth=none`, never the token value.
-- Without `AI_ROOM_TOKEN`, the hub runs unauthenticated **on `127.0.0.1` loopback only**.
-- For headless operation without the TUI, run `--mcp-http <db_path> <repo_path> [--port <PORT>]`.
+- When `AI_ROOM_TOKEN` is set, all `/mcp` and `/api/*` requests require `Authorization: Bearer <token>` (compared in constant time via `std.Redacted<str>`). The TUI header displays only `auth=bearer` or `auth=none`, never the token value; opening `http://127.0.0.1:8765/` prompts for the token in browser `sessionStorage` without leaking any repo or DB data before unlock.
+- Without `AI_ROOM_TOKEN`, the hub and Web UI run unauthenticated **on `127.0.0.1` loopback only**.
+- For browser-only operation without the terminal TUI, run `--web <db_path> <repo_path> [--port <PORT>]` (alias for `--mcp-http`) and open **`http://127.0.0.1:8765/`**.
 
 ### 3. Generate Ready-to-Paste Agent Configs
 
@@ -174,11 +174,14 @@ Any agent with shell access can participate in `/solve` workflows, evidence quer
 # Poll room chat after cursor ID
 ./ai_room --call http://127.0.0.1:8765/mcp room_messages '{"after_id":0,"limit":50}'
 
-# Open a scoped /solve card (1..4 relative paths)
-./ai_room --call http://127.0.0.1:8765/mcp solve_create '{"card_id":"card-1","goal":"Audit parser bounds","mode":"normal","scope":["package.blood"]}'
+# Open a scoped /solve card (1..4 relative paths) — pass `-` to read JSON safely from stdin (recommended on Windows PowerShell 5.1)
+'{"card_id":"card-1","goal":"Audit parser bounds","mode":"normal","scope":["package.blood"]}' | ./ai_room --call http://127.0.0.1:8765/mcp solve_create -
+
+# Or read JSON payload from a file (`--file <path>`, UTF-8 BOM stripped automatically)
+./ai_room --call http://127.0.0.1:8765/mcp solve_create --file ./args.json
 ```
 
-`--call` pins the TCP destination to `127.0.0.1`, refuses non-loopback hosts (exiting with code `2`), refuses `3xx` redirects, sanitizes output bytes, and returns `0` on success or `1` on tool/transport error.
+`--call` pins the TCP destination to `127.0.0.1`, refuses non-loopback hosts (exiting with code `2`), refuses `3xx` redirects, supports `-` / `--stdin` and `--file <json_path>` (avoiding Windows PowerShell 5.1 argument splitting on spaces/Unicode), sanitizes output bytes, and returns `0` on success or `1` on tool/transport error.
 
 ---
 
@@ -210,19 +213,22 @@ Every tool enforces strict `@std.Json(deny_unknown_fields)` schemas. Protocol/sc
 
 ---
 
-## 5-Tab Native Orchestrator TUI
+## Built-in Web UI & 5-Tab Native Orchestrator TUI
 
-Start with `--hub-tui <db_path> <repo_path> [--port <PORT>]` (live MCP + TUI) or `--tui <repo_path> --db <db_path>` (local DB TUI). Every MCP `POST /mcp` wakes and refreshes the live TUI via `terminal.WakeChannel`.
+Start with `--hub-tui <db_path> <repo_path> [--port <PORT>]` (live MCP + 5-tab TUI + built-in Web UI at `http://127.0.0.1:<port>/`), `--web <db_path> <repo_path> [--port <PORT>]` (Web UI + MCP without terminal TUI), or `--tui <repo_path> --db <db_path>` (local DB TUI).
+
+- **Built-in Web UI (`http://127.0.0.1:<port>/`):** 100% offline self-contained dark-mode SPA embedded directly inside the `ai_room` binary (zero external CDNs, strict CSP `default-src 'none'`, `X-Frame-Options: DENY`, XSS-safe `textContent` rendering). Features a 3-column workspace (`/solve` board + create modal + budget/lease gauges, Card Details / Code & Diff with citation jump / History FTS5 search / Chaos Simulator, live `@mention` Room Chat, and 1-click Copy MCP Config). Mutations in the browser stay synchronized with `McpHub` and wake the live TUI immediately.
+- **Native 5-Tab TUI:** Framed panels with full theme colors (`pkg/syntax` tones, card status badges, chat roles & `@mention` highlights), clickable mouse tabs and file lists, arrow-key navigation, and framed input composers with visible cursor indicators.
 
 | Tab | View | Actions |
 |---|---|---|
-| `1:/solve` | Card list, goal/scope/status, latest revision Markdown summary, citation freshness | `n` create card, `x` cancel card (confirm + release leases), `g` jump to first citation, buttons for `Approve Plan` (blind confirm), `Check Stale`, `Cancel Card`, `Jump Citation` |
-| `2:Evidence` | Read-only syntax-highlighted tracked files at `HEAD` with 1-based line numbers and `[highlight start-end]` jump markers | `j`/`k` switch files, `d`/`u` scroll, `v` toggle read-only commit diff (selected card base -> `HEAD`) |
-| `3:Leases & Budget` | Active TTL file leases (`Path`, `Holder`, `Card`) + Budget ledger & call-cap progress bar | `d`/`u` page scroll |
-| `4:History` | FTS5 full-text search across recorded decisions, summaries, and cited paths | `/` enter search (safe FTS5 query handling), `j`/`k` select hit |
-| `5:Chat` | Live room chat & handoff feed (`[#id] author -> @recipient (kind): body`) | `m` compose message as `orchestrator` with `@mention` routing, `j`/`k` & `d`/`u` scroll |
+| `1:/solve` | Framed card list with colored statuses, goal/scope, Markdown summary, citation freshness & onboarding hint | `n` create card, `x` cancel card (confirm + release leases), `g` jump to first citation, buttons for `Approve Plan`, `Check Stale`, `Cancel Card`, `Jump Citation` |
+| `2:Evidence` | Clickable tracked file list + theme-colored syntax highlighting at `HEAD` with 1-based lines & citation highlight markers | `↑`/`↓` or `j`/`k` or click file, `PageUp`/`PageDown` or `d`/`u` scroll, `v` toggle colored commit diff |
+| `3:Leases & Budget` | Active TTL file leases (`Path`, `Holder`, `Card`) + 3 labeled budget progress gauges (`Calls`, `Tokens`, `Cost`) | `PageUp`/`PageDown` or `d`/`u` page scroll |
+| `4:History` | Framed FTS5 search input + full-text decision results & Markdown summaries | `/` or click search input, `↑`/`↓` or `j`/`k` select hit |
+| `5:Chat` | Color-coded live room chat & handoff feed (`[#id] author -> @recipient (kind): body`) | `m` or click compose as `orchestrator` with `@mention` routing, `↑`/`↓` & `PageUp`/`PageDown` scroll |
 
-**Global keys:** `1`–`5` switch tabs · `j`/`k` navigate · `d`/`u` page scroll (5 lines) · `/` history search · `r` refresh from `RoomStore` · `q` quit (stops HTTP server cleanly, checkpoints WAL, releases SQLite owner).
+**Global keys:** `1`–`5` or `←`/`→` or mouse click switch tabs · `↑`/`↓` or `j`/`k` navigate · `PageUp`/`PageDown` or `d`/`u` scroll · `/` history search · `r` refresh · `q` quit (stops HTTP server cleanly, checkpoints WAL, releases SQLite owner).
 
 ---
 
@@ -238,13 +244,14 @@ ai_room --status <db_path>                                 Inspect RoomStore sch
 ai_room --solve-check <mode> <relative-path>               Validate /solve mode and relative file scope
 ai_room --sim-seed <SEED> [--steps <N>]                    Run deterministic multi-agent chaos simulation (1..=10000 steps)
 ai_room --symbol-check <repo> <base> <head> <path> <start> <end> [quote]  Check semantic symbol staleness across commits
-ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]   Headless loopback HTTP-MCP hub (default port 8300)
+ai_room --mcp-http <db_path> <repo_path> [--port <PORT>]   Headless loopback HTTP-MCP + Web UI hub (default port 8300)
+ai_room --web <db_path> <repo_path> [--port <PORT>]        Alias for --mcp-http (prints Web UI: http://127.0.0.1:<port>/)
 ai_room --mcp-stdio <db_path> <repo_path>                  Standalone single-owner stdio MCP server
 ai_room --mcp-proxy <loopback_url>                         Loopback stdio-to-HTTP proxy for existing hub
 ai_room --mcp-config [--port <PORT>] [--url <loopback_url>] Print ready-to-paste client configs (no token leak)
-ai_room --call <loopback_url> <tool_name> [json_args]      One-shot stateless 2026-07-28 MCP tool call
+ai_room --call <loopback_url> <tool_name> [json_args | - | --stdin | --file <path>]  One-shot stateless 2026-07-28 MCP tool call
 ai_room --tui <repo_path> [--db <db_path>]                 Read-only Git viewer or local Orchestrator TUI
-ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]    Single-owner 5-tab TUI + loopback HTTP-MCP hub
+ai_room --hub-tui <db_path> <repo_path> [--port <PORT>]    Single-owner 5-tab TUI + HTTP-MCP + built-in Web UI hub
 ai_room --help                                             Show CLI usage
 ```
 
@@ -261,7 +268,7 @@ blood test --show-output
 blood build ai_room.main -o ./ai_room
 ```
 
-Verified suite status (**`85/85` tests passing, `0` lint findings**):
+Verified suite status (**`93/93` tests passing, `0` lint findings**):
 - **Exhaustive `/solve` Protocol Verification (`solve_verify_tests.blood`, `pkg/verify`):**
   - Normal protocol safety (`solve-safety` folded & `solve-exact` exact): **`112` states, `259` edges, depth `12`** — `PROVED` (no stale acceptance, no self-review, no unauthorized arbitration, no budget bypass).
   - Temporal liveness (`solve-live`): **`112` states, `259` edges, depth `11`** — `PROVED` (every path reaches a terminal state; zero deadlocks or unbounded dispute loops).

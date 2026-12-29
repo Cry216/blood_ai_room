@@ -25,6 +25,11 @@ test "Web UI shell is offline and no data or secret leaks before authorization" 
             assert !html.contains("https://") && !html.contains(secret) && !html.contains(fx.commit1_oid)
             assert !html.contains("Minimal local fixture") && !html.contains("innerHTML")
             assert html.contains("sessionStorage") && html.contains("textContent")
+            assert html.contains("steps.max='2000'") && html.contains("S.view==='chaos'")
+            assert html.contains("function newCard(){if(!S.data)")
+            assert html.contains("function renderView(force=false){if(!S.data)return;")
+            assert html.contains("function wipeWorkspace()") && html.contains("const seq=++codeSeq,isDiff=S.diff")
+            assert html.contains("const diffCls=isDiff?")
             let evil_host = http.Call.execute(http.ClientRequest.get("http://evil.com/"))?
             assert evil_host.status == 403
             let evil_origin = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/").with_header("Origin", "https://evil.com")?)?
@@ -77,6 +82,8 @@ test "Web JSON routes fail closed before body or SQLite and sanitize hostile FTS
                 assert hostile.status == 200 && !hostile.text()?.contains(secret)
                 let limit = http.Call.execute(web_test_post("http://127.0.0.1:8300/api/history", r#"{"query":"test","limit":101}"#, secret)?)?
                 assert limit.status == 400
+                let zero_limit = http.Call.execute(web_test_post("http://127.0.0.1:8300/api/history", r#"{"query":"test","limit":0}"#, secret)?)?
+                assert zero_limit.status == 400
                 let missing = http.Call.execute(web_test_post("http://127.0.0.1:8300/api/check-stale", r#"{"card_id":"missing"}"#, secret)?)?
                 assert missing.status == 404
             }
@@ -84,6 +91,39 @@ test "Web JSON routes fail closed before body or SQLite and sanitize hostile FTS
         let store = RoomStore.open(db_path)?
         defer RoomStore.close(move store)
         assert store.get_card("fts-web")? is .Some(_)
+    }
+}
+
+test "Web history scopes FTS5 query to active room in SQL and overview handles IPv6 Host fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("web_multiroom_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        let db_path = std.path.join(tmp.path(), "multi.db")
+        {
+            let store = RoomStore.open(db_path)?
+            defer RoomStore.close(move store)
+            let _ = store.create_room("other-room", "Other", "/other/path")?
+            // Seed 8 foreign matching cards (> any heuristic over-fetch factor for limit=1)
+            for i in 1..=8u64 {
+                let _ = store.create_card(NewSolveCard { id: "foreign-$i", room_id: "other-room", goal: "SharedTokenAlpha", base_commit_oid: fx.commit1_oid.clone() })?
+            }
+        }
+        let state = open_mcp_http_state(db_path, fx.repo_dir)?
+        let cfg = McpHttpConfig {}
+        provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+            let created = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("1", "solve_create", r#"{"card_id":"active-1","goal":"SharedTokenAlpha","mode":"normal","scope":["src/budget.txt"]}"#), "")?)?
+            assert created.status == 200
+            let h = http.Call.execute(web_test_post("http://127.0.0.1:8300/api/history", r#"{"query":"SharedTokenAlpha","limit":1}"#, "")?)?
+            assert h.status == 200
+            let htxt = h.text()?
+            assert htxt.contains("active-1") && !htxt.contains("foreign-")
+            assert web_config_fallback_url("[::1]:8765") == "http://127.0.0.1:8765/mcp"
+            assert web_config_fallback_url("[::1]") == "http://127.0.0.1:8300/mcp"
+            let v6 = http.Call.execute(http.ClientRequest.get("http://[::1]:8765/api/overview"))?
+            assert v6.status == 200
+            assert v6.text()?.contains("http://127.0.0.1:8765/mcp")
+        }
     }
 }
 
