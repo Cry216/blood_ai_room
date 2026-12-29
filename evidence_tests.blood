@@ -406,3 +406,117 @@ test "refresh_card_staleness marks touched card stale in on-disk bsqlite after H
         }
     }
 }
+
+priv struct SemanticFixture {
+    repo_dir: str
+    base: str
+    mutated: str
+    shifted: str
+    renamed: str
+    blob: str
+}
+
+priv fn semantic_test_commit(git_dir: str, blob: git.Oid, parent: Option<git.Oid>) -> git.Oid needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src = std.bytes.Bytes.new()
+    push_tree_entry(mut src, "100644", "anchor.blood", blob)
+    let src_oid = write_loose_object(git_dir, .Tree, src.view_of())?
+    let root = std.bytes.Bytes.new()
+    push_tree_entry(mut root, "40000", "src", src_oid)
+    let tree_oid = write_loose_object(git_dir, .Tree, root.view_of())?
+    let parent_line = match parent { .Some(oid) => "parent ${oid.to_hex()}\n", .None => "" }
+    let commit = "tree ${tree_oid.to_hex()}\n${parent_line}author Fixture <fixture@local.invalid> 1735390000 +0000\ncommitter Fixture <fixture@local.invalid> 1735390000 +0000\n\nSemantic fixture\n"
+    write_loose_object(git_dir, .Commit, std.bytes.of_str(commit).view_of())?
+}
+
+priv fn create_semantic_fixture(root: str) -> SemanticFixture needs { std.sys.Fs } fails { std.sys.IoError } {
+    let repo_dir = std.path.join(root, "semantic_fixture")
+    let git_dir = std.path.join(repo_dir, ".git")
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "refs/heads"))?
+    std.sys.Fs.make_dir_all(std.path.join(git_dir, "objects"))?
+    let before = "fn target(x: u64) {\n    let keep = x\n    let sibling = 1\n}\n"
+    let changed = "fn target(x: u64) {\n    let keep = x\n    let sibling = 2\n}\n"
+    let moved = "// docs only\n\nfn target(x: u64) {\n    let keep = x\n    let sibling = 1\n}\n"
+    let renamed = "fn different(x: u64) {\n    let keep = x\n    let sibling = 1\n}\n"
+    let old_blob = write_loose_object(git_dir, .Blob, std.bytes.of_str(before).view_of())?
+    let changed_blob = write_loose_object(git_dir, .Blob, std.bytes.of_str(changed).view_of())?
+    let moved_blob = write_loose_object(git_dir, .Blob, std.bytes.of_str(moved).view_of())?
+    let renamed_blob = write_loose_object(git_dir, .Blob, std.bytes.of_str(renamed).view_of())?
+    let base = semantic_test_commit(git_dir, old_blob, .None)?
+    let mutated = semantic_test_commit(git_dir, changed_blob, .Some(base))?
+    let shifted = semantic_test_commit(git_dir, moved_blob, .Some(base))?
+    let renamed_oid = semantic_test_commit(git_dir, renamed_blob, .Some(base))?
+    std.sys.write_text(std.path.join(git_dir, "HEAD"), "ref: refs/heads/main\n")?
+    std.sys.write_text(std.path.join(git_dir, "refs/heads/main"), "${mutated.to_hex()}\n")?
+    std.sys.write_text(std.path.join(git_dir, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n")?
+    SemanticFixture { repo_dir, base: base.to_hex(), mutated: mutated.to_hex(), shifted: shifted.to_hex(), renamed: renamed_oid.to_hex(), blob: old_blob.to_hex() }
+}
+
+priv fn semantic_test_request(fx: SemanticFixture, head: str) -> SemanticCitationRequest {
+    SemanticCitationRequest { repo_path: fx.repo_dir.clone(), base_rev: fx.base.clone(), head_rev: head.clone(),
+        path: "src/anchor.blood", start_line: 2, end_line: 2, quote: "let keep = x" }
+}
+
+test "semantic citation catches sibling logic edit missed by line-hunk verification" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_semantic_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_semantic_fixture(tmp.path())?
+        let cites: Vec<CitationRecord> = [CitationRecord { id: 1, path: "src/anchor.blood", start_line: 2, end_line: 2,
+            quote: "let keep = x", blob_oid: fx.blob.clone() }]
+        let line_only = check_citation_staleness(fx.repo_dir, fx.base, fx.mutated, cites.view_of())?
+        assert line_only.len() == 1 && line_only[0].status == .Fresh
+        assert check_citation_staleness_semantic(semantic_test_request(fx, fx.mutated))?
+            is .SymbolMutated { symbol: "target", body_changed: true, signature_changed: false, .. }
+        assert check_citation_staleness_semantic(semantic_test_request(fx, fx.base))? is .ExactFresh { .. }
+        assert check_citation_staleness_semantic(semantic_test_request(fx, fx.shifted))?
+            is .CosmeticShift { symbol: .Some("target"), new_start: 4, new_end: 4 }
+        assert check_citation_staleness_semantic(semantic_test_request(fx, fx.renamed))?
+            is .SymbolRemoved { old_symbol: "target", .. }
+        let db = RoomStore.open(std.path.join(tmp.path(), "semantic.db"))?
+        defer RoomStore.close(move db)
+        let _ = db.create_room("semantic-room", "semantic_fixture", fx.repo_dir)?
+        let _ = db.create_card(NewSolveCard { id: "mutated", room_id: "semantic-room", goal: "mutation",
+            status: "in_review", base_commit_oid: fx.base.clone() })?
+        let _ = db.create_card(NewSolveCard { id: "cosmetic", room_id: "semantic-room", goal: "shift",
+            status: "in_review", base_commit_oid: fx.base.clone() })?
+        let _ = db.create_card(NewSolveCard { id: "renamed", room_id: "semantic-room", goal: "rename",
+            status: "in_review", base_commit_oid: fx.base.clone() })?
+        let new_cites: Vec<NewCitation> = [NewCitation { path: "src/anchor.blood", start_line: 2, end_line: 2,
+            quote: "let keep = x", verified: true, blob_oid: fx.blob.clone() }]
+        for card_id in ["mutated", "cosmetic", "renamed"] {
+            let _ = db.record_revision_with_evidence(NewRevision { card_id: card_id.clone(), commit_oid: fx.base.clone(),
+                author_agent: "agent-a", summary: "original citation" }, new_cites.view_of(), .None)?
+        }
+        let report = refresh_card_staleness(mut db, fx.repo_dir, "mutated")?
+        assert report.is_stale && report.stale_reason.contains("symbol mutated: target (body changed)")
+        let .Some(card) = db.get_card("mutated")? else { assert false; return }
+        assert card.status == "stale"
+        set_repo_head(fx.repo_dir, fx.shifted)?
+        let cosmetic = refresh_card_staleness(mut db, fx.repo_dir, "cosmetic")?
+        assert !cosmetic.is_stale && cosmetic.checks[0].status == .Shifted { new_start: 4, new_end: 4 }
+        set_repo_head(fx.repo_dir, fx.renamed)?
+        let renamed_report = refresh_card_staleness(mut db, fx.repo_dir, "renamed")?
+        assert renamed_report.is_stale && renamed_report.stale_reason.contains("symbol removed: target")
+    }
+}
+
+test "semantic citation handles bad revision, missing paths and binary data without trapping" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_semantic_bad_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_semantic_fixture(tmp.path())?
+        let req = semantic_test_request(fx, fx.mutated)
+        req.head_rev = "bad-ref"
+        assert (try check_citation_staleness_semantic(req)) is .Err(.InvalidRevision { .. })
+        let missing = semantic_test_request(fx, fx.mutated)
+        missing.path = "src/not-here.blood"
+        assert check_citation_staleness_semantic(missing)? is .TextStale { .. }
+        let binary = create_two_commit_fixture_repo(tmp.path())?
+        let binary_req = SemanticCitationRequest { repo_path: binary.repo_dir.clone(), base_rev: binary.commit1_oid.clone(),
+            head_rev: binary.commit2_oid.clone(), path: "src/bin_turn.txt", start_line: 1, end_line: 1, quote: "plain utf8 line 1" }
+        assert check_citation_staleness_semantic(binary_req)? is .TextStale { .. }
+        let invalid_utf8 = SemanticCitationRequest { repo_path: binary.repo_dir.clone(), base_rev: binary.commit1_oid.clone(),
+            head_rev: binary.commit2_oid.clone(), path: "src/bad_utf8.txt", start_line: 1, end_line: 1, quote: "utf8 text line 1" }
+        assert check_citation_staleness_semantic(invalid_utf8)? is .TextStale { .. }
+    }
+}

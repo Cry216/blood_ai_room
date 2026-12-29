@@ -13,8 +13,8 @@ priv fn SimRng.next(mut rng: SimRng) -> u64 {
 @derive(Copy, Eq, Show)
 priv enum SimViolation { DoubleLease, StaleAcceptance, SelfReview, ArbiterConflict, BudgetCeiling, TerminalMutation }
 
-@derive(Eq, Show)
-priv struct SimReport {
+@derive(std.Json, Eq, Show)
+pub struct SimReport {
     seed: u64
     steps: u64
     actions: u64 = 0
@@ -28,7 +28,7 @@ priv struct SimReport {
     disputes: u64 = 0
     budget_halts: u64 = 0
     terminal_outcomes: u64 = 0
-    modes_seen: Vec<SolveMode>
+    modes_seen: Vec<str>
     violations: Vec<str>
     trace_hash: str
 }
@@ -84,7 +84,7 @@ priv fn sim_event(card: SolveCard, agent: str, roll: u64) -> SolveEvent {
     }
 }
 
-priv fn run_chaos_simulation(seed: u64, steps: u64) -> SimReport {
+pub fn run_chaos_simulation(seed: u64, steps: u64) -> SimReport {
     let rng = SimRng { state: seed }
     let policy = BudgetPolicy { max_calls: 2, max_input_tokens: 8, max_output_tokens: 8,
         max_total_tokens: 16, max_cost_micro_usd: 8 }
@@ -104,7 +104,7 @@ priv fn run_chaos_simulation(seed: u64, steps: u64) -> SimReport {
         let roll = rng.next()
         let idx = step % 4
         let mode = cards[idx].mode
-        if !report.modes_seen.contains(mode) { report.modes_seen.push(mode) }
+        if !report.modes_seen.contains(mode.as_str()) { report.modes_seen.push(mode.as_str()) }
         now += 1
         let prior_lease_count = leases.items.len()
         leases.items.retain { lease => lease.expires_at_ns > now }

@@ -114,7 +114,7 @@ test "MCP dual-era lifecycle: 2025-11-25 handshake and 2026-07-28 stateless disc
         let list_resp = mcp_test_send_one(mut hub, mut s2025, mcp_test_rpc_req("2", "tools/list", "{}"))?
         let list_val = mcp_test_result_val(list_resp)?
         let .Some(tools_arr) = list_val.get_view("tools") else { assert false; return }
-        assert tools_arr.len() == 17
+        assert tools_arr.len() == 19
 
         let call_resp = mcp_test_send_one(mut hub, mut s2025, mcp_test_legacy_tool_call("3", "evidence_list", "{}"))?
         let call_val = mcp_test_result_val(call_resp)?
@@ -786,6 +786,74 @@ test "MCP room_post, room_messages cursor/mentions, and solve_cancel lease relea
             assert st_json.contains("\"cancelled\"")
             let msgs = store.list_messages_since("room:two_commit_repo", 0, 50, .Some("c-cancel"), .None)?
             assert msgs.len() == 2 && msgs[1].kind == "system" && msgs[1].body.contains("superseded by v2")
+        }
+    }
+}
+
+test "MCP semantic evidence and deterministic room simulation expose validated structured tools" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_mcp_semantic_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_semantic_fixture(tmp.path())?
+        let hub = McpHub.open(std.path.join(tmp.path(), "semantic-mcp.db"), fx.repo_dir)?
+        defer McpHub.close(move hub)
+        let session = new_mcp_session()?
+        let list = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_req("1", "tools/list", ""))?)?
+        let .Some(tools) = list.get_view("tools") else { assert false; return }
+        assert tools.len() == 19
+        let symbol_tool = false
+        let simulate_tool = false
+        for i in 0..tools.len() {
+            let .Some(item) = tools.at_view(i) else { assert false; return }
+            let .Some(name) = item.get_view("name") else { assert false; return }
+            if name.as_str() == .Some("evidence_symbol_check") { symbol_tool = true }
+            if name.as_str() == .Some("room_simulate") { simulate_tool = true }
+        }
+        assert symbol_tool && simulate_tool
+
+        let heads: [str; 3] = [fx.base.clone(), fx.shifted.clone(), fx.mutated.clone()]
+        let expected: [str; 3] = ["exact_fresh", "cosmetic_shift", "symbol_mutated"]
+        for i in 0..3u64 {
+            let req = "{\"base_rev\":\"${fx.base}\",\"head_rev\":\"${heads[i]}\",\"path\":\"src/anchor.blood\",\"start_line\":2,\"end_line\":2,\"quote\":\"let keep = x\"}"
+            let result = mcp_test_result_val(mcp_test_send_one(mut hub, mut session,
+                mcp_test_modern_tool_call("2", "evidence_symbol_check", req))?)?
+            assert !mcp_test_is_tool_error(result)
+            let .Some(sc) = result.get_view("structuredContent") else { assert false; return }
+            assert sc.get_view("status") is .Some(status) && status.as_str() == .Some(expected[i].clone())
+            if i == 2 { assert sc.get_view("body_changed") is .Some(changed) && changed.as_bool() == .Some(true) }
+            if i == 1 { assert sc.get_view("new_start") is .Some(line) && line.as_u64() == .Some(4) }
+        }
+        let invalid = r#"{"base_rev":"bad-ref","head_rev":"HEAD","path":"src/anchor.blood","start_line":2,"end_line":2}"#
+        let bad = mcp_test_result_val(mcp_test_send_one(mut hub, mut session,
+            mcp_test_modern_tool_call("3", "evidence_symbol_check", invalid))?)?
+        assert mcp_test_is_tool_error(bad)
+        assert mcp_test_first_text(bad).contains("InvalidRevision")
+        let traversal = r#"{"base_rev":"HEAD","head_rev":"HEAD","path":"../escape","start_line":2,"end_line":2}"#
+        let path_err = mcp_test_result_val(mcp_test_send_one(mut hub, mut session,
+            mcp_test_modern_tool_call("4", "evidence_symbol_check", traversal))?)?
+        assert mcp_test_is_tool_error(path_err)
+        let bad_range = r#"{"base_rev":"HEAD","head_rev":"HEAD","path":"src/anchor.blood","start_line":4,"end_line":2}"#
+        let range_err = mcp_test_result_val(mcp_test_send_one(mut hub, mut session,
+            mcp_test_modern_tool_call("5", "evidence_symbol_check", bad_range))?)?
+        assert mcp_test_is_tool_error(range_err)
+
+        let first = mcp_test_result_val(mcp_test_send_one(mut hub, mut session,
+            mcp_test_modern_tool_call("6", "room_simulate", r#"{"seed":7,"steps":120}"#))?)?
+        let second = mcp_test_result_val(mcp_test_send_one(mut hub, mut session,
+            mcp_test_modern_tool_call("7", "room_simulate", r#"{"seed":7,"steps":120}"#))?)?
+        assert !mcp_test_is_tool_error(first) && !mcp_test_is_tool_error(second)
+        let .Some(a) = first.get_view("structuredContent") else { assert false; return }
+        let .Some(b) = second.get_view("structuredContent") else { assert false; return }
+        assert a.get_view("trace_hash") is .Some(h1) && b.get_view("trace_hash") is .Some(h2) && h1 == h2
+        assert a.get_view("violations") is .Some(v) && v.len() == 0
+        let default_sim = mcp_test_result_val(mcp_test_send_one(mut hub, mut session,
+            mcp_test_modern_tool_call("8", "room_simulate", r#"{"seed":7}"#))?)?
+        let .Some(default_sc) = default_sim.get_view("structuredContent") else { assert false; return }
+        assert default_sc.get_view("steps") is .Some(n) && n.as_u64() == .Some(120)
+        for steps in [0u64, 99999u64] {
+            let invalid_sim = mcp_test_result_val(mcp_test_send_one(mut hub, mut session,
+                mcp_test_modern_tool_call("9", "room_simulate", "{\"seed\":7,\"steps\":$steps}"))?)?
+            assert mcp_test_is_tool_error(invalid_sim)
         }
     }
 }

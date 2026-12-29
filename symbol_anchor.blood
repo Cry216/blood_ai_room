@@ -14,7 +14,7 @@ priv struct SymbolDef {
 }
 
 @derive(Eq, Show)
-priv enum SymbolStaleness {
+pub enum SymbolStaleness {
     ExactFresh { symbol: Option<str> }
     CosmeticShift { symbol: Option<str>, new_start: u64, new_end: u64 }
     SymbolMutated { symbol: str, signature_changed: bool, body_changed: bool, reason: str }
@@ -242,4 +242,30 @@ priv fn check_symbol_staleness(path: str, old_lines: [NumberedLine], new_lines: 
     }
     if anchor_block(new_lines, start_line, end_line) == old_block { .ExactFresh { symbol: .None } }
     else { .TextStale { reason: "unnamed citation text changed" } }
+}
+
+@derive(std.Json, Eq, Show)
+priv struct SymbolCheckOut {
+    status: str
+    symbol: Option<str>
+    new_start: Option<u64>
+    new_end: Option<u64>
+    signature_changed: bool
+    body_changed: bool
+    reason: str
+}
+
+priv fn symbol_check_out(value: SymbolStaleness) -> SymbolCheckOut {
+    match value {
+        .ExactFresh { symbol } => SymbolCheckOut { status: "exact_fresh", symbol: symbol.clone(), new_start: .None, new_end: .None,
+            signature_changed: false, body_changed: false, reason: "" },
+        .CosmeticShift { symbol, new_start, new_end } => SymbolCheckOut { status: "cosmetic_shift", symbol: symbol.clone(),
+            new_start: .Some(new_start), new_end: .Some(new_end), signature_changed: false, body_changed: false, reason: "" },
+        .SymbolMutated { symbol, signature_changed, body_changed, reason } => SymbolCheckOut { status: "symbol_mutated",
+            symbol: .Some(symbol.clone()), new_start: .None, new_end: .None, signature_changed, body_changed, reason: reason.clone() },
+        .SymbolRemoved { old_symbol, reason } => SymbolCheckOut { status: "symbol_removed", symbol: .Some(old_symbol.clone()),
+            new_start: .None, new_end: .None, signature_changed: false, body_changed: false, reason: reason.clone() },
+        .TextStale { reason } => SymbolCheckOut { status: "text_stale", symbol: .None,
+            new_start: .None, new_end: .None, signature_changed: false, body_changed: false, reason: reason.clone() },
+    }
 }

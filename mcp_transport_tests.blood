@@ -135,7 +135,7 @@ test "HTTP-MCP loopback security fence: health, 401 auth, 403 Host/Origin, 413 b
                 let tl1 = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_rpc_req("11", "tools/list", "{}"), secret, sid1, "")?)?
                 assert tl1.status == 200
                 let tl1_val = mcp_test_result_val(jsonrpc.parse_response_bytes(tl1.bytes())?)?
-                assert tl1_val.get_view("tools") is .Some(ts) && ts.len() == 17
+                assert tl1_val.get_view("tools") is .Some(ts) && ts.len() == 19
 
                 let mk_card = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_legacy_tool_call("12", "solve_create", r#"{"card_id":"c-shared","goal":"Shared lease test","mode":"normal","scope":["src/budget.txt"]}"#), secret, sid1, "")?)?
                 assert mk_card.status == 200
