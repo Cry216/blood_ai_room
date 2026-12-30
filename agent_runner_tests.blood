@@ -1,0 +1,119 @@
+namespace ai_room
+
+priv fn agent_test_preset(vendor: AgentVendor) -> AgentPreset {
+    AgentPreset { vendor, program: "git", model: if vendor == .Ollama { "llama3" } else { "" } }
+}
+
+test "agent vendor presets validate programs timeouts and arguments" {
+    assert parse_agent_vendor("AGY") == .Some(.Antigravity)
+    assert parse_agent_vendor("OpenCode") == .Some(.OpenCode)
+    assert parse_agent_vendor("claude-extra") == .None
+    assert agent_vendor_name(.Codex) == "codex"
+    let bad: [str; 8] = ["", " ", "sh", "/bin/bash", "C:\\Windows\\System32\\cmd.exe", "pwsh.exe", "git\u{0}x", " git"]
+    for program in bad {
+        assert try { validate_agent_preset(AgentPreset { vendor: .Claude, program: program.clone() })? } is .Err(.InvalidPreset)
+    }
+    assert try { validate_agent_preset(AgentPreset { vendor: .Ollama, program: "git" })? } is .Err(.InvalidPreset)
+    assert try { validate_agent_preset(AgentPreset { vendor: .Claude, program: "git", model: "bad\u{1b}" })? } is .Err(.InvalidPreset)
+    assert try { validate_agent_preset(AgentPreset { vendor: .Claude, program: "git", timeout_ns: 0 })? } is .Err(.InvalidPreset)
+    assert try { validate_agent_preset(AgentPreset { vendor: .Claude, program: "git", timeout_ns: 1_800_000_000_001 })? } is .Err(.InvalidPreset)
+    let long = ""
+    for _ in 0..4097 { long.push("x") }
+    assert try { validate_agent_preset(AgentPreset { vendor: .Claude, program: "git", extra_args: [long] })? } is .Err(.InvalidPreset)
+    assert try { validate_agent_preset(AgentPreset { vendor: .Claude, program: "git", extra_args: ["a\u{0}b"] })? } is .Err(.InvalidPreset)
+    let args: Vec<str> = []
+    for _ in 0..17 { args.push("a") }
+    assert try { validate_agent_preset(AgentPreset { vendor: .Claude, program: "git", extra_args: args })? } is .Err(.InvalidPreset)
+}
+
+test "agent argv is exact for five vendor CLIs" {
+    assert build_agent_argv(AgentPreset { vendor: .Claude, program: "claude", model: "sonnet", extra_args: ["--verbose"] }, "task")?
+        == ["-p", "task", "--output-format", "json", "--model", "sonnet", "--verbose"]
+    assert build_agent_argv(AgentPreset { vendor: .Codex, program: "codex", model: "o3" }, "task")?
+        == ["exec", "--json", "-m", "o3", "task"]
+    assert build_agent_argv(AgentPreset { vendor: .Antigravity, program: "agy", model: "gemini" }, "task")?
+        == ["--print", "--model", "gemini", "task"]
+    assert build_agent_argv(AgentPreset { vendor: .OpenCode, program: "opencode", extra_args: ["--quiet"] }, "task")?
+        == ["run", "--format", "json", "--quiet", "task"]
+    assert build_agent_argv(agent_test_preset(.Ollama), "task")? == ["run", "llama3", "task"]
+    let preset = agent_test_preset(.Codex)
+    assert try { build_agent_argv(preset, " \t ")? } is .Err(.InvalidPrompt)
+    assert try { build_agent_argv(preset, "a\u{0}b")? } is .Err(.InvalidPrompt)
+    let long = ""
+    for _ in 0..65_537 { long.push("x") }
+    assert try { build_agent_argv(preset, long)? } is .Err(.InvalidPrompt)
+}
+
+test "agent usage is parsed from JSON and malformed output stays safe" {
+    let claude = parse_agent_output(.Claude, "{\"result\":\"done\",\"modelUsage\":{\"sonnet\":{}},\"usage\":{\"input_tokens\":12,\"output_tokens\":7},\"total_cost_usd\":0.001234}")
+    assert claude.reply_text == "done" && claude.model == "sonnet"
+    assert claude.input_tokens == 12 && claude.output_tokens == 7
+    assert claude.cost_micro_usd == 1234 && claude.usage_reported
+    let codex = parse_agent_output(.Codex, "{\"type\":\"item.completed\",\"item\":{\"text\":\"hello\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":20,\"output_tokens\":3}}")
+    assert codex.reply_text == "hello" && codex.input_tokens == 20 && codex.output_tokens == 3
+    let ollama = parse_agent_output(.Ollama, "{\"model\":\"llama3\",\"response\":\"ok\",\"prompt_eval_count\":4,\"eval_count\":5}")
+    assert ollama.reply_text == "ok" && ollama.input_tokens == 4 && ollama.output_tokens == 5 && ollama.usage_reported
+    for garbage in ["plain reply", "{\"result\":", "\u{1b}[31mbad\u{0}"] {
+        let parsed = parse_agent_output(.Claude, garbage)
+        assert !parsed.usage_reported && parsed.reply_text.len() > 0
+        assert !parsed.reply_text.contains("\u{1b}")
+    }
+    let huge = ""
+    for _ in 0..40_000 { huge.push("é") }
+    let parsed = parse_agent_output(.Ollama, huge)
+    assert parsed.reply_text.len() <= 32_768
+    assert parsed.reply_text.is_char_boundary(parsed.reply_text.len())
+}
+
+test "agent runner executes direct argv in a directory and rejects missing worktrees" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("agent_run_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let preset = agent_test_preset(.Codex)
+        assert try { run_agent_in_worktree(AgentRunRequest { preset, worktree_path: std.path.join(tmp.path(), "missing"), prompt: "hi" })? }
+            is .Err(.InvalidWorktree)
+        let result = run_agent_in_worktree(AgentRunRequest {
+            preset: AgentPreset { vendor: .Ollama, program: "git", model: "llama3" },
+            worktree_path: tmp.path().clone(), prompt: "ignored",
+        })?
+        assert !result.passed && result.exit_code != 0
+        assert result.model == "llama3" && !result.usage_reported
+    }
+}
+
+test "orchestrator enforces blind plan cross-vendor reviews and fresh tests" {
+    let cfg = AutoRunConfig { blind_mode: true, max_reworks: 2 }
+    let st = AutoRunState {}
+    assert try { auto_orchestrator_step(AutoRunConfig { reviewer_vendor: .Claude }, mut st, .Start)? }
+        is .Err(.SelfReviewForbidden)
+    st = auto_orchestrator_step(cfg, mut st, .Start)?
+    assert try { auto_orchestrator_step(cfg, mut st, .WorkerDone { vendor: .Claude, new_head_rev: 1 })? }
+        is .Err(.InvalidTransition)
+    st = auto_orchestrator_step(cfg, mut st, .PlanADone { vendor: .Claude })?
+    assert try { auto_orchestrator_step(cfg, mut st, .ApprovePlan)? } is .Err(.InvalidTransition)
+    st = auto_orchestrator_step(cfg, mut st, .PlanBDone { vendor: .Codex })?
+    st = auto_orchestrator_step(cfg, mut st, .ApprovePlan)?
+    st = auto_orchestrator_step(cfg, mut st, .WorkerDone { vendor: .Claude, new_head_rev: 1 })?
+    assert try { auto_orchestrator_step(cfg, mut st, .TestDone { rev: 2, passed: true })? }
+        is .Err(.InvalidTransition)
+    st = auto_orchestrator_step(cfg, mut st, .TestDone { rev: 1, passed: false })?
+    assert st.stage == .Reworking && st.reworks == 1
+    st = auto_orchestrator_step(cfg, mut st, .WorkerDone { vendor: .Claude, new_head_rev: 2 })?
+    assert st.tested_rev == 0 && !st.test_passed
+    st = auto_orchestrator_step(cfg, mut st, .TestDone { rev: 2, passed: true })?
+    assert st.stage == .Reviewing && st.tested_rev == 2
+    st = auto_orchestrator_step(cfg, mut st, .WorkerDone { vendor: .Claude, new_head_rev: 3 })?
+    assert st.stage == .Testing && !st.test_passed && st.tested_rev == 0
+    assert try { auto_orchestrator_step(cfg, mut st, .TestDone { rev: 2, passed: true })? }
+        is .Err(.InvalidTransition)
+    st = auto_orchestrator_step(cfg, mut st, .TestDone { rev: 3, passed: true })?
+    st = auto_orchestrator_step(cfg, mut st, .ReviewDone { vendor: .Codex, accept: true })?
+    assert st.stage == .ReadyToMerge
+    let cfg2 = AutoRunConfig { max_reworks: 1 }
+    let failed = auto_orchestrator_step(cfg2, mut AutoRunState {}, .Start)?
+    let failed = auto_orchestrator_step(cfg2, mut failed, .WorkerDone { vendor: .Claude, new_head_rev: 1 })?
+    let failed = auto_orchestrator_step(cfg2, mut failed, .TestDone { rev: 1, passed: false })?
+    let failed = auto_orchestrator_step(cfg2, mut failed, .WorkerDone { vendor: .Claude, new_head_rev: 2 })?
+    let failed = auto_orchestrator_step(cfg2, mut failed, .TestDone { rev: 2, passed: false })?
+    assert failed.stage == .Escalated && failed.reworks == 1
+}
