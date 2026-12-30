@@ -157,6 +157,22 @@ priv fn agent_apply_json(mut parsed: ParsedAgentUsage, vendor: AgentVendor, valu
         if !item_text.is_empty() { parsed.reply_text = agent_clean_text(item_text, 32_768) }
     }
     agent_read_usage(mut parsed, value)
+    if vendor == .OpenCode && value.get_view("part") is .Some(part) {
+        if agent_json_str(part, "type") == "text" {
+            let text = agent_json_str(part, "text")
+            if !text.is_empty() { parsed.reply_text = agent_clean_text(text, 32_768) }
+        }
+        if part.get_view("tokens") is .Some(tokens) {
+            if agent_json_u64(tokens, "input") is .Some(n) {
+                parsed.input_tokens = if std.u64.MAX - parsed.input_tokens < n { std.u64.MAX } else { parsed.input_tokens + n }
+                parsed.usage_reported = true
+            }
+            if agent_json_u64(tokens, "output") is .Some(n) {
+                parsed.output_tokens = if std.u64.MAX - parsed.output_tokens < n { std.u64.MAX } else { parsed.output_tokens + n }
+                parsed.usage_reported = true
+            }
+        }
+    }
     if agent_json_u64(value, "prompt_eval_count") is .Some(n) {
         parsed.input_tokens = n; parsed.usage_reported = true
     }

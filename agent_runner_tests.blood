@@ -51,6 +51,10 @@ test "agent usage is parsed from JSON and malformed output stays safe" {
     assert claude.cost_micro_usd == 1234 && claude.usage_reported
     let codex = parse_agent_output(.Codex, "{\"type\":\"item.completed\",\"item\":{\"text\":\"hello\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":20,\"output_tokens\":3}}")
     assert codex.reply_text == "hello" && codex.input_tokens == 20 && codex.output_tokens == 3
+    let opencode = parse_agent_output(.OpenCode,
+        "{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"first\"}}\n{\"type\":\"step-finish\",\"part\":{\"type\":\"step-finish\",\"tokens\":{\"input\":5,\"output\":2}}}\n{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"final\"}}\n{\"type\":\"step-finish\",\"part\":{\"type\":\"step-finish\",\"tokens\":{\"input\":6,\"output\":3}}}")
+    assert opencode.reply_text == "final" && opencode.usage_reported
+    assert opencode.input_tokens == 11 && opencode.output_tokens == 5
     let ollama = parse_agent_output(.Ollama, "{\"model\":\"llama3\",\"response\":\"ok\",\"prompt_eval_count\":4,\"eval_count\":5}")
     assert ollama.reply_text == "ok" && ollama.input_tokens == 4 && ollama.output_tokens == 5 && ollama.usage_reported
     for garbage in ["plain reply", "{\"result\":", "\u{1b}[31mbad\u{0}"] {
