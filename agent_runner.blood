@@ -110,7 +110,7 @@ priv fn agent_clean_text(raw: str, limit: u64) -> str {
             || (c >= 0x80 && c <= 0x9F) { out.push("?") }
         else { std.text.push_char(mut out, c) }
     }
-    out.trim().clone()
+    out
 }
 priv fn agent_json_str(value: std.json.Value, key: str) -> str {
     (value.get_view(key) ?? return "").as_str() ?? ""
@@ -118,12 +118,18 @@ priv fn agent_json_str(value: std.json.Value, key: str) -> str {
 priv fn agent_json_u64(value: std.json.Value, key: str) -> Option<u64> {
     (value.get_view(key) ?? return .None).as_u64()
 }
-priv fn agent_json_cost(value: std.json.Value) -> Option<u64> {
-    let usd = (value.get_view("total_cost_usd") ?? return .None).as_f64() ?? return .None
+priv fn agent_json_usd_cost(value: std.json.Value, key: str) -> Option<u64> {
+    let usd = (value.get_view(key) ?? return .None).as_f64() ?? return .None
     if usd <= 0.0 { return .Some(0) }
     let micros = usd * 1_000_000.0
     if micros >= 18_446_744_073_709_551_615.0 { return .Some(std.u64.MAX) }
     .Some(micros.to_u64())
+}
+priv fn agent_json_cost(value: std.json.Value) -> Option<u64> {
+    agent_json_usd_cost(value, "total_cost_usd")
+}
+priv fn agent_saturating_add(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
 }
 priv fn agent_read_usage(mut parsed: ParsedAgentUsage, value: std.json.Value) {
     let usage = value.get_view("usage") ?? value.get_view("token_usage") ?? return
@@ -160,17 +166,37 @@ priv fn agent_apply_json(mut parsed: ParsedAgentUsage, vendor: AgentVendor, valu
     if vendor == .OpenCode && value.get_view("part") is .Some(part) {
         if agent_json_str(part, "type") == "text" {
             let text = agent_json_str(part, "text")
-            if !text.is_empty() { parsed.reply_text = agent_clean_text(text, 32_768) }
+            if !text.is_empty() && parsed.reply_text.len() < 32_768 {
+                parsed.reply_text.push(agent_clean_text(text, 32_768 - parsed.reply_text.len()))
+            }
         }
         if part.get_view("tokens") is .Some(tokens) {
             if agent_json_u64(tokens, "input") is .Some(n) {
-                parsed.input_tokens = if std.u64.MAX - parsed.input_tokens < n { std.u64.MAX } else { parsed.input_tokens + n }
+                parsed.input_tokens = agent_saturating_add(parsed.input_tokens, n)
                 parsed.usage_reported = true
+            }
+            if tokens.get_view("cache") is .Some(cache) {
+                if agent_json_u64(cache, "read") is .Some(n) {
+                    parsed.input_tokens = agent_saturating_add(parsed.input_tokens, n)
+                    parsed.usage_reported = true
+                }
+                if agent_json_u64(cache, "write") is .Some(n) {
+                    parsed.input_tokens = agent_saturating_add(parsed.input_tokens, n)
+                    parsed.usage_reported = true
+                }
             }
             if agent_json_u64(tokens, "output") is .Some(n) {
-                parsed.output_tokens = if std.u64.MAX - parsed.output_tokens < n { std.u64.MAX } else { parsed.output_tokens + n }
+                parsed.output_tokens = agent_saturating_add(parsed.output_tokens, n)
                 parsed.usage_reported = true
             }
+            if agent_json_u64(tokens, "reasoning") is .Some(n) {
+                parsed.output_tokens = agent_saturating_add(parsed.output_tokens, n)
+                parsed.usage_reported = true
+            }
+        }
+        if agent_json_usd_cost(part, "cost") is .Some(cost) {
+            parsed.cost_micro_usd = agent_saturating_add(parsed.cost_micro_usd, cost)
+            parsed.usage_reported = true
         }
     }
     if agent_json_u64(value, "prompt_eval_count") is .Some(n) {
@@ -187,7 +213,10 @@ priv fn parse_agent_output(vendor: AgentVendor, stdout_raw: str) -> ParsedAgentU
     let parsed = ParsedAgentUsage {}
     if (try std.json.Value.parse(stdout_raw)) is .Ok(value) {
         agent_apply_json(mut parsed, vendor, value)
-        if !parsed.reply_text.is_empty() || parsed.usage_reported { return parsed }
+        if !parsed.reply_text.is_empty() || parsed.usage_reported {
+            parsed.reply_text = parsed.reply_text.trim().clone()
+            return parsed
+        }
     }
     let found = false
     for line in stdout_raw.lines() {
@@ -197,6 +226,7 @@ priv fn parse_agent_output(vendor: AgentVendor, stdout_raw: str) -> ParsedAgentU
         }
     }
     if !found || parsed.reply_text.is_empty() { parsed.reply_text = agent_clean_text(stdout_raw, 32_768) }
+    parsed.reply_text = parsed.reply_text.trim().clone()
     parsed
 }
 
@@ -228,7 +258,7 @@ priv fn run_agent_in_worktree(req: AgentRunRequest) -> AgentRunResult
         exit_code, passed: exit_code == 0, duration_ms: (std.sys.Clock.now() - start) / 1_000_000,
         reply_text: usage.reply_text, input_tokens: usage.input_tokens, output_tokens: usage.output_tokens,
         cost_micro_usd: usage.cost_micro_usd, usage_reported: usage.usage_reported,
-        raw_tail: agent_clean_text(raw, 4096).replace("\t", " ").replace("\n", " ").replace("\r", " "),
+        raw_tail: agent_clean_text(raw, 4096).replace("\t", " ").replace("\n", " ").replace("\r", " ").trim().clone(),
     }
 }
 
