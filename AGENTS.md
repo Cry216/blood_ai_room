@@ -1,4 +1,4 @@
-# AGENTS.md — Blood AI Room (`v0.0.25`)
+# AGENTS.md — Blood AI Room (`v0.6.0`, Blood `0.0.25`)
 
 Instructions for all coding agents (Devin, Antigravity, Claude, Codex, Gemini) working in this repository.
 
@@ -36,7 +36,8 @@ Never guess Blood syntax from memory — Blood is early pre-alpha and changes ra
 
 ## 3. Project Invariants (Do Not Violate)
 
-1. **Read-Only Evidence Safety & Narrow Capability Boundary:** Read-only code inspection and coordination modules (`repo.blood`, `evidence.blood`, `working_diff.blood`, `symbol_anchor.blood`, `solve.blood`, `store.blood`, `mcp_hub.blood`, `mcp_transport.blood`, `web_ui.blood`, `tui_*.blood`) must never invoke `std.sys.Process`, execute code from inspected repositories, or mutate them. `package.blood` includes `.Process` for `pkg/http` and isolated opt-in execution modules (`worktree_runner.blood`), which must use direct argv (`std.sys.command` + `std.sys.run_bytes`, zero shell invocation) with strict input validation. Never bind `0.0.0.0` / `ANY_ADDR`, wire `pkg/tls` directly, or use `unsafe` anywhere in `ai_room.*`.
+1. **Read-Only Evidence Safety & Narrow Capability Boundary:** Read-only code inspection, state-machine, storage, and web modules (`repo.blood`, `evidence.blood`, `working_diff.blood`, `symbol_anchor.blood`, `solve.blood`, `store.blood`, `web_ui.blood`) must never require `std.sys.Process`, execute code from inspected repositories, or mutate them. `worktree_runner.blood` is the **sole** module permitted to invoke `std.sys.command` / `std.sys.run_bytes` — strictly via direct argv (zero shell invocation) with strict input validation for opt-in per-card `git worktree` and `--test-cmd` operations; `mcp_hub.blood`, `mcp_transport.blood`, `tui_orchestrator.blood`, and `main.blood` may only propagate `std.sys.Process` in `needs { ... }` for tool dispatch and must never spawn subprocesses directly. Never bind `0.0.0.0` / `ANY_ADDR`, wire `pkg/tls` directly, or use `unsafe` / `innerHTML` anywhere in `ai_room.*`.
+   - **`store.blood` `v5` worktree invariant:** `update_card_worktree_status` does not check active-branch duplicates — use it only for `"merged"` / `"cleaned"` transitions, and always use `upsert_card_worktree` when activating (`status: "active"`).
 2. **Untrusted Input Sanitization:** Every string coming from an inspected Git repository (`repo_name`, `branch`, `path`, file contents) must be sanitized before reaching terminal labels, OSC titles, or raw UI surfaces (`v.text_untrusted` / `terminal.push_sanitized`).
 3. **Budget Accounting Integrity:** Call counters must be charged on dispatch (before transport/parse errors can early-return) and arithmetic must be overflow-safe.
 4. **Windows Compatibility:**

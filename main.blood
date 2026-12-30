@@ -1,6 +1,6 @@
 namespace ai_room
 
-priv const CLI_VERSION_TEXT: str = "blood-ai-room 0.5.0 (blood 0.0.25)\n"
+priv const CLI_VERSION_TEXT: str = "blood-ai-room 0.6.0 (blood 0.0.25)\n"
 
 priv fn usage_text() -> str {
     "Usage:\n  ai_room [start [repo_path]] [--port <PORT>] [--tui] [--worktrees-dir <DIR>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --version | -V\n  ai_room --web <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --hub-tui <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --mcp-http <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --mcp-stdio <db_path> <repo_path>\n  ai_room --mcp-proxy <loopback_url>\n  ai_room --mcp-config [--port <PORT> | --url <loopback_url>]\n  ai_room --call <loopback_url> <tool_name> [json_args | - | --stdin | --file <json_path>]\n  ai_room --tui <repo_path> [--db <db_path>]\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --working-diff <repo_path> [--staged | --unstaged]\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --sim-seed <SEED> [--steps <N>]\n  ai_room --symbol-check <repo_path> <base_rev> <head_rev> <rel_path> <start_line> <end_line> [quote]\n  ai_room --help\n"
@@ -584,8 +584,16 @@ priv fn run_check_stale(
     }
     defer RoomStore.close(move store)
 
+    let eff_repo = match card_effective_repo_path(mut store, repo_path, card_id) {
+        .Ok(p) => p
+        .Err(err) => {
+            std.sys.Stdio.eprintln(safe_cli_output("check-stale failed: $err"))
+            return 1
+        }
+    }
+
     let rep = try {
-        refresh_card_staleness(mut store, repo_path, card_id)?
+        refresh_card_staleness(mut store, eff_repo, card_id)?
     } catch {
         e => {
             std.sys.Stdio.eprintln(safe_cli_output("check-stale failed: $e"))
@@ -986,50 +994,45 @@ priv fn valid_env_dir(raw: str) -> Option<str> {
     }
 }
 
-priv fn resolve_persistent_data_dir_from_env() -> str needs { std.sys.Env } {
+priv fn resolve_persistent_data_root_from_env() -> str needs { std.sys.Env } {
     if std.sys.Env.var("AI_ROOM_DATA_DIR") is .Some(val) {
         if valid_env_dir(val) is .Some(dir) {
-            return std.path.join(dir, "rooms")
+            return dir
         }
     }
     if std.sys.Env.var("LOCALAPPDATA") is .Some(val) {
         if valid_env_dir(val) is .Some(dir) {
-            return std.path.join(std.path.join(dir, "blood_ai_room"), "rooms")
+            return std.path.join(dir, "blood_ai_room")
         }
     }
     if std.sys.Env.var("XDG_DATA_HOME") is .Some(val) {
         if valid_env_dir(val) is .Some(dir) {
-            return std.path.join(std.path.join(dir, "blood_ai_room"), "rooms")
+            return std.path.join(dir, "blood_ai_room")
         }
     }
     if std.sys.Env.var("HOME") is .Some(val) {
         if valid_env_dir(val) is .Some(dir) {
             return std.path.join(
-                std.path.join(
-                    std.path.join(std.path.join(dir, ".local"), "share"),
-                    "blood_ai_room",
-                ),
-                "rooms",
+                std.path.join(std.path.join(dir, ".local"), "share"),
+                "blood_ai_room",
             )
         }
     }
     for key in ["TEMP", "TMP", "TMPDIR"] {
         if std.sys.Env.var(key) is .Some(val) {
             if valid_env_dir(val) is .Some(dir) {
-                return std.path.join(std.path.join(dir, "blood_ai_room"), "rooms")
+                return std.path.join(dir, "blood_ai_room")
             }
         }
     }
-    std.path.join(std.path.join("/tmp", "blood_ai_room"), "rooms")
+    std.path.join("/tmp", "blood_ai_room")
 }
 
-priv fn compute_start_db_path(repo_name: str, repo_root: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
-    let db_dir = resolve_persistent_data_dir_from_env()
-    try {
-        std.sys.Fs.make_dir_all(db_dir)?
-    } catch {
-        e => return .Err("failed to create room DB directory '$db_dir': $e")
-    }
+priv fn resolve_persistent_data_dir_from_env() -> str needs { std.sys.Env } {
+    std.path.join(resolve_persistent_data_root_from_env(), "rooms")
+}
+
+priv fn compute_repo_slug_hash(repo_name: str, repo_root: str) -> str {
     let slug = sanitize_repo_slug(repo_name)
     let norm_end = repo_root.len()
     let root_bs: [u8] = repo_root
@@ -1039,7 +1042,32 @@ priv fn compute_start_db_path(repo_name: str, repo_root: str) -> Result<str, str
     let norm_root: view str = repo_root[0..norm_end]
     let full_hex = std.enc.hex_32(std.crypto.sha256(norm_root))
     let short_hash: view str = full_hex[0..12]
-    .Ok(std.path.join(db_dir, "${slug}_${short_hash}.db"))
+    "${slug}_${short_hash}"
+}
+
+priv fn resolve_default_worktrees_dir(repo_name: str, repo_root: str) -> str needs { std.sys.Env } {
+    let root = resolve_persistent_data_root_from_env()
+    std.path.join(std.path.join(root, "worktrees"), compute_repo_slug_hash(repo_name, repo_root))
+}
+
+priv fn resolve_effective_worktrees_dir(repo_path: str, explicit: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !explicit.is_empty() {
+        return explicit.clone()
+    }
+    match try open_repo_bundle(repo_path) {
+        .Ok((snap, _, _)) => resolve_default_worktrees_dir(snap.name, snap.root)
+        .Err(_) => ""
+    }
+}
+
+priv fn compute_start_db_path(repo_name: str, repo_root: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let db_dir = resolve_persistent_data_dir_from_env()
+    try {
+        std.sys.Fs.make_dir_all(db_dir)?
+    } catch {
+        e => return .Err("failed to create room DB directory '$db_dir': $e")
+    }
+    .Ok(std.path.join(db_dir, "${compute_repo_slug_hash(repo_name, repo_root)}.db"))
 }
 
 priv fn parse_start_cli_args(args: Vec<str>, start_idx: u64) -> Result<StartCliArgs, str> {
@@ -1110,7 +1138,7 @@ priv fn parse_start_cli_args(args: Vec<str>, start_idx: u64) -> Result<StartCliA
 
 priv fn run_start(req: StartCliArgs) -> u8 needs {
     std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Net,
-    std.sys.Poll, std.sys.Signals, std.os.Libc, std.os.ExitCleanup, terminal.HostSys,
+    std.sys.Poll, std.sys.Signals, std.sys.Process, std.os.Libc, std.os.ExitCleanup, terminal.HostSys,
     terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks,
 } {
     let (snap, _, _) = try {
@@ -1143,14 +1171,22 @@ priv fn run_start(req: StartCliArgs) -> u8 needs {
             return 1
         }
     }
+    let effective_wt = if req.runtime.worktrees_dir.is_empty() {
+        resolve_default_worktrees_dir(snap.name, snap.root)
+    } else {
+        req.runtime.worktrees_dir.clone()
+    }
     std.sys.Stdio.eprintln(safe_cli_output("Room DB: $db_path"))
     if req.use_tui {
-        return run_hub_tui(db_path, snap.root, req.port, req.runtime.worktrees_dir, req.runtime.test_cmd)
+        return run_hub_tui(db_path, snap.root, req.port, effective_wt, req.runtime.test_cmd)
     }
-    log_runtime_config(req.runtime)
+    log_runtime_config(McpHubRuntimeConfig {
+        worktrees_dir: effective_wt.clone(),
+        test_cmd: req.runtime.test_cmd.clone(),
+    })
     let has_auth = token is .Some(_)
     let state = try {
-        open_mcp_http_state(db_path, snap.root, policy, req.runtime.worktrees_dir, req.runtime.test_cmd)?
+        open_mcp_http_state(db_path, snap.root, policy, effective_wt, req.runtime.test_cmd)?
     } catch {
         e => {
             std.sys.Stdio.eprintln(safe_cli_output("start open failed: $e"))
@@ -1384,10 +1420,14 @@ pub fn main() -> u8 {
                     return 2
                 }
             }
-            log_runtime_config(parsed.runtime)
+            let effective_wt = resolve_effective_worktrees_dir(parsed.repo_path, parsed.runtime.worktrees_dir)
+            log_runtime_config(McpHubRuntimeConfig {
+                worktrees_dir: effective_wt.clone(),
+                test_cmd: parsed.runtime.test_cmd.clone(),
+            })
             let has_auth = token is .Some(_)
             let state = try {
-                open_mcp_http_state(parsed.db_path, parsed.repo_path, policy, parsed.runtime.worktrees_dir, parsed.runtime.test_cmd)?
+                open_mcp_http_state(parsed.db_path, parsed.repo_path, policy, effective_wt, parsed.runtime.test_cmd)?
             } catch {
                 e => {
                     std.sys.Stdio.eprintln(safe_cli_output("mcp-http open failed: $e"))
@@ -1423,7 +1463,8 @@ pub fn main() -> u8 {
                     return 2
                 }
             }
-            return run_mcp_stdio_server(db_path, repo_path, policy)
+            let effective_wt = resolve_effective_worktrees_dir(repo_path, "")
+            return run_mcp_stdio_server(db_path, repo_path, policy, effective_wt)
         }
         if cmd == "--mcp-proxy" {
             let .Some(url) = args.get_view(1) else {

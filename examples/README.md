@@ -1,11 +1,13 @@
-# Live multi-agent room demo
+# Live multi-agent room demo (`v0.6.0`)
 
-No API keys, Python, Node, jq, or network access are needed. Run from the root of a Git repository containing at least one nonempty tracked UTF-8 text file. The room reads evidence from **HEAD**; no agents or repository edits are actually performed. Keep the server running while invoking the demo in a second terminal.
+No API keys, Python, Node, jq, or network access are needed. Run from the root of a Git repository containing at least one nonempty tracked UTF-8 text file. The demo inspects read-only **HEAD** evidence and working-tree diff (`evidence_working_diff`); no repository files are edited and no worktrees are created during the default demo. Keep the server running while invoking the demo in a second terminal.
 
 | Terminal | Linux / macOS | Windows PowerShell 5.1 / 7+ |
 | --- | --- | --- |
 | 1: start the room | `./ai_room` | `.\ai_room.exe` |
 | 2: run the demo | `./examples/live_demo.sh` | `.\examples\live_demo.ps1` |
+
+To also test the `v0.6.0` machine-verified `--test-cmd` gate and per-card `git worktree` controls from the Web UI, start terminal 1 with an opt-in test command (for example, `./ai_room --test-cmd git --version` or `.\ai_room.exe --test-cmd blood test`) and click **Create Worktree** / **Run Tests** on any active card. (Note: when `--test-cmd` is enabled, `solve_review` requires a passing `worktree_test` receipt, so run `live_demo` against a default room without `--test-cmd`.)
 
 Open **http://127.0.0.1:8300/** before running terminal 2. Watch the chat, accepted review, budget, two independent blind plans, and active lease. Click **Approve Plan** on the blind card yourself. The live lease lasts 120 seconds; re-run the demo to see it again (cards receive fresh IDs).
 

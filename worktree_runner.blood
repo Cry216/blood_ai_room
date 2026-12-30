@@ -79,7 +79,7 @@ priv fn worktree_validate_branch(branch: str) fails { WorktreeError } {
     let _validated = validate_worktree_card_id(card_id) catch { _ => fail WorktreeError.InvalidBranch }
 }
 
-priv fn worktree_run(program: str, args: Vec<str>, cwd: str) -> std.sys.BytesOutput
+priv fn worktree_run_raw(program: str, args: Vec<str>, cwd: str) -> std.sys.BytesOutput
     needs { std.sys.Process } fails { WorktreeError } {
     let cmd = std.sys.command(program)
     cmd.args = args.clone()
@@ -88,8 +88,17 @@ priv fn worktree_run(program: str, args: Vec<str>, cwd: str) -> std.sys.BytesOut
     let out = try { std.sys.run_bytes(cmd, 65_536)? } catch {
         std.sys.IoError { path, kind } => fail WorktreeError.Io { detail: "$path: $kind" }
     }
-    if out.truncated || out.timed_out || out.spawn is .Some(_) {
-        fail WorktreeError.CommandFailed { detail: "subprocess output limit, timeout, or spawn error" }
+    if out.timed_out || out.spawn is .Some(_) {
+        fail WorktreeError.CommandFailed { detail: "subprocess timeout or spawn error" }
+    }
+    out
+}
+
+priv fn worktree_run(program: str, args: Vec<str>, cwd: str) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { WorktreeError } {
+    let out = worktree_run_raw(program, args, cwd)?
+    if out.truncated {
+        fail WorktreeError.CommandFailed { detail: "subprocess output limit exceeded" }
     }
     out
 }
@@ -132,36 +141,65 @@ priv fn inspect_worktree_status(worktree_path: str) -> WorktreeStatus
     needs { std.sys.Process } fails { WorktreeError } {
     let branch = worktree_git(["-C", worktree_path.clone(), "rev-parse", "--abbrev-ref", "HEAD"])?
     let head = worktree_git(["-C", worktree_path.clone(), "rev-parse", "HEAD"])?
-    let status = worktree_git(["-C", worktree_path.clone(), "status", "--porcelain"])?
-    let count: u64 = if status.is_empty() { 0 } else { status.lines().len() }
+    let st_out = worktree_run_raw("git", ["-C", worktree_path.clone(), "status", "--porcelain"], "")?
+    if !(st_out.status is .Code { code: 0 }) {
+        fail WorktreeError.CommandFailed { detail: std.text.from_utf8_lossy(st_out.stderr.view_of()) }
+    }
+    let status = std.text.from_utf8_lossy(st_out.stdout.view_of()).trim().clone()
+    let lines_count: u64 = if status.is_empty() { 0 } else { status.lines().len() }
+    let count: u64 = if st_out.truncated && lines_count == 0 { 1 } else { lines_count }
     WorktreeStatus { branch, head_commit_oid: head, dirty_count: count }
 }
 
 priv fn merge_card_worktree(repo_path: str, branch: str) -> str
     needs { std.sys.Process } fails { WorktreeError } {
     worktree_validate_branch(branch)?
-    let merge_head_path = worktree_git(["-C", repo_path.clone(), "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"])?
-    let pending_merge = worktree_run("git", ["hash-object", "--", merge_head_path], "")?
-    if pending_merge.status is .Code { code: 0 } { fail WorktreeError.DirtyMainRepo }
-    if !worktree_git(["-C", repo_path.clone(), "status", "--porcelain"])?.is_empty() {
+    let sym = worktree_run("git", ["-C", repo_path.clone(), "symbolic-ref", "--quiet", "HEAD"], "")?
+    if !(sym.status is .Code { code: 0 }) { fail WorktreeError.InvalidBranch }
+    let state_heads: [str; 4] = ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
+    for state_head in state_heads {
+        let state_path = worktree_git(["-C", repo_path.clone(), "rev-parse", "--path-format=absolute", "--git-path", state_head.clone()])?
+        let pending = worktree_run("git", ["hash-object", "--", state_path], "")?
+        if pending.status is .Code { code: 0 } { fail WorktreeError.DirtyMainRepo }
+    }
+    let st_out = worktree_run_raw("git", ["-C", repo_path.clone(), "status", "--porcelain"], "")?
+    if !(st_out.status is .Code { code: 0 }) {
+        fail WorktreeError.CommandFailed { detail: std.text.from_utf8_lossy(st_out.stderr.view_of()) }
+    }
+    if st_out.truncated || !std.text.from_utf8_lossy(st_out.stdout.view_of()).trim().is_empty() {
         fail WorktreeError.DirtyMainRepo
     }
     let _merged = try {
-        worktree_git(["-C", repo_path.clone(), "merge", "--no-ff", "--no-edit", branch.clone()])?
+        worktree_git(["-C", repo_path.clone(), "merge", "--no-ff", "--no-edit", "-q", "--no-stat", branch.clone()])?
     } catch { e => {
-        let _abort = try { worktree_git(["-C", repo_path.clone(), "merge", "--abort"])? }
-        fail WorktreeError.CommandFailed { detail: "$e" }
+        let abort_note = match try worktree_git(["-C", repo_path.clone(), "merge", "--abort"]) {
+            .Ok(_) => ""
+            .Err(ae) => " (merge --abort failed: $ae)"
+        }
+        fail WorktreeError.CommandFailed { detail: "$e$abort_note" }
     } }
     worktree_git(["-C", repo_path.clone(), "rev-parse", "HEAD"])?
 }
 
 priv fn remove_card_worktree(repo_path: str, worktree_path: str, branch: str, delete_branch: bool)
-    needs { std.sys.Process } fails { WorktreeError } {
+    needs { std.sys.Fs, std.sys.Process } fails { WorktreeError } {
     worktree_validate_branch(branch)?
-    if inspect_worktree_status(worktree_path)?.branch != branch { fail WorktreeError.InvalidBranch }
-    let _removed = worktree_git(["-C", repo_path.clone(), "worktree", "remove", "--force", worktree_path.clone()])?
+    let wt_exists = try {
+        std.sys.Fs.exists(worktree_path)?
+    } catch {
+        std.sys.IoError { path, kind } => fail WorktreeError.Io { detail: "$path: $kind" }
+    }
+    if wt_exists {
+        if inspect_worktree_status(worktree_path)?.branch != branch { fail WorktreeError.InvalidBranch }
+        let _removed = worktree_git(["-C", repo_path.clone(), "worktree", "remove", "--force", worktree_path.clone()])?
+    } else {
+        let _pruned = worktree_git(["-C", repo_path.clone(), "worktree", "prune"])?
+    }
     if delete_branch {
-        let _deleted = worktree_git(["-C", repo_path.clone(), "branch", "-D", branch.clone()])?
+        let has_ref = worktree_run("git", ["-C", repo_path.clone(), "show-ref", "--verify", "--quiet", "refs/heads/$branch"], "")?
+        if has_ref.status is .Code { code: 0 } {
+            let _deleted = worktree_git(["-C", repo_path.clone(), "branch", "-D", branch.clone()])?
+        }
     }
 }
 
@@ -221,17 +259,116 @@ priv fn run_card_test_cmd(worktree_path: str, argv: [str], head_commit_oid: str)
 }
 
 @derive(Copy, Eq, Hash, Show)
-priv enum WorktreeMountState { Unmounted, Active, Cleaned }
+priv enum WorktreeMountState { Unmounted, Active, Merged, Cleaned }
 @derive(Copy, Eq, Hash, Show)
 priv enum WorktreeTerminal { Open, Accepted, Rejected, Cancelled }
 @derive(Eq, Show)
 priv enum TestRunReceipt { Unverified, Passed { commit_oid: str }, Failed { commit_oid: str } }
+@derive(Copy, Eq, Hash, Show)
+priv enum WorktreePolicyRejection {
+    TerminalCard
+    AlreadyMounted
+    NotActive
+    NotAccepted
+    DirtyWorktree
+    CommitMismatch
+    MissingPassingTest
+    InvalidTransition
+}
+
+priv fn worktree_mount_from_status(status: Option<str>) -> WorktreeMountState {
+    match status {
+        .Some("active") => .Active
+        .Some("merged") => .Merged
+        .Some("cleaned") => .Cleaned
+        _ => .Unmounted
+    }
+}
+
+priv fn worktree_terminal_from_solve_status(status: SolveStatus) -> WorktreeTerminal {
+    match status {
+        .Accepted => .Accepted
+        .Rejected => .Rejected
+        .Cancelled | .BudgetHalted => .Cancelled
+        _ => .Open
+    }
+}
+
+priv fn wt_policy_check_create(
+    terminal: WorktreeTerminal,
+    mount: WorktreeMountState,
+    branch_taken_by_other_active: bool,
+) fails { WorktreePolicyRejection } {
+    if terminal != .Open { fail .TerminalCard }
+    if mount == .Active || mount == .Merged || branch_taken_by_other_active { fail .AlreadyMounted }
+}
+
+priv fn wt_policy_check_test(
+    terminal: WorktreeTerminal,
+    dirty_count: u64,
+    expected_head: str,
+    actual_head: str,
+) fails { WorktreePolicyRejection } {
+    if terminal != .Open { fail .TerminalCard }
+    if dirty_count > 0 { fail .DirtyWorktree }
+    if expected_head.is_empty() || expected_head != actual_head { fail .CommitMismatch }
+}
+
+priv fn wt_policy_check_accept(
+    terminal: WorktreeTerminal,
+    test_cmd_enabled: bool,
+    head_oid: str,
+    submitted_oid: Option<str>,
+    receipt: TestRunReceipt,
+) fails { WorktreePolicyRejection } {
+    if terminal != .Open { fail .TerminalCard }
+    if head_oid.is_empty() { fail .InvalidTransition }
+    if submitted_oid is .Some(sub) && sub != head_oid { fail .CommitMismatch }
+    if test_cmd_enabled {
+        if !(receipt is .Passed { commit_oid } && commit_oid == head_oid) {
+            fail .MissingPassingTest
+        }
+    }
+}
+
+priv fn wt_policy_check_merge(
+    terminal: WorktreeTerminal,
+    mount: WorktreeMountState,
+    dirty_count: u64,
+    test_cmd_enabled: bool,
+    head_oid: str,
+    submitted_oid: Option<str>,
+    receipt: TestRunReceipt,
+) fails { WorktreePolicyRejection } {
+    if terminal != .Accepted { fail .NotAccepted }
+    if mount != .Active { fail .NotActive }
+    if dirty_count > 0 { fail .DirtyWorktree }
+    let .Some(sub) = submitted_oid else { fail .CommitMismatch }
+    if head_oid.is_empty() || head_oid != sub { fail .CommitMismatch }
+    if test_cmd_enabled {
+        if !(receipt is .Passed { commit_oid } && commit_oid == head_oid) {
+            fail .MissingPassingTest
+        }
+    }
+}
+
+priv fn wt_policy_check_cleanup(mount: WorktreeMountState) -> bool fails { WorktreePolicyRejection } {
+    match mount {
+        .Active | .Merged => true
+        .Cleaned => false
+        .Unmounted => fail .InvalidTransition
+    }
+}
+
 @derive(Eq, Show)
 priv struct WorktreeCard {
     card_id: str
     branch: str
     mount: WorktreeMountState
     head: str
+    submitted_commit: Option<str> = .None
+    dirty_count: u64 = 0
+    merged: bool = false
     receipt: TestRunReceipt
     terminal: WorktreeTerminal
 }
@@ -239,8 +376,10 @@ priv struct WorktreeCard {
 priv enum WorktreeEvent {
     Mount { card_id: str, branch: str, commit_oid: str }
     Commit { card_id: str, new_commit: str }
+    Submit { card_id: str, commit_oid: str }
     RecordTest { card_id: str, commit_oid: str, passed: bool }
     Accept { card_id: str }
+    Merge { card_id: str, cleanup: bool }
     Reject { card_id: str }
     Cancel { card_id: str }
     Cleanup { card_id: str }
@@ -252,46 +391,103 @@ priv fn worktree_coordinator_new(test_cmd_enabled: bool) -> WorktreeCoordinator 
 priv fn worktree_coordinator_apply(mut c: WorktreeCoordinator, event: WorktreeEvent) fails { WorktreeError } {
     if event is .Mount { card_id, branch, commit_oid } {
         if card_id.is_empty() || branch.is_empty() || commit_oid.is_empty() { fail WorktreeError.InvalidTransition }
-        for card in c.cards {
-            if card.card_id == card_id || (card.mount == .Active && card.branch == branch) {
-                fail WorktreeError.InvalidTransition
+        let existing_idx: Option<u64> = .None
+        let branch_taken = false
+        for i in 0..c.cards.len() {
+            if c.cards[i].card_id == card_id {
+                existing_idx = .Some(i)
+            } else if c.cards[i].mount == .Active && c.cards[i].branch == branch {
+                branch_taken = true
             }
         }
-        c.cards.push(WorktreeCard { card_id: card_id.clone(), branch: branch.clone(),
-            head: commit_oid.clone(), mount: .Active, receipt: .Unverified, terminal: .Open })
+        match existing_idx {
+            .Some(idx) => {
+                let card = c.cards[idx].clone()
+                if (try wt_policy_check_create(card.terminal, card.mount, branch_taken)) is .Err(_) {
+                    fail WorktreeError.InvalidTransition
+                }
+                card.branch = branch.clone()
+                card.mount = .Active
+                card.head = commit_oid.clone()
+                card.dirty_count = 0
+                c.cards[idx] = card
+            }
+            .None => {
+                if (try wt_policy_check_create(.Open, .Unmounted, branch_taken)) is .Err(_) {
+                    fail WorktreeError.InvalidTransition
+                }
+                c.cards.push(WorktreeCard {
+                    card_id: card_id.clone(),
+                    branch: branch.clone(),
+                    head: commit_oid.clone(),
+                    mount: .Active,
+                    receipt: .Unverified,
+                    terminal: .Open,
+                })
+            }
+        }
         return
     }
     let id = match event {
-        .Commit { card_id, .. } | .RecordTest { card_id, .. } | .Accept { card_id }
+        .Commit { card_id, .. } | .Submit { card_id, .. } | .RecordTest { card_id, .. }
+        | .Accept { card_id } | .Merge { card_id, .. }
         | .Reject { card_id } | .Cancel { card_id } | .Cleanup { card_id } => card_id,
         .Mount { .. } => fail WorktreeError.InvalidTransition,
     }
     for i in 0..c.cards.len() {
         if c.cards[i].card_id != id { continue }
         let card = c.cards[i].clone()
-        if card.mount != .Active { fail WorktreeError.InvalidTransition }
         match event {
             .Commit { new_commit, .. } => {
-                if card.terminal != .Open || new_commit.is_empty() { fail WorktreeError.InvalidTransition }
+                if card.mount != .Active || card.terminal != .Open || new_commit.is_empty() {
+                    fail WorktreeError.InvalidTransition
+                }
                 card.head = new_commit.clone()
+                card.dirty_count = 0
                 card.receipt = .Unverified
             }
+            .Submit { commit_oid, .. } => {
+                if card.mount != .Active || card.terminal != .Open || commit_oid.is_empty() || commit_oid != card.head {
+                    fail WorktreeError.InvalidTransition
+                }
+                card.submitted_commit = .Some(commit_oid.clone())
+            }
             .RecordTest { commit_oid, passed, .. } => {
-                if card.terminal != .Open || commit_oid != card.head { fail WorktreeError.InvalidTransition }
+                if card.mount != .Active { fail WorktreeError.InvalidTransition }
+                if (try wt_policy_check_test(card.terminal, card.dirty_count, card.head, commit_oid)) is .Err(_) {
+                    fail WorktreeError.InvalidTransition
+                }
                 card.receipt = if passed { .Passed { commit_oid: commit_oid.clone() } }
                     else { .Failed { commit_oid: commit_oid.clone() } }
             }
             .Accept { .. } => {
-                if card.terminal != .Open { fail WorktreeError.InvalidTransition }
-                if c.test_cmd_enabled && !(card.receipt is .Passed { commit_oid } && commit_oid == card.head) {
+                if card.mount != .Active || card.submitted_commit is .None {
+                    fail WorktreeError.InvalidTransition
+                }
+                if (try wt_policy_check_accept(card.terminal, c.test_cmd_enabled, card.head, card.submitted_commit, card.receipt)) is .Err(_) {
                     fail WorktreeError.InvalidTransition
                 }
                 card.terminal = .Accepted
             }
-            .Reject { .. } => { if card.terminal != .Open { fail WorktreeError.InvalidTransition }; card.terminal = .Rejected }
-            .Cancel { .. } => { if card.terminal != .Open { fail WorktreeError.InvalidTransition }; card.terminal = .Cancelled }
+            .Merge { cleanup, .. } => {
+                if (try wt_policy_check_merge(card.terminal, card.mount, card.dirty_count, c.test_cmd_enabled, card.head, card.submitted_commit, card.receipt)) is .Err(_) {
+                    fail WorktreeError.InvalidTransition
+                }
+                card.merged = true
+                card.mount = if cleanup { .Cleaned } else { .Merged }
+            }
+            .Reject { .. } => {
+                if card.mount != .Active || card.terminal != .Open { fail WorktreeError.InvalidTransition }
+                card.terminal = .Rejected
+            }
+            .Cancel { .. } => {
+                if card.terminal != .Open { fail WorktreeError.InvalidTransition }
+                card.terminal = .Cancelled
+            }
             .Cleanup { .. } => {
-                if card.terminal == .Open { fail WorktreeError.InvalidTransition }
+                if (try wt_policy_check_cleanup(card.mount)) is .Err(_) {
+                    fail WorktreeError.InvalidTransition
+                }
                 card.mount = .Cleaned
             }
             .Mount { .. } => fail WorktreeError.InvalidTransition,

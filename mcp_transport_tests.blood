@@ -135,7 +135,7 @@ test "HTTP-MCP loopback security fence: health, 401 auth, 403 Host/Origin, 413 b
                 let tl1 = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_rpc_req("11", "tools/list", "{}"), secret, sid1, "")?)?
                 assert tl1.status == 200
                 let tl1_val = mcp_test_result_val(jsonrpc.parse_response_bytes(tl1.bytes())?)?
-                assert tl1_val.get_view("tools") is .Some(ts) && ts.len() == 22
+                assert tl1_val.get_view("tools") is .Some(ts) && ts.len() == 27
 
                 let mk_card = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_legacy_tool_call("12", "solve_create", r#"{"card_id":"c-shared","goal":"Shared lease test","mode":"normal","scope":["src/budget.txt"]}"#), secret, sid1, "")?)?
                 assert mk_card.status == 200
@@ -1019,6 +1019,14 @@ test "resolve_persistent_data_dir_from_env follows exact OS precedence and ignor
             std.path.join(std.path.join(std.path.join("/home/alice", ".local"), "share"), "blood_ai_room"),
             "rooms",
         )
+
+        // resolve_default_worktrees_dir places worktrees cleanly as a sibling of rooms/ outside repo_root
+        std.sys.Env.Test.set("AI_ROOM_DATA_DIR", "/custom/ai_room_store")
+        let wt1 = resolve_default_worktrees_dir("My Repo", "/work/my_repo")
+        let wt2 = resolve_default_worktrees_dir("My Repo", "/work/my_repo/")
+        assert wt1 == wt2
+        assert wt1.starts_with(std.path.join(std.path.join("/custom/ai_room_store", "worktrees"), "my_repo_"))
+        assert !wt1.starts_with("/work/my_repo")
     }
 }
 
@@ -1194,6 +1202,71 @@ test "CLI --working-diff parser, runner, and opt-in --test-cmd / --worktrees-dir
                 include_staged: true,
                 include_unstaged: true,
             }) == 1
+        }
+    }
+}
+
+test "HTTP-MCP 3-phase worktree dispatch unlocks Mutex<McpHttpState> during subprocess execution across stateless and stateful sessions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_http_wt_unlock_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, _) = init_real_git_test_repo(tmp.path(), "http_wt_repo")?
+        let wt_dir = std.path.join(tmp.path(), "wt_root")
+        let db_path = std.path.join(tmp.path(), "http_wt.db")
+        let state = open_mcp_http_state(db_path, repo, default_mcp_budget_policy(), wt_dir, ["git", "--version"])?
+        let cfg = McpHttpConfig {}
+
+        // 1. Direct 3-phase proof: Phase 1 releases Mutex<McpHttpState>, allowing /api/overview & peer room_post
+        //    to acquire the mutex cleanly while Phase 2 runs unlocked!
+        {
+            let mk_body = std.bytes.of_str(mcp_test_modern_tool_call("1", "solve_create", r#"{"card_id":"http-wt-1","goal":"Unlocked mutex test","mode":"normal","scope":["app.txt"]}"#))
+            let mk_resp = handle_mcp_post_mutex(state, mk_body.view_of(), .None, cfg)
+            assert mk_resp.status == 200
+
+            let cr_body = std.bytes.of_str(mcp_test_modern_tool_call("2", "worktree_create", r#"{"card_id":"http-wt-1"}"#))
+            let p1 = std.sync.Mutex.with<McpHttpState, McpPostPhase1>(state) { mut st =>
+                handle_mcp_post_phase1_locked(mut st, cr_body.view_of(), .None, cfg)
+            }
+            let .RunSubprocess { call_id, plan, stateful_sid, stateless_session } = move p1 else { assert false; return }
+
+            // Mutex is UNLOCKED right now: concurrent /api/overview and room_post MUST acquire Mutex without blocking!
+            let ov_resp = std.sync.Mutex.with<McpHttpState, http.Response>(state) { mut st =>
+                web_overview(mut st, "127.0.0.1:8300", false)
+            }
+            assert ov_resp.status == 200
+            let post_body = std.bytes.of_str(mcp_test_modern_tool_call("3", "room_post", r#"{"author":"claude","body":"Peer call while worktree subprocess runs"}"#))
+            let post_resp = handle_mcp_post_mutex(state, post_body.view_of(), .None, cfg)
+            assert post_resp.status == 200
+
+            // Run Phase 2 unlocked -> Phase 3 re-locks and commits!
+            let outcome = execute_worktree_plan(plan)
+            let p3 = std.sync.Mutex.with<McpHttpState, McpPostPhase3>(state) { mut st =>
+                handle_mcp_post_phase3_locked(mut st, plan, outcome, call_id, stateful_sid, move stateless_session)
+            }
+            let .Done(cr_resp) = move p3 else { assert false; return }
+            assert cr_resp.status == 200
+        }
+
+        // 2. End-to-end HTTP loopback transport (stateful 2025-11-25 session + stateless 2026-07-28):
+        //    worktree_status, worktree_test, and worktree_cleanup all succeed cleanly over McpHttpApp!
+        provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+            let init = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_init_msg("10", "2025-11-25"), "", "", "")?)?
+            assert init.status == 200
+            let .Some(sid) = init.header("mcp-session-id") else { assert false; return }
+            let note = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_initialized_note(), "", sid, "")?)?
+            assert note.status == 202
+
+            let ws = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_legacy_tool_call("11", "worktree_status", r#"{"card_id":"http-wt-1"}"#), "", sid, "")?)?
+            assert ws.status == 200 && ws.header("mcp-session-id") == .Some(sid.clone())
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(ws.bytes())?)?)
+
+            let wt = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_legacy_tool_call("12", "worktree_test", r#"{"card_id":"http-wt-1"}"#), "", sid, "")?)?
+            assert wt.status == 200
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(wt.bytes())?)?)
+
+            let cl = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("13", "worktree_cleanup", r#"{"card_id":"http-wt-1","delete_branch":true}"#), "", "", "")?)?
+            assert cl.status == 200
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(cl.bytes())?)?)
         }
     }
 }

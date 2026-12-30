@@ -26,10 +26,28 @@ pub enum OrchestratorMsg {
     Search
 }
 
+pub struct CardWorktreeUi {
+    pub branch: str
+    pub worktree_path: str
+    pub base_commit_oid: str
+    pub status: str
+}
+
+pub struct CardTestRunUi {
+    pub id: i64
+    pub commit_oid: str
+    pub passed: bool
+    pub exit_code: i32
+    pub duration_ms: u64
+    pub output_hash: str
+}
+
 pub struct CardUi {
     pub card: SolveCardRecord
     pub revision: Option<RevisionRecord>
     pub citations: Vec<CitationRecord>
+    pub worktree: Option<CardWorktreeUi> = .None
+    pub latest_test_run: Option<CardTestRunUi> = .None
     pub plan_a_submitted: bool = false
     pub plan_b_submitted: bool = false
     pub plan_a_agent: str = ""
@@ -135,10 +153,32 @@ pub fn load_room_ui(mut store: RoomStore) -> RoomUiSnapshot needs { std.sys.Fs, 
                     }
                 }
             }
+            let worktree: Option<CardWorktreeUi> = match get_card_worktree(mut store, card.id)? {
+                .Some(wt) => .Some(CardWorktreeUi {
+                    branch: wt.branch,
+                    worktree_path: wt.worktree_path,
+                    base_commit_oid: wt.base_commit_oid,
+                    status: wt.status,
+                })
+                .None => .None
+            }
+            let latest_test_run: Option<CardTestRunUi> = match get_latest_card_test_run(mut store, card.id)? {
+                .Some(tr) => .Some(CardTestRunUi {
+                    id: tr.id,
+                    commit_oid: tr.commit_oid,
+                    passed: tr.passed,
+                    exit_code: tr.exit_code,
+                    duration_ms: tr.duration_ms,
+                    output_hash: tr.output_hash,
+                })
+                .None => .None
+            }
             cards.push(CardUi {
                 card: card.clone(),
                 revision,
                 citations,
+                worktree,
+                latest_test_run,
                 plan_a_submitted,
                 plan_b_submitted,
                 plan_a_agent,
@@ -817,6 +857,33 @@ priv fn draw_card_detail(
         }
         used += 1
     }
+    if item.worktree is .Some(wt) && used < body_limit {
+        let wt_pen = if wt.status == "active" { th.ok } else if wt.status == "merged" { th.link } else { th.quiet }
+        v.rich(.{ width: .Fill }) { mut v =>
+            v.span("Worktree: ", tui.Style { foreground: th.quiet.foreground })
+            v.span(sanitize_terminal_label(wt.branch), tui.Style { foreground: th.link.foreground, bold: true })
+            v.span(" [", tui.Style { foreground: th.faint.foreground })
+            v.span(sanitize_terminal_label(wt.status), tui.Style { foreground: wt_pen.foreground, attributes: wt_pen.attributes, bold: true })
+            v.span("]", tui.Style { foreground: th.faint.foreground })
+        }
+        used += 1
+    }
+    if item.latest_test_run is .Some(tr) && used < body_limit {
+        let tr_pen = if tr.passed { th.ok } else { th.danger }
+        let tr_label = if tr.passed { "PASS" } else { "FAIL" }
+        let cap_len = if tr.commit_oid.len() > 12 { 12 } else { tr.commit_oid.len() }
+        let short_cut = tr.commit_oid.floor_char_boundary(cap_len)
+        let short_sha: view str = tr.commit_oid[0..short_cut]
+        v.rich(.{ width: .Fill }) { mut v =>
+            v.span("Tests: ", tui.Style { foreground: th.quiet.foreground })
+            v.span(tr_label, tui.Style { foreground: tr_pen.foreground, attributes: tr_pen.attributes, bold: true })
+            v.span(
+                sanitize_terminal_label(" (${short_sha.to_owned()}, ${tr.duration_ms}ms)"),
+                tui.Style { foreground: th.faint.foreground },
+            )
+        }
+        used += 1
+    }
     if item.card.status == "stale" && item.card.mode != "debate" && used < body_limit {
         v.rich(.{ width: .Fill }) { mut v =>
             v.span("Recovery: ", tui.Style { foreground: th.warn.foreground, bold: true })
@@ -975,7 +1042,14 @@ priv fn draw_card_detail(
 priv fn load_commit_diff_into(mut s: OrchestratorState) needs { std.sys.Fs } {
     s.diff_text = "Select a /solve card with a valid base commit to view its diff."
     if s.snapshot.cards.get_view(s.selected) is .Some(item) {
-        let result = try diff_commits(s.repo_path, item.card.base_commit_oid, s.screen.commit_oid)
+        let head_rev = if item.worktree is .Some(wt) && wt.status == "active" && !wt.branch.is_empty() {
+            wt.branch.clone()
+        } else if item.revision is .Some(rev) && !rev.commit_oid.is_empty() {
+            rev.commit_oid.clone()
+        } else {
+            s.screen.commit_oid.clone()
+        }
+        let result = try diff_commits(s.repo_path, item.card.base_commit_oid, head_rev)
         s.diff_text = match result {
             .Ok(diff) => format_commit_diff(diff)
             .Err(_) => "Diff unavailable for this base commit."
@@ -984,16 +1058,26 @@ priv fn load_commit_diff_into(mut s: OrchestratorState) needs { std.sys.Fs } {
 }
 
 priv fn load_working_diff_into(mut s: OrchestratorState) needs { std.sys.Fs } {
-    let result = try diff_working_tree(s.repo_path, true, true)
+    let target_path = s.repo_path.clone()
+    let wt_header = ""
+    if s.snapshot.cards.get_view(s.selected) is .Some(item) {
+        if item.worktree is .Some(wt) && wt.status == "active" {
+            if (try std.sys.Fs.exists(wt.worktree_path)) is .Ok(true) {
+                target_path = wt.worktree_path.clone()
+                wt_header = "# Worktree: ${sanitize_terminal_label(wt.branch)}\n"
+            }
+        }
+    }
+    let result = try diff_working_tree(target_path, true, true)
     s.working_diff_text = match result {
         .Ok(diff) => {
             if diff.files.is_empty() && !diff.truncated {
-                "Working tree is clean."
+                "${wt_header}Working tree is clean."
             } else {
-                format_working_diff(diff)
+                "${wt_header}${format_working_diff(diff)}"
             }
         }
-        .Err(_) => "Working tree diff unavailable."
+        .Err(_) => "${wt_header}Working tree diff unavailable."
     }
 }
 
@@ -1928,6 +2012,26 @@ pub fn run_orchestrator(repo_path: str, db_path: str) -> u8 needs {
 }
 
 priv fn refresh_orchestrator_snapshot(mut s: OrchestratorState, mut store: RoomStore) needs { std.sys.Fs, std.sys.Clock } {
+    if (try open_repo_bundle(s.repo_path)) is .Ok((repo_snap, _, _)) {
+        if repo_snap.commit_oid != s.screen.commit_oid {
+            let prev_path = if s.screen.files.get_view(s.screen.selected_index) is .Some(f) {
+                f.path.clone()
+            } else {
+                ""
+            }
+            if (try load_screen_state(s.repo_path)) is .Ok(next_screen) {
+                if !prev_path.is_empty() {
+                    for i in 0..next_screen.files.len() {
+                        if next_screen.files[i].path == prev_path {
+                            next_screen.selected_index = i
+                            break
+                        }
+                    }
+                }
+                s.screen = move next_screen
+            }
+        }
+    }
     let next = match try load_room_ui(mut store) {
         .Ok(snap) => snap
         .Err(_) => return
@@ -1951,6 +2055,9 @@ priv fn refresh_orchestrator_snapshot(mut s: OrchestratorState, mut store: RoomS
         s.history_selected = 0
     } else if s.history_selected >= s.snapshot.history.len() {
         s.history_selected = s.snapshot.history.len() - 1
+    }
+    if s.show_diff {
+        load_commit_diff_into(mut s)
     }
     if s.show_working_diff {
         load_working_diff_into(mut s)
@@ -2299,7 +2406,20 @@ pub fn update_orchestrator(mut s: OrchestratorState, msg: OrchestratorMsg, mut s
                     refresh_orchestrator_snapshot(mut s, mut store)
                     return .Redraw
                 }
-                let result = try refresh_card_staleness(mut store, s.repo_path, id)
+                let eff_repo = match card_effective_repo_path(mut store, s.repo_path, id) {
+                    .Ok(p) => p
+                    .Err(.WorktreeMissing { .. }) => {
+                        s.toast = "Check failed: active worktree missing"
+                        refresh_orchestrator_snapshot(mut s, mut store)
+                        return .Redraw
+                    }
+                    .Err(_) => {
+                        s.toast = "Check failed: worktree lookup error"
+                        refresh_orchestrator_snapshot(mut s, mut store)
+                        return .Redraw
+                    }
+                }
+                let result = try refresh_card_staleness(mut store, eff_repo, id)
                 s.toast = match result {
                     .Ok(rep) => {
                         if rep.is_stale {
@@ -2582,7 +2702,7 @@ pub fn run_hub_tui(
     test_cmd: Vec<str> = [],
 ) -> u8 needs {
     std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Net,
-    std.sys.Poll, std.os.Libc, std.os.ExitCleanup, terminal.HostSys,
+    std.sys.Poll, std.sys.Process, std.os.Libc, std.os.ExitCleanup, terminal.HostSys,
     terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks,
 } {
     let token = match read_env_bearer_token() {
@@ -2593,9 +2713,10 @@ pub fn run_hub_tui(
         .Ok(p) => p
         .Err(msg) => { std.sys.Stdio.eprintln(safe_cli_output("hub-tui config error: $msg")); return 2 }
     }
-    log_runtime_config(McpHubRuntimeConfig { worktrees_dir: worktrees_dir.clone(), test_cmd: test_cmd.clone() })
+    let effective_wt = resolve_effective_worktrees_dir(repo_path, worktrees_dir)
+    log_runtime_config(McpHubRuntimeConfig { worktrees_dir: effective_wt.clone(), test_cmd: test_cmd.clone() })
     let has_auth = token is .Some(_)
-    let server_mutex = try { open_mcp_http_state(db_path, repo_path, policy, worktrees_dir, test_cmd)? }
+    let server_mutex = try { open_mcp_http_state(db_path, repo_path, policy, effective_wt, test_cmd)? }
     catch { e => { std.sys.Stdio.eprintln(safe_cli_output("hub-tui open failed: $e")); return 1 } }
     let state = std.sync.Shared.new_mutex<McpHttpState>(std.sync.Mutex.into_inner<McpHttpState>(move server_mutex))
     defer close_live_state(move state)

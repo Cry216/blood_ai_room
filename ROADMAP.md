@@ -6,7 +6,7 @@ External coding agents (Claude Code, Cursor, Antigravity, Codex, DeepSeek, or sh
 
 ---
 
-## Delivered Milestones (`v0.1` -> `v0.5.0`)
+## Delivered Milestones (`v0.1` -> `v0.6.0`)
 
 ### Stage A0 — Repo Foundation & Read-Only Prototype (`v0.1`)
 - [x] Pinned Blood `0.0.25` manifest (`package.blood`) and BLAKE3-verified `package.lock`
@@ -60,13 +60,18 @@ External coding agents (Claude Code, Cursor, Antigravity, Codex, DeepSeek, or sh
 - [x] **True Blind Planning & Side-by-Side Comparison (`solve.blood`, `mcp_hub.blood`, `web_ui.blood`, `tui_orchestrator.blood`):** Added real `plan_text` bodies (`<= 32 KiB`) with backward-compatible snapshot hydration, pre-reveal masking of Plan A hash/body/edge cases during `blind_planning` across `room_status`, `/api/overview`, and TUI, a 2-column `.dialog.wide` Side-by-Side Blind Plan Comparison modal in Web UI, and TUI `Card Detail` plan previews
 - [x] **Daily Workflow Unblocking (`solve.blood`, `solve_store.blood`, `provider.blood`, `mcp_hub.blood`):** Raised validated scope to **1–32 files** with live search filter (`#new-card-scope-filter`) in Web UI, added **`StaleBlocked -> Resubmit`** recovery without canceling cards, raised default rework/submission/turn ceilings (`max_reworks: 5`, `max_submissions: 6` / `4` ExactSolo, `max_turns: 12` / `4` ExactSolo), closed the blind arbitration `edge_cases_checked` loophole, made `solve_submit` citations optional (`citations: []`), and forbade empty/whitespace quote bypasses in `verify_citations`
 - [x] **Zero-Theater Web UI & Formal Re-Proof (`web_ui.blood`, `solve_verify_tests.blood`, `solve_extended_verify_tests.blood`):** Trimmed Web UI to the 3 daily tabs (`Card Details`, `Code & Diff`, `History Search`), replaced empty zero budget bars with clean `Reported usage` empty state, and re-proved safety, liveness, real-engine conformance, and negative mutants across all 4 modes including `StaleBlocked -> Resubmit` and blind arbitration edge-case gating
-- [x] **Working-Tree Diff & Isolated Worktree Engine Foundation (`working_diff.blood`, `worktree_runner.blood`, `worktree_verify_tests.blood`):** Added read-only staged/unstaged working-tree diff (`pkg/git`, zero `.Process`), isolated direct-argv `git worktree` + SHA-256 `--test-cmd` runner, and exhaustive `WorktreeCoordinator` `pkg/verify` proofs (`126/126` passing, ready for CLI/MCP/Web UI wiring in `v0.6.0`)
+- [x] **Working-Tree Diff & Isolated Worktree Engine Foundation (`working_diff.blood`, `worktree_runner.blood`, `worktree_verify_tests.blood`):** Added read-only staged/unstaged working-tree diff (`pkg/git`, zero `.Process`), isolated direct-argv `git worktree` + SHA-256 `--test-cmd` runner, and exhaustive `WorktreeCoordinator` `pkg/verify` proofs
+
+### Release `v0.6.0` — Isolated Per-Card Worktrees, Machine-Verified `--test-cmd` Gate & Live Working-Tree Diff
+- [x] **Additive SQLite `v5` Storage (`store.blood`):** Added SHA-256-verified migration `0005_worktrees_and_test_runs` (`card_worktrees` + `card_test_runs` tables) with strict `upsert_card_worktree` duplicate active-branch protection and bounded sanitized test output tails
+- [x] **Working-Tree Diff & CLI/MCP Plumbing (`main.blood`, `mcp_hub.blood`, `web_ui.blood`, `tui_orchestrator.blood`):** Wired `--working-diff`, `--worktrees-dir`, `--test-cmd`, read-only `evidence_working_diff` (with optional `card_id` targeting active worktrees), Web UI 3-mode `Code & Diff` + post-approval `View Plans`, and TUI `2:Evidence` `w` Working Tree diff
+- [x] **5 Worktree & Verification MCP Tools (`22` -> `27` Tools) + Real `--test-cmd` Gate (`mcp_hub.blood`, `main.blood`, `mcp_transport.blood`, `worktree_runner.blood`):** Added zero-config default out-of-repo worktrees root (`<data_root>/worktrees/<slug>_<sha256_12>`), worktree-aware `card_effective_repo_path` across `solve_submit`/`solve_review`/`solve_arbitrate`/`web_check_stale`/`--check-stale`/`evidence_list`/`evidence_read`/`evidence_working_diff`, MCP tools `worktree_create`, `worktree_status`, `worktree_test`, `worktree_merge`, `worktree_cleanup` (3-phase HTTP dispatch releasing `Mutex<McpHttpState>` across subprocesses, idempotent missing-worktree cleanup, detached-HEAD/state-head merge guards), unconditional commit-binding on accept & merge, production-wired `WorktreeCoordinator` proofs, and fail-closed `TestGateFailed` acceptance enforcement on `exact_solo`, `solve_review`, and `solve_arbitrate`
+- [x] **Web UI & TUI Worktree/Test Surfaces + Full Verification (`web_ui.blood`, `tui_orchestrator.blood`):** Added `Worktree & Verification` card surface (`Create Worktree`, `Run Tests`, `Merge & Cleanup` strictly gated on `accepted`, `Cleanup Worktree`, `Copy Path`, `PASS`/`FAIL` test receipt + `View Output` modal + stale receipt warning), worktree-aware Web UI & TUI `Commit Diff` / `Working Tree` / `File` inspection, TUI `1:/solve` `Worktree:` and `Tests: PASS|FAIL` lines across `80x24..160x40` + live HEAD refresh, real-Git E2E & concurrency tests (**`142/142` passing, `0` lint findings**), and refreshed `v0.6.0` showcase screenshots
 
 ---
 
-## Planned (`v0.6+`)
+## Planned (`v0.7+`)
 
-- [ ] **Wire Working-Tree Diff & Worktree Runner into CLI, MCP & Web UI (`v0.6.0`):** expose `--working-diff`, `--test-cmd`, per-card worktree MCP tools, additive SQLite `v5` test-run receipts, and Web UI worktree/test-gate controls.
 - [ ] **Multi-platform expansion:** `linux-arm64` release archive and native `windows-arm64` once Blood CI supports it.
 
 ---

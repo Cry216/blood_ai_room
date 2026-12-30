@@ -49,7 +49,7 @@ blood build ai_room.main -o .\ai_room.exe
 All four commands must exit `0`:
 - `blood --frozen check --all-errors` must succeed against the locked dependency graph.
 - `blood lint` must report **`0 lint findings`**.
-- `blood test --show-output` must pass with **`0` failed, skipped, or refused tests** (currently **`126/126` passing**, including formal `pkg/verify` safety, liveness, real-engine conformance across all 4 `/solve` modes with `StaleBlocked -> Resubmit` and blind arbitration edge-case gating, `WorktreeCoordinator` isolation & fresh-test-receipt proofs, TTL lease linearizability, 7 PBT security tests, deterministic chaos simulation, symbol-anchor tests, read-only working-tree diff & worktree runner tests, persistent data-dir precedence, all 21 MCP tools + Prompts + Resources, Web UI security/a11y tests, and headless TUI layout tests).
+- `blood test --show-output` must pass with **`0` failed, skipped, or refused tests** (currently **`142/142` passing**, including formal `pkg/verify` safety, liveness, real-engine conformance across all 4 `/solve` modes with `StaleBlocked -> Resubmit` and blind arbitration edge-case gating, production-wired `WorktreeCoordinator` isolation/commit-binding/fresh-test/merge-gate proofs, TTL lease linearizability, 7 PBT security tests, deterministic chaos simulation, symbol-anchor tests, read-only working-tree diff & real-Git per-card worktree/test-gate/unlocked-mutex HTTP tests, persistent data-dir precedence, all 27 MCP tools + Prompts + Resources, Web UI security/a11y/worktree tests, and headless TUI layout tests).
 - Sanity-check the built binary with CLI smoke tests:
   ```sh
   ./ai_room --version
@@ -65,9 +65,9 @@ All four commands must exit `0`:
 Every change must preserve the invariants listed here and in [AGENTS.md](AGENTS.md):
 
 1. **Narrow `std.sys.Process` capability boundary, zero wildcard binds, and zero direct `pkg/tls`:**
-   - Read-only inspection and coordination modules (`repo.blood`, `evidence.blood`, `working_diff.blood`, `symbol_anchor.blood`, `solve.blood`, `store.blood`, `mcp_hub.blood`, `mcp_transport.blood`, `web_ui.blood`, `tui_*.blood`) must never invoke `std.sys.Process`.
-   - Opt-in subprocess execution is strictly isolated to `worktree_runner.blood` using direct argv (`std.sys.command` + `std.sys.run_bytes`, zero shell invocation) with strict input validation.
-   - Never bind to `0.0.0.0` / `ANY_ADDR`, wire `pkg/tls` directly, or use `unsafe` anywhere in `ai_room.*`.
+   - Read-only inspection, state-machine, storage, and web modules (`repo.blood`, `evidence.blood`, `working_diff.blood`, `symbol_anchor.blood`, `solve.blood`, `store.blood`, `web_ui.blood`) must never require `std.sys.Process`.
+   - Direct subprocess execution (`std.sys.command` / `std.sys.run_bytes`) is strictly isolated to `worktree_runner.blood` using direct argv (zero shell invocation) with strict input validation; `mcp_hub.blood`, `mcp_transport.blood`, `tui_orchestrator.blood`, and `main.blood` may only propagate `std.sys.Process` in `needs { ... }` for opt-in worktree/test-cmd MCP tool dispatch.
+   - Never bind to `0.0.0.0` / `ANY_ADDR`, wire `pkg/tls` directly, or use `unsafe` or `innerHTML` anywhere in `ai_room.*`.
    - The HTTP-MCP server binds strictly to `127.0.0.1` with loopback `Host`/`Origin` DNS-rebinding guards, fail-closed `Redacted` Bearer token auth, and single-hop `ClientFetch` (refusing `3xx` redirects).
 2. **Read-only evidence inspection:**
    - Evidence inspection (`repo.blood`, `evidence.blood`, `working_diff.blood`, `symbol_anchor.blood`) must remain strictly read-only against inspected Git repositories and must **never execute code** from inspected repositories.
@@ -75,8 +75,8 @@ Every change must preserve the invariants listed here and in [AGENTS.md](AGENTS.
    - `pkg/bsqlite` acquires an exclusive `LockFileEx` lock on Windows and rejects multi-process shared WAL.
    - Never open two competing processes against the same `.db` file (e.g., never run `--mcp-stdio`, `--mcp-http`, or a second `--tui --db` against a database owned by `--hub-tui`). Route additional clients through the running loopback hub via Streamable HTTP, `--mcp-proxy`, or `--call`, and always release the linear `RoomStore` deterministically via `RoomStore.close`.
 4. **Additive-only SQLite migrations:**
-   - Migrations in `store.blood` (`v1` `0001_core_tables`, `v2` `0002_decisions_fts5`, `v3` `0003_solve_card_state`, `v4` `0004_room_messages`) are verified with SHA-256 checksums.
-   - **Never modify existing migrations `v1`–`v4` or alter their checksums.** Any schema evolution must be added strictly as a new version (`v5+`).
+   - Migrations in `store.blood` (`v1` `0001_core_tables`, `v2` `0002_decisions_fts5`, `v3` `0003_solve_card_state`, `v4` `0004_room_messages`, `v5` `0005_worktrees_and_test_runs`) are verified with SHA-256 checksums.
+   - **Never modify existing migrations `v1`–`v5` or alter their checksums.** Any schema evolution must be added strictly as a new version (`v6+`).
 5. **Terminal escape sanitization:**
    - All untrusted text originating from inspected repositories, SQLite records, MCP payloads, or CLI arguments must be sanitized via `sanitize_terminal_label`, `safe_cli_output`, or `v.text_untrusted` before reaching terminal UI surfaces, OSC titles, stdout, or stderr.
 6. **Portable tests and clean file hygiene:**

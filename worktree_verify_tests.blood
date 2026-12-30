@@ -1,11 +1,18 @@
 namespace ai_room
 
+// Formal model aligned 1-to-1 with production `wt_policy_check_*` / `worktree_coordinator_apply`:
+//   mount: 0=Unmounted, 1=Active, 2=Merged, 3=Cleaned
+//   terminal: 0=Open, 1=Accepted, 2=Cancelled
+//   head: 1 or 2; submitted: 0 (none) | 1 | 2; receipt: 0 (none) | 1 | 2
 @derive(Copy, Eq, Hash, Show)
 priv struct WtVerifyCard {
-    stage: u8 = 0,
+    mount: u8 = 0,
+    terminal: u8 = 0,
     head: u8 = 1,
+    submitted: u8 = 0,
     receipt: u8 = 0,
-    accepted: bool = false,
+    merged: bool = false,
+    remounted: bool = false,
 }
 @derive(Copy, Eq, Hash, Show)
 priv struct WtVerifyState {
@@ -15,11 +22,16 @@ priv struct WtVerifyState {
 }
 @derive(Copy, Eq, Hash, Show)
 priv enum WtVerifyAction {
-    MountA, MountB, MountBShared, CommitA, CommitB, TestA, TestB,
-    AcceptA, AcceptB, CancelA, CancelB, CleanupA, CleanupB, Idle,
+    MountA, MountB, MountBShared,
+    CommitA, SubmitA, TestA, AcceptA, MergeA, MergeAClean, CancelA, CleanupA,
+    CancelB, CleanupB, Idle,
 }
 @derive(Copy)
-priv struct WtVerifyModel { stale_mutant: bool = false, duplicate_mutant: bool = false }
+priv struct WtVerifyModel {
+    stale_mutant: bool = false,
+    duplicate_mutant: bool = false,
+    unaccepted_merge_mutant: bool = false,
+}
 @derive(Copy, Eq)
 priv enum WtVerifyGoal { Cleaned }
 @derive(Copy, Eq)
@@ -28,40 +40,78 @@ priv enum WtVerifyLaw { Progress }
 priv fn wt_verify_next(m: WtVerifyModel, s: WtVerifyState, action: WtVerifyAction) -> Option<WtVerifyState> {
     let next = s
     match action {
-        .MountA => { if s.a.stage != 0 { return .None }; next.a.stage = 1 }
-        .MountB => { if s.b.stage != 0 { return .None }; next.b.stage = 1 }
+        .MountA => {
+            if s.a.terminal != 0 { return .None }
+            if s.a.mount == 0 {
+                next.a.mount = 1
+            } else if s.a.mount == 3 && !s.a.remounted {
+                // Model bounded open-card remount after cleanup
+                next.a.mount = 1
+                next.a.head = 1
+                next.a.remounted = true
+            } else {
+                return .None
+            }
+        }
+        .MountB => {
+            if s.b.terminal != 0 || s.b.mount != 0 { return .None }
+            next.b.mount = 1
+        }
         .MountBShared => {
-            if s.b.stage != 0 || s.a.stage != 1 || !m.duplicate_mutant { return .None }
-            next.b.stage = 1
+            if s.b.mount != 0 || s.a.mount != 1 || !m.duplicate_mutant { return .None }
+            next.b.mount = 1
             next.shared_branch = true
         }
         .CommitA => {
-            if s.a.stage != 1 || s.a.head != 1 { return .None }
+            if s.a.mount != 1 || s.a.terminal != 0 || s.a.head != 1 { return .None }
             next.a.head = 2
             if !m.stale_mutant { next.a.receipt = 0 }
         }
-        .CommitB => {
-            if s.b.stage != 1 || s.b.head != 1 { return .None }
-            next.b.head = 2
-            if !m.stale_mutant { next.b.receipt = 0 }
+        .SubmitA => {
+            if s.a.mount != 1 || s.a.terminal != 0 || s.a.submitted == s.a.head { return .None }
+            next.a.submitted = s.a.head
         }
-        .TestA => { if s.a.stage != 1 || s.a.receipt == s.a.head { return .None }; next.a.receipt = s.a.head }
-        .TestB => { if s.b.stage != 1 || s.b.receipt == s.b.head { return .None }; next.b.receipt = s.b.head }
+        .TestA => {
+            if s.a.mount != 1 || s.a.terminal != 0 || s.a.receipt == s.a.head { return .None }
+            next.a.receipt = s.a.head
+        }
         .AcceptA => {
-            if s.a.stage != 1 || (s.a.receipt != s.a.head && !(m.stale_mutant && s.a.receipt != 0)) { return .None }
-            next.a.stage = 2
-            next.a.accepted = true
+            if s.a.mount != 1 || s.a.terminal != 0 || s.a.submitted != s.a.head { return .None }
+            if s.a.receipt != s.a.head && !(m.stale_mutant && s.a.receipt != 0) { return .None }
+            next.a.terminal = 1
         }
-        .AcceptB => {
-            if s.b.stage != 1 || (s.b.receipt != s.b.head && !(m.stale_mutant && s.b.receipt != 0)) { return .None }
-            next.b.stage = 2
-            next.b.accepted = true
+        .MergeA => {
+            if s.a.mount != 1 || s.a.submitted != s.a.head || s.a.receipt != s.a.head { return .None }
+            if s.a.terminal != 1 && !(m.unaccepted_merge_mutant && s.a.terminal == 0) { return .None }
+            next.a.merged = true
+            next.a.mount = 2
         }
-        .CancelA => { if s.a.stage != 1 { return .None }; next.a.stage = 2 }
-        .CancelB => { if s.b.stage != 1 { return .None }; next.b.stage = 2 }
-        .CleanupA => { if s.a.stage != 2 { return .None }; next.a.stage = 3 }
-        .CleanupB => { if s.b.stage != 2 { return .None }; next.b.stage = 3 }
-        .Idle => { if s.a.stage != 3 || s.b.stage != 3 { return .None } }
+        .MergeAClean => {
+            if s.a.mount != 1 || s.a.submitted != s.a.head || s.a.receipt != s.a.head { return .None }
+            if s.a.terminal != 1 && !(m.unaccepted_merge_mutant && s.a.terminal == 0) { return .None }
+            next.a.merged = true
+            next.a.mount = 3
+        }
+        .CancelA => {
+            if s.a.terminal != 0 || s.a.mount == 0 { return .None }
+            next.a.terminal = 2
+        }
+        .CleanupA => {
+            if s.a.mount != 1 && s.a.mount != 2 { return .None }
+            if s.a.terminal == 0 && s.a.remounted { return .None }
+            next.a.mount = 3
+        }
+        .CancelB => {
+            if s.b.terminal != 0 || s.b.mount != 1 { return .None }
+            next.b.terminal = 2
+        }
+        .CleanupB => {
+            if s.b.mount != 1 || s.b.terminal == 0 { return .None }
+            next.b.mount = 3
+        }
+        .Idle => {
+            if s.a.terminal == 0 || s.a.mount != 3 || s.b.terminal == 0 || s.b.mount != 3 { return .None }
+        }
     }
     .Some(next)
 }
@@ -69,22 +119,30 @@ priv fn wt_verify_next(m: WtVerifyModel, s: WtVerifyState, action: WtVerifyActio
 impl verify.Model<WtVerifyState, WtVerifyAction> for WtVerifyModel {
     fn init(_m: Self, mut out: Vec<WtVerifyState>) { out.push(WtVerifyState {}) }
     fn actions(m: Self, s: WtVerifyState, mut out: Vec<WtVerifyAction>) {
-        let all: [WtVerifyAction; 14] = [.MountA, .MountB, .MountBShared, .CommitA, .CommitB,
-            .TestA, .TestB, .AcceptA, .AcceptB, .CancelA, .CancelB, .CleanupA, .CleanupB, .Idle]
+        let all: [WtVerifyAction; 14] = [
+            .MountA, .MountB, .MountBShared,
+            .CommitA, .SubmitA, .TestA, .AcceptA, .MergeA, .MergeAClean, .CancelA, .CleanupA,
+            .CancelB, .CleanupB, .Idle,
+        ]
         for action in all { if wt_verify_next(m, s, action) is .Some(_) { out.push(action) } }
     }
     fn step(m: Self, s: WtVerifyState, action: WtVerifyAction) -> Option<WtVerifyState> {
         wt_verify_next(m, s, action)
     }
     fn check(_m: Self, s: WtVerifyState, mut broken: Vec<verify.FailureId>) {
-        if s.shared_branch && s.a.stage == 1 && s.b.stage == 1 {
+        if s.shared_branch && s.a.mount == 1 && s.b.mount == 1 {
             broken.push(verify.FailureId.invariant("WT-ISO", .Custom("duplicate active branch")))
         }
-        if (s.a.accepted && s.a.receipt != s.a.head)
-            || (s.b.accepted && s.b.receipt != s.b.head) {
-            broken.push(verify.FailureId.invariant("WT-TEST-FRESH", .Custom("stale test receipt")))
+        if (s.a.terminal == 1 || s.a.merged) && s.a.submitted != s.a.head {
+            broken.push(verify.FailureId.invariant("WT-COMMIT-BIND", .Custom("accepted or merged commit drifted from submitted revision")))
         }
-        if s.a.stage > 3 || s.b.stage > 3 {
+        if (s.a.terminal == 1 || s.a.merged) && s.a.receipt != s.a.head {
+            broken.push(verify.FailureId.invariant("WT-TEST-FRESH", .Custom("stale or missing test receipt")))
+        }
+        if s.a.merged && s.a.terminal != 1 {
+            broken.push(verify.FailureId.invariant("WT-MERGE-ACCEPTED", .Custom("merged non-accepted card")))
+        }
+        if s.a.mount > 3 || s.b.mount > 3 {
             broken.push(verify.FailureId.invariant("WT-CLEANUP", .Custom("invalid lifecycle")))
         }
     }
@@ -94,45 +152,74 @@ impl verify.Named<WtVerifyAction> for WtVerifyModel {
 }
 impl verify.Temporal<WtVerifyState, WtVerifyAction, WtVerifyGoal, WtVerifyLaw> for WtVerifyModel {
     fn holds(_m: Self, _p: WtVerifyGoal, s: WtVerifyState) -> bool {
-        s.a.stage == 3 && s.b.stage == 3
+        s.a.terminal != 0 && s.a.mount == 3 && s.b.terminal != 0 && s.b.mount == 3
     }
     fn properties(_m: Self, mut props: Vec<verify.Property<WtVerifyGoal>>, mut _fair: Vec<verify.Fairness<WtVerifyLaw>>) {
         props.push(.Eventually { pred: .Cleaned })
     }
 }
 
-priv struct WtVerifySut { coordinator: WorktreeCoordinator }
+priv struct WtVerifySut {
+    coordinator: WorktreeCoordinator
+    a_remounted: bool = false
+}
 impl verify.Sut<WtVerifyState, WtVerifyAction> for WtVerifySut {
-    fn reset(mut sut: Self) { sut.coordinator = worktree_coordinator_new(true) }
+    fn reset(mut sut: Self) {
+        sut.coordinator = worktree_coordinator_new(true)
+        sut.a_remounted = false
+    }
     fn apply(mut sut: Self, a: WtVerifyAction) fails { verify.Refused } {
-        let test_head = "sha1"
-        if a is .TestA | .TestB {
-            let id = if a == .TestA { "a" } else { "b" }
-            for card in sut.coordinator.cards { if card.card_id == id { test_head = card.head.clone() } }
+        let a_head = "sha1"
+        let a_was_cleaned = false
+        for card in sut.coordinator.cards {
+            if card.card_id == "a" {
+                a_head = card.head.clone()
+                a_was_cleaned = card.mount == .Cleaned
+            }
         }
         let event: WorktreeEvent = match a {
             .MountA => .Mount { card_id: "a", branch: "ai-room/a", commit_oid: "sha1" },
             .MountB => .Mount { card_id: "b", branch: "ai-room/b", commit_oid: "sha1" },
             .MountBShared => .Mount { card_id: "b", branch: "ai-room/a", commit_oid: "sha1" },
             .CommitA => .Commit { card_id: "a", new_commit: "sha2" },
-            .CommitB => .Commit { card_id: "b", new_commit: "sha2" },
-            .TestA => .RecordTest { card_id: "a", commit_oid: test_head.clone(), passed: true },
-            .TestB => .RecordTest { card_id: "b", commit_oid: test_head.clone(), passed: true },
-            .AcceptA => .Accept { card_id: "a" }, .AcceptB => .Accept { card_id: "b" },
-            .CancelA => .Cancel { card_id: "a" }, .CancelB => .Cancel { card_id: "b" },
-            .CleanupA => .Cleanup { card_id: "a" }, .CleanupB => .Cleanup { card_id: "b" },
+            .SubmitA => .Submit { card_id: "a", commit_oid: a_head.clone() },
+            .TestA => .RecordTest { card_id: "a", commit_oid: a_head.clone(), passed: true },
+            .AcceptA => .Accept { card_id: "a" },
+            .MergeA => .Merge { card_id: "a", cleanup: false },
+            .MergeAClean => .Merge { card_id: "a", cleanup: true },
+            .CancelA => .Cancel { card_id: "a" },
+            .CleanupA => .Cleanup { card_id: "a" },
+            .CancelB => .Cancel { card_id: "b" },
+            .CleanupB => .Cleanup { card_id: "b" },
             .Idle => return,
         }
         if try { worktree_coordinator_apply(mut sut.coordinator, event)? } is .Err(_) { fail verify.Refused {} }
+        if a == .MountA && a_was_cleaned { sut.a_remounted = true }
     }
     fn observe(sut: Self) -> WtVerifyState {
         let state = WtVerifyState {}
         for card in sut.coordinator.cards {
+            let mount: u8 = match card.mount {
+                .Unmounted => 0, .Active => 1, .Merged => 2, .Cleaned => 3,
+            }
+            let terminal: u8 = match card.terminal {
+                .Open => 0, .Accepted => 1, .Rejected | .Cancelled => 2,
+            }
+            let submitted: u8 = match card.submitted_commit {
+                .Some("sha1") => 1, .Some("sha2") => 2, _ => 0,
+            }
+            let receipt: u8 = match card.receipt {
+                .Passed { commit_oid } => if commit_oid == "sha2" { 2 } else { 1 },
+                _ => 0,
+            }
             let c = WtVerifyCard {
-                stage: if card.mount == .Cleaned { 3 } else if card.terminal != .Open { 2 } else { 1 },
+                mount,
+                terminal,
                 head: if card.head == "sha2" { 2 } else { 1 },
-                receipt: match card.receipt { .Passed { commit_oid } => if commit_oid == "sha2" { 2 } else { 1 }, _ => 0 },
-                accepted: card.terminal == .Accepted,
+                submitted,
+                receipt,
+                merged: card.merged,
+                remounted: card.card_id == "a" && sut.a_remounted,
             }
             if card.card_id == "a" { state.a = c } else { state.b = c }
         }
@@ -140,7 +227,7 @@ impl verify.Sut<WtVerifyState, WtVerifyAction> for WtVerifySut {
     }
 }
 
-test "worktree coordinator exhaustively proves isolation fresh tests cleanup and conformance" {
+test "worktree production policy exhaustively proves isolation commit-binding fresh-tests merge-gate cleanup and conformance" {
     provide { std.sys.Host } {
         let model = WtVerifyModel {}
         let spec = verify.spec<WtVerifyModel, WtVerifyState, WtVerifyAction>(model)
@@ -152,11 +239,14 @@ test "worktree coordinator exhaustively proves isolation fresh tests cleanup and
     }
 }
 
-test "worktree verifier exposes stale-receipt and duplicate-branch mutants" {
+test "worktree verifier exposes stale-receipt, duplicate-branch, and unaccepted-merge mutants" {
     let stale = verify.spec<WtVerifyModel, WtVerifyState, WtVerifyAction>(WtVerifyModel { stale_mutant: true })
         .try_explore(.{ name: "worktree-stale-mutant" })
     assert stale.verdict is .Violated { witness: .Trace { .. }, .. }
     let duplicate = verify.spec<WtVerifyModel, WtVerifyState, WtVerifyAction>(WtVerifyModel { duplicate_mutant: true })
         .try_explore(.{ name: "worktree-duplicate-mutant" })
     assert duplicate.verdict is .Violated { witness: .Trace { .. }, .. }
+    let unaccepted = verify.spec<WtVerifyModel, WtVerifyState, WtVerifyAction>(WtVerifyModel { unaccepted_merge_mutant: true })
+        .try_explore(.{ name: "worktree-unaccepted-merge-mutant" })
+    assert unaccepted.verdict is .Violated { witness: .Trace { .. }, .. }
 }

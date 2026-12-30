@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run while ai_room owns the room database for a local Git repository.
+# Blood AI Room v0.6.0 live demo — run while ai_room owns the room database for a local Git repository.
 set -eu
 
 fast=0
@@ -93,6 +93,7 @@ id="$(date +%s)-$$"
 fix="demo-fix-$id"
 blind="demo-blind-$id"
 step 'Room connected' room_status '{}'
+step 'Working tree diff inspected' evidence_working_diff '{}'
 step 'Kickoff posted' room_post '{"author":"orchestrator","body":"@claude @cursor Demo kickoff: inspect HEAD evidence and review the handoff."}'
 step 'Review card opened' solve_create "{\"card_id\":\"$fix\",\"goal\":\"Demonstrate verified HEAD evidence and independent review\",\"mode\":\"normal\",\"scope\":[$path_json]}"
 step 'Claude acquired file lease' lease_acquire "{\"card_id\":\"$fix\",\"path\":$path_json,\"agent\":\"claude\",\"ttl_ms\":120000}"

@@ -362,14 +362,44 @@ test "Web UI v0.6.0 Wave 1: 3-mode Working Tree diff, post-approval View Plans m
             assert !html.contains("https://")
             assert !html.contains("src=\"http://") && !html.contains("href=\"http://")
 
-            // 3-mode Code & Diff (File / Commit Diff / Working Tree) + race guard + truncation & clean text
+            // 3-mode Code & Diff (File / Commit Diff / Working Tree) + worktree-aware args + race guard
             assert html.contains("codeMode:'file'")
             assert html.contains("button('Working Tree'")
-            assert html.contains("call('evidence_working_diff',{staged:true,unstaged:true})")
+            assert html.contains("call('evidence_working_diff',wdArgs)")
+            assert html.contains("# Worktree: ")
             assert html.contains("'# ['+f.section+'] '+f.path")
             assert html.contains("Working tree is clean.")
             assert html.contains("Working tree diff truncated")
             assert html.contains("if(seq!==codeSeq||!$('code-output')||output!==$('code-output'))return;")
+
+            // Worktree & Verification surface controls, test output modal, and stale receipt warning
+            for needle in [
+                "Worktree & Verification",
+                "Main repo (no worktree)",
+                "Copy Path",
+                "Create Worktree",
+                "Run Tests",
+                "Merge & Cleanup",
+                "Cleanup Worktree",
+                "View Output",
+                "function testOutputModal(c)",
+                "No verified test run yet — click Run Tests",
+                "worktree_create",
+                "worktree_test",
+                "worktree_merge",
+                "worktree_cleanup",
+                "r.commit_oid!==c.latest_revision.commit_oid",
+                "c.worktree.status==='merged'",
+                "if(!terminal&&!hasUncleanedWt)",
+                "if(hasActiveWt&&c.status==='accepted')",
+                "if(hasUncleanedWt)",
+                "c.worktree.branch)||c?.latest_revision?.commit_oid||'HEAD'",
+                "call('evidence_read',rdArgs)",
+                "(worktree)",
+            ] {
+                assert html.contains(needle)
+            }
+            assert !html.contains("if(hasActiveWt){wtActions.append(button('Merge & Cleanup'")
 
             // Post-approval read-only View Plans modal (no approval buttons, Approved badge, single Close button)
             assert html.contains("c.mode==='blind'&&c.status!=='blind_planning'&&c.status!=='plan_ready'&&(c.plan_a_hash||c.plan_b_hash)")
@@ -396,6 +426,85 @@ test "Web UI v0.6.0 Wave 1: 3-mode Working Tree diff, post-approval View Plans m
             let wd_val = mcp_test_result_val(jsonrpc.parse_response_bytes(wd.bytes())?)?
             assert !mcp_test_is_tool_error(wd_val)
             assert wd.text()?.contains("+const STABLE_SENTINEL = 88")
+        }
+    }
+}
+
+test "Web UI v0.6.0 /api/overview serializes worktree and latest_test_run and /api/check-stale tracks active worktree HEAD" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("web_v060_wt_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, _) = init_real_git_test_repo(tmp.path(), "web_wt_repo")?
+        let wt_dir = std.path.join(tmp.path(), "wt_root")
+        let db_path = std.path.join(tmp.path(), "web_wt.db")
+        let state = open_mcp_http_state(
+            db_path,
+            repo,
+            default_mcp_budget_policy(),
+            wt_dir,
+            ["git", "--version"],
+        )?
+        let cfg = McpHttpConfig {}
+        provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+            let mk = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("1", "solve_create", r#"{"card_id":"web-wt-1","goal":"Web worktree verification","mode":"normal","scope":["app.txt"]}"#), "")?)?
+            assert mk.status == 200
+            let wt = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("2", "worktree_create", r#"{"card_id":"web-wt-1"}"#), "")?)?
+            assert wt.status == 200
+            let wt_val = mcp_test_result_val(jsonrpc.parse_response_bytes(wt.bytes())?)?
+            assert !mcp_test_is_tool_error(wt_val)
+            let .Some(wt_sc) = wt_val.get_view("structuredContent") else { assert false; return }
+            let .Some(wp_v) = wt_sc.get_view("worktree_path") else { assert false; return }
+            let wt_path = wp_v.as_str() ?? ""
+
+            // Edit + commit in worktree (main repo remains at version = 1)
+            std.sys.write_text(std.path.join(wt_path, "app.txt"), "module app\nlet version = 9\nlet guard = true\n")?
+            let _a = worktree_git(["-C", wt_path.clone(), "add", "app.txt"])?
+            let _c = worktree_git(["-C", wt_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v9"])?
+
+            let tr = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("3", "worktree_test", r#"{"card_id":"web-wt-1"}"#), "")?)?
+            assert tr.status == 200
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(tr.bytes())?)?)
+
+            let sub = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("4", "solve_submit", r#"{"card_id":"web-wt-1","author":"claude","summary":"Bumped to 9","citations":[{"path":"app.txt","start_line":2,"end_line":2,"quote":"let version = 9"}]}"#), "")?)?
+            assert sub.status == 200
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(sub.bytes())?)?)
+
+            // /api/overview serializes worktree and latest_test_run on the card
+            let ov = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/api/overview"))?
+            assert ov.status == 200
+            let ov_txt = ov.text()?
+            assert ov_txt.contains("\"branch\":\"ai-room/web-wt-1\"")
+            assert ov_txt.contains("\"status\":\"active\"")
+            assert ov_txt.contains("\"passed\":true")
+            assert ov_txt.contains("\"exit_code\":0")
+
+            // /api/check-stale checks against active worktree HEAD (fresh while version = 9)
+            let fresh = http.Call.execute(web_test_post("http://127.0.0.1:8300/api/check-stale", r#"{"card_id":"web-wt-1"}"#, "")?)?
+            assert fresh.status == 200 && fresh.text()?.contains("\"is_stale\":false")
+
+            // Committing a mutation to cited line in worktree makes /api/check-stale report is_stale:true
+            std.sys.write_text(std.path.join(wt_path, "app.txt"), "module app\nlet version = 10\nlet guard = true\n")?
+            let _a2 = worktree_git(["-C", wt_path.clone(), "add", "app.txt"])?
+            let _c2 = worktree_git(["-C", wt_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v10"])?
+            let stale = http.Call.execute(web_test_post("http://127.0.0.1:8300/api/check-stale", r#"{"card_id":"web-wt-1"}"#, "")?)?
+            assert stale.status == 200 && stale.text()?.contains("\"is_stale\":true")
+
+            // Clean up worktree before TempDir exit
+            let cl = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("5", "worktree_cleanup", r#"{"card_id":"web-wt-1","delete_branch":true}"#), "")?)?
+            assert cl.status == 200
+
+            // Missing active worktree directory fails closed with 409 worktree_missing on /api/check-stale
+            let mk2 = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("6", "solve_create", r#"{"card_id":"web-wt-gone","goal":"Missing wt web","mode":"normal","scope":["app.txt"]}"#), "")?)?
+            assert mk2.status == 200
+            let wt2 = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("7", "worktree_create", r#"{"card_id":"web-wt-gone"}"#), "")?)?
+            assert wt2.status == 200
+            let wt2_val = mcp_test_result_val(jsonrpc.parse_response_bytes(wt2.bytes())?)?
+            let .Some(wt2_sc) = wt2_val.get_view("structuredContent") else { assert false; return }
+            let .Some(wp2_v) = wt2_sc.get_view("worktree_path") else { assert false; return }
+            let wt2_path = wp2_v.as_str() ?? ""
+            remove_card_worktree(repo, wt2_path, "ai-room/web-wt-gone", true)?
+            let gone_stale = http.Call.execute(web_test_post("http://127.0.0.1:8300/api/check-stale", r#"{"card_id":"web-wt-gone"}"#, "")?)?
+            assert gone_stale.status == 409 && gone_stale.text()?.contains("worktree_missing")
         }
     }
 }

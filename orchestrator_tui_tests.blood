@@ -1619,7 +1619,7 @@ test "1:/solve blind plan_ready shows Approve Plan A & B, approves plan_b_hash i
     }
 }
 
-test "CLI --version prints 0.5.0 banner and start rejects non-Git directory with friendly hint exit 2" {
+test "CLI --version prints 0.6.0 banner and start rejects non-Git directory with friendly hint exit 2" {
     provide {
         std.sys.Host,
         std.os.Libc,
@@ -1634,7 +1634,7 @@ test "CLI --version prints 0.5.0 banner and start rejects non-Git directory with
 
         provide { std.sys.Stdio.Capture } {
             assert print_version() == 0
-            assert std.sys.Stdio.Capture.stdout_text()? == "blood-ai-room 0.5.0 (blood 0.0.25)\n"
+            assert std.sys.Stdio.Capture.stdout_text()? == "blood-ai-room 0.6.0 (blood 0.0.25)\n"
 
             std.sys.Stdio.Capture.clear_stdout()
             let rc = run_start(StartCliArgs {
@@ -1835,5 +1835,177 @@ test "TUI 2:Evidence Working Tree mode renders clean/dirty diffs with colors, sa
         let .Some(f_btn) = find_button_center(back_app, "File") else { assert false; return }
         assert orch_store_click(mut back_app, mut state, f_btn.0, f_btn.1, mut store) == .Some(.EvidenceFile)
         assert !state.show_diff && !state.show_working_diff
+    }
+}
+
+test "TUI 1:/solve loads and renders Worktree and Tests PASS/FAIL receipts cleanly across 80x24..160x40" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room_ui_wt_card_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        let store = RoomStore.open(std.path.join(tmp.path(), "wt_tui.db"))?
+        defer RoomStore.close(move store)
+
+        let _ = store.create_room("room:two_commit_repo", "two_commit_repo", fx.repo_dir)?
+        let _ = store.create_card(NewSolveCard {
+            id: "wt-pass-card",
+            room_id: "room:two_commit_repo",
+            goal: "Verify isolated worktree receipt rendering",
+            mode: "normal",
+            status: "submitted",
+            base_commit_oid: fx.commit1_oid.clone(),
+            scope_json: r#"["src/budget.txt"]"#,
+            plan_hash: "",
+        })?
+        let _ = upsert_card_worktree(mut store, UpsertCardWorktree {
+            card_id: "wt-pass-card",
+            branch: "ai-room/wt-pass-card",
+            worktree_path: std.path.join(tmp.path(), "wt-pass-card"),
+            base_commit_oid: fx.commit1_oid.clone(),
+            status: "active",
+        })?
+        let _ = record_card_test_run(mut store, NewCardTestRun {
+            card_id: "wt-pass-card",
+            commit_oid: fx.commit2_oid.clone(),
+            passed: true,
+            exit_code: 0,
+            duration_ms: 412,
+            output_hash: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+            stdout_tail: "all green",
+            stderr_tail: "",
+        })?
+
+        let _ = store.create_card(NewSolveCard {
+            id: "wt-fail-card",
+            room_id: "room:two_commit_repo",
+            goal: "Verify failing receipt color and sanitization",
+            mode: "normal",
+            status: "in_review",
+            base_commit_oid: fx.commit1_oid.clone(),
+            scope_json: r#"["src/budget.txt"]"#,
+            plan_hash: "",
+        })?
+        let _ = upsert_card_worktree(mut store, UpsertCardWorktree {
+            card_id: "wt-fail-card",
+            branch: "ai-room/wt-\x1b[31mfail",
+            worktree_path: std.path.join(tmp.path(), "wt-fail-card"),
+            base_commit_oid: fx.commit1_oid.clone(),
+            status: "active",
+        })?
+        let _ = record_card_test_run(mut store, NewCardTestRun {
+            card_id: "wt-fail-card",
+            commit_oid: fx.commit1_oid.clone(),
+            passed: false,
+            exit_code: 1,
+            duration_ms: 88,
+            output_hash: "1111111122222222333333334444444455555555666666667777777788888888",
+            stdout_tail: "",
+            stderr_tail: "failed assertion",
+        })?
+
+        let state = new_orchestrator(fx.repo_dir, "LOCAL DB", mut store)?
+        assert state.snapshot.cards.len() == 2
+        assert state.snapshot.cards[0].worktree is .Some(w0) && w0.branch == "ai-room/wt-pass-card"
+        assert state.snapshot.cards[0].latest_test_run is .Some(t0) && t0.passed && t0.duration_ms == 412
+        assert state.snapshot.cards[1].latest_test_run is .Some(t1) && !t1.passed
+
+        let short_c2: view str = fx.commit2_oid[0..12]
+        let pass_fg: u32 = 0
+        for size in [(80u16, 24u16), (100u16, 24u16), (120u16, 30u16), (160u16, 40u16)] {
+            let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
+            let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+            assert app.contains("Worktree: ai-room/wt-pass-card [active]")
+            assert app.contains("Tests: PASS (${short_c2.to_owned()}, 412ms)")
+            assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+            assert tui.audit_focus(app.rt).is_empty()
+            assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+            if size.0 == 120u16 {
+                let .Some(fg) = grid_fg_anywhere(app, "PASS") else { assert false; return }
+                pass_fg = fg
+            }
+        }
+
+        // Switch to failing card: verify FAIL color differs from PASS color, ANSI sanitized, clean audit
+        state.selected = 1
+        let fail_fg: u32 = 0
+        for size in [(80u16, 24u16), (100u16, 24u16), (120u16, 30u16), (160u16, 40u16)] {
+            let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
+            let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+            assert app.contains("Tests: FAIL")
+            assert !app.contains("\x1b")
+            assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+            assert tui.audit_focus(app.rt).is_empty()
+            assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+            if size.0 == 120u16 {
+                let .Some(fg) = grid_fg_anywhere(app, "FAIL") else { assert false; return }
+                fail_fg = fg
+            }
+        }
+        assert pass_fg != 0u32 && fail_fg != 0u32 && pass_fg != fail_fg
+    }
+}
+
+test "TUI 2:Evidence commit/working diffs track active worktree and refresh_orchestrator_snapshot reloads updated main HEAD" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room_ui_wt_diff_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, base) = init_real_git_test_repo(tmp.path(), "tui_wt_repo")?
+        let wt_root = std.path.join(tmp.path(), "wt_root")
+        let handle = create_card_worktree(WorktreeCreateRequest {
+            repo_path: repo.clone(),
+            worktree_root: wt_root,
+            card_id: "tui-wt-1",
+            base_rev: "HEAD",
+        })?
+
+        // Commit a change inside worktree AND leave an unstaged edit inside worktree (main repo stays clean at base!)
+        std.sys.write_text(std.path.join(handle.path, "app.txt"), "module app\nlet version = 42\nlet guard = true\n")?
+        let _wa = worktree_git(["-C", handle.path.clone(), "add", "app.txt"])?
+        let _wc = worktree_git(["-C", handle.path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "wt commit 42"])?
+        std.sys.write_text(std.path.join(handle.path, "app.txt"), "module app\nlet version = 43\nlet guard = true\n")?
+
+        let store = RoomStore.open(std.path.join(tmp.path(), "tui_wt.db"))?
+        defer RoomStore.close(move store)
+        let _ = store.create_room("room:tui_wt_repo", "tui_wt_repo", repo)?
+        let _ = store.create_card(NewSolveCard {
+            id: "tui-wt-1",
+            room_id: "room:tui_wt_repo",
+            goal: "Verify TUI worktree diffs",
+            mode: "normal",
+            status: "submitted",
+            base_commit_oid: base.clone(),
+            scope_json: r#"["app.txt"]"#,
+            plan_hash: "",
+        })?
+        let _ = upsert_card_worktree(mut store, UpsertCardWorktree {
+            card_id: "tui-wt-1",
+            branch: handle.branch.clone(),
+            worktree_path: handle.path.clone(),
+            base_commit_oid: base.clone(),
+            status: "active",
+        })?
+
+        let state = new_orchestrator(repo, "LOCAL DB", mut store)?
+        assert state.screen.commit_oid == base
+
+        // Commit diff targets ai-room/tui-wt-1 -> shows +let version = 42!
+        load_commit_diff_into(mut state)
+        assert state.diff_text.contains("+let version = 42")
+
+        // Working diff targets handle.path -> shows # Worktree: ai-room/tui-wt-1 and +let version = 43!
+        load_working_diff_into(mut state)
+        assert state.working_diff_text.contains("# Worktree: ai-room/tui-wt-1")
+        assert state.working_diff_text.contains("+let version = 43")
+
+        // Advance main repo HEAD -> refresh_orchestrator_snapshot reloads state.screen.commit_oid!
+        std.sys.write_text(std.path.join(repo, "main_new.txt"), "merged\n")?
+        let _ma = worktree_git(["-C", repo.clone(), "add", "main_new.txt"])?
+        let _mc = worktree_git(["-C", repo.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "main advanced"])?
+        let new_main_head = worktree_git(["-C", repo.clone(), "rev-parse", "HEAD"])?
+        assert new_main_head != base
+
+        refresh_orchestrator_snapshot(mut state, mut store)
+        assert state.screen.commit_oid == new_main_head
+        remove_card_worktree(repo, handle.path, handle.branch, true)?
     }
 }

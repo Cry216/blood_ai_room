@@ -1,6 +1,6 @@
 namespace ai_room
 
-// Stage A3 MCP transports (100% pure Blood 0.0.25, zero `std.sys.Process`, zero `pkg/tls`):
+// Stage A3 MCP transports (100% pure Blood 0.0.25, zero direct subprocess calls, zero `pkg/tls`):
 //   1. Loopback HTTP-MCP (`POST /mcp`, `DELETE /mcp`, `GET /health`) strictly on `127.0.0.1:<port>`
 //      with DNS-rebinding guards (`Host` + `Origin`), fail-closed constant-time `Bearer` auth via
 //      `std.Redacted<str>`, strict body limit (`<= 1 MiB`), bounded `std.SecureMap` session table,
@@ -326,40 +326,238 @@ priv fn build_mcp_frames_response(frames: Vec<mcp.Outbound>, sid_header: Option<
     }
 }
 
-priv fn handle_mcp_post_locked(
+priv enum McpPostPhase1 {
+    Done(http.Response)
+    RunSubprocess {
+        call_id: mcp.CallId
+        plan: WorktreeSubprocessPlan
+        stateful_sid: Option<str>
+        stateless_session: Option<mcp.Session>
+    }
+}
+
+priv enum McpPostPhase3 {
+    Done(http.Response)
+    NeedRollback {
+        rollback: WorktreeRollback
+        error_code: str
+        error_msg: str
+        call_id: mcp.CallId
+        stateful_sid: Option<str>
+        stateless_session: Option<mcp.Session>
+    }
+}
+
+priv fn reply_session_tool_locked(
+    mut st: McpHttpState,
+    call_id: mcp.CallId,
+    move tool_result: mcp.Tool.Result,
+    stateful_sid: Option<str>,
+    move stateless_session: Option<mcp.Session>,
+) -> http.Response {
+    match stateful_sid {
+        .Some(sid) => {
+            let .Some(session) = st.sessions.remove(sid) else {
+                return json_error_response(404, "session_not_found", "session expired or closed while worktree command was running")
+            }
+            let _ = session.reply_tool(call_id, move tool_result)
+            let frames = session.take_outbound()
+            st.sessions.insert(sid.clone(), move session)
+            build_mcp_frames_response(frames, .Some(sid.clone()))
+        }
+        .None => match move stateless_session {
+            .Some(session) => {
+                let _ = session.reply_tool(call_id, move tool_result)
+                let frames = session.take_outbound()
+                build_mcp_frames_response(frames, .None)
+            }
+            .None => json_error_response(500, "session_error", "stateless MCP session lost")
+        }
+    }
+}
+
+priv fn handle_mcp_post_phase1_locked(
     mut st: McpHttpState,
     body: [u8],
     req_sid: Option<str>,
     config: McpHttpConfig,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> McpPostPhase1 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     match req_sid {
         .Some(sid) => {
             if !is_valid_session_id(sid) {
-                return json_error_response(400, "invalid_session_id", "malformed Mcp-Session-Id header")
+                return .Done(json_error_response(400, "invalid_session_id", "malformed Mcp-Session-Id header"))
             }
             let .Some(session) = st.sessions.remove(sid) else {
-                return json_error_response(404, "session_not_found", "unknown or expired Mcp-Session-Id")
+                return .Done(json_error_response(404, "session_not_found", "unknown or expired Mcp-Session-Id"))
             }
-            let frames = st.hub.handle_message(mut session, body)
+            if session.feed(body) is .Some(ev) {
+                match move ev {
+                    .CallTool(call) => {
+                        if is_worktree_subprocess_tool(call.name) {
+                            let call_id = call.id
+                            match prepare_worktree_tool(mut st.hub, call) {
+                                .Ready(plan) => {
+                                    st.sessions.insert(sid.clone(), move session)
+                                    return .RunSubprocess {
+                                        call_id,
+                                        plan,
+                                        stateful_sid: .Some(sid.clone()),
+                                        stateless_session: .None,
+                                    }
+                                }
+                                .ImmediateTool(res) => { let _ = session.reply_tool(call_id, move res) }
+                                .ImmediateRpc(rpc) => { let _ = session.reply_error(call_id, move rpc) }
+                            }
+                        } else {
+                            dispatch_non_worktree_tool_call(mut st.hub, mut session, call)
+                        }
+                    }
+                    other => dispatch_non_worktree_event(mut st.hub, mut session, move other),
+                }
+            }
+            let frames = session.take_outbound()
             st.sessions.insert(sid.clone(), move session)
-            build_mcp_frames_response(frames, .Some(sid.clone()))
+            .Done(build_mcp_frames_response(frames, .Some(sid.clone())))
         }
         .None => {
             let session = match try new_mcp_session(config.max_body_bytes) {
                 .Ok(s) => s
-                .Err(e) => return json_error_response(500, "session_init_failed", e.message)
+                .Err(e) => return .Done(json_error_response(500, "session_init_failed", e.message))
             }
-            let frames = st.hub.handle_message(mut session, body)
+            if session.feed(body) is .Some(ev) {
+                match move ev {
+                    .CallTool(call) => {
+                        if is_worktree_subprocess_tool(call.name) {
+                            let call_id = call.id
+                            match prepare_worktree_tool(mut st.hub, call) {
+                                .Ready(plan) => {
+                                    return .RunSubprocess {
+                                        call_id,
+                                        plan,
+                                        stateful_sid: .None,
+                                        stateless_session: .Some(move session),
+                                    }
+                                }
+                                .ImmediateTool(res) => { let _ = session.reply_tool(call_id, move res) }
+                                .ImmediateRpc(rpc) => { let _ = session.reply_error(call_id, move rpc) }
+                            }
+                        } else {
+                            dispatch_non_worktree_tool_call(mut st.hub, mut session, call)
+                        }
+                    }
+                    other => dispatch_non_worktree_event(mut st.hub, mut session, move other),
+                }
+            }
+            let frames = session.take_outbound()
             if session.phase() is .Initializing { .. } {
                 let .Some(new_sid) = mint_session_id() else {
-                    return json_error_response(500, "rng_failed", "failed to generate session identifier")
+                    return .Done(json_error_response(500, "rng_failed", "failed to generate session identifier"))
                 }
                 evict_sessions_if_full(mut st, config.max_sessions)
                 st.sessions.insert(new_sid.clone(), move session)
                 st.session_order.push_back(new_sid.clone())
-                build_mcp_frames_response(frames, .Some(new_sid))
+                .Done(build_mcp_frames_response(frames, .Some(new_sid)))
             } else {
-                build_mcp_frames_response(frames, .None)
+                .Done(build_mcp_frames_response(frames, .None))
+            }
+        }
+    }
+}
+
+priv fn handle_mcp_post_phase3_locked(
+    mut st: McpHttpState,
+    plan: WorktreeSubprocessPlan,
+    outcome: WorktreeSubprocessOutcome,
+    call_id: mcp.CallId,
+    stateful_sid: Option<str>,
+    move stateless_session: Option<mcp.Session>,
+) -> McpPostPhase3 needs { std.sys.Fs, std.sys.Clock } {
+    match commit_worktree_plan(mut st.hub, plan, outcome) {
+        .Done(res) => .Done(reply_session_tool_locked(mut st, call_id, move res, stateful_sid, move stateless_session))
+        .NeedRollback { rollback, error_code, error_msg } => .NeedRollback {
+            rollback,
+            error_code,
+            error_msg,
+            call_id,
+            stateful_sid: stateful_sid.clone(),
+            stateless_session,
+        }
+    }
+}
+
+priv fn handle_mcp_post_mutex(
+    state: std.sync.Mutex<McpHttpState>,
+    body: [u8],
+    req_sid: Option<str>,
+    config: McpHttpConfig,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let phase1 = std.sync.Mutex.with<McpHttpState, McpPostPhase1>(state) { mut st =>
+        handle_mcp_post_phase1_locked(mut st, body, req_sid, config)
+    }
+    match move phase1 {
+        .Done(resp) => resp
+        .RunSubprocess { call_id, plan, stateful_sid, stateless_session } => {
+            // Phase 2 executes UNLOCKED outside Mutex<McpHttpState>!
+            let outcome = execute_worktree_plan(plan)
+            let phase3 = std.sync.Mutex.with<McpHttpState, McpPostPhase3>(state) { mut st =>
+                handle_mcp_post_phase3_locked(mut st, plan, outcome, call_id, stateful_sid, move stateless_session)
+            }
+            match move phase3 {
+                .Done(resp) => resp
+                .NeedRollback { rollback, error_code, error_msg, call_id, stateful_sid, stateless_session } => {
+                    let final_err = execute_worktree_rollback(rollback, error_code, error_msg)
+                    match stateful_sid {
+                        .Some(sid) => std.sync.Mutex.with<McpHttpState, http.Response>(state) { mut st =>
+                            reply_session_tool_locked(mut st, call_id, move final_err, .Some(sid), .None)
+                        }
+                        .None => match move stateless_session {
+                            .Some(session) => {
+                                let _ = session.reply_tool(call_id, move final_err)
+                                build_mcp_frames_response(session.take_outbound(), .None)
+                            }
+                            .None => json_error_response(500, "session_error", "stateless MCP session lost")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_mcp_post_shared_mutex(
+    state: std.sync.Shared<std.sync.Mutex<McpHttpState>>,
+    body: [u8],
+    req_sid: Option<str>,
+    config: McpHttpConfig,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let phase1 = std.sync.Shared.with_mutex<McpHttpState, McpPostPhase1>(state) { mut st =>
+        handle_mcp_post_phase1_locked(mut st, body, req_sid, config)
+    }
+    match move phase1 {
+        .Done(resp) => resp
+        .RunSubprocess { call_id, plan, stateful_sid, stateless_session } => {
+            // Phase 2 executes UNLOCKED outside Shared<Mutex<McpHttpState>>!
+            let outcome = execute_worktree_plan(plan)
+            let phase3 = std.sync.Shared.with_mutex<McpHttpState, McpPostPhase3>(state) { mut st =>
+                handle_mcp_post_phase3_locked(mut st, plan, outcome, call_id, stateful_sid, move stateless_session)
+            }
+            match move phase3 {
+                .Done(resp) => resp
+                .NeedRollback { rollback, error_code, error_msg, call_id, stateful_sid, stateless_session } => {
+                    let final_err = execute_worktree_rollback(rollback, error_code, error_msg)
+                    match stateful_sid {
+                        .Some(sid) => std.sync.Shared.with_mutex<McpHttpState, http.Response>(state) { mut st =>
+                            reply_session_tool_locked(mut st, call_id, move final_err, .Some(sid), .None)
+                        }
+                        .None => match move stateless_session {
+                            .Some(session) => {
+                                let _ = session.reply_tool(call_id, move final_err)
+                                build_mcp_frames_response(session.take_outbound(), .None)
+                            }
+                            .None => json_error_response(500, "session_error", "stateless MCP session lost")
+                        }
+                    }
+                }
             }
         }
     }
@@ -400,7 +598,7 @@ priv fn close_mcp_http_mutex(move state: std.sync.Mutex<McpHttpState>) needs { s
 pub layer McpHttpApp(
     move state: std.sync.Mutex<McpHttpState>,
     config: McpHttpConfig,
-): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     defer close_mcp_http_mutex(move state)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -486,9 +684,7 @@ pub layer McpHttpApp(
             return std.sync.Mutex.with<McpHttpState, http.Response>(state) { mut st => web_check_stale(mut st, body) }
         }
         let req_sid = req.header("mcp-session-id")
-        std.sync.Mutex.with<McpHttpState, http.Response>(state) { mut st =>
-            handle_mcp_post_locked(mut st, body, req_sid, config)
-        }
+        handle_mcp_post_mutex(state, body, req_sid, config)
     }
 }
 
@@ -497,7 +693,7 @@ pub layer McpHttpLiveApp(
     config: McpHttpConfig,
     move sink: std.sync.Sink<OrchestratorMsg>,
     waker: terminal.Waker,
-): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, terminal.TermWakeSys } {
+): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, terminal.TermWakeSys } {
 
     defer release_live_shared(move state)
     defer release_live_sink(move sink)
@@ -582,9 +778,10 @@ pub layer McpHttpLiveApp(
             return std.sync.Shared.with_mutex<McpHttpState, http.Response>(state) { mut st => web_history(mut st, body) }
         }
         let req_sid = req.header("mcp-session-id")
-        let response = std.sync.Shared.with_mutex<McpHttpState, http.Response>(state) { mut st =>
-            if req.route_id == ROUTE_WEB_STALE { web_check_stale(mut st, body) }
-            else { handle_mcp_post_locked(mut st, body, req_sid, config) }
+        let response = if req.route_id == ROUTE_WEB_STALE {
+            std.sync.Shared.with_mutex<McpHttpState, http.Response>(state) { mut st => web_check_stale(mut st, body) }
+        } else {
+            handle_mcp_post_shared_mutex(state, body, req_sid, config)
         }
         let _ = std.sync.Sink.try_send(sink, OrchestratorMsg.Refresh)
         let _ = waker.wake()
@@ -691,9 +888,11 @@ pub fn run_mcp_stdio_server(
     db_path: str,
     repo_path: str,
     policy: BudgetPolicy = default_mcp_budget_policy(),
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    worktrees_dir: str = "",
+    test_cmd: Vec<str> = [],
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
     let hub = try {
-        McpHub.open(db_path, repo_path, policy)?
+        McpHub.open(db_path, repo_path, policy, worktrees_dir, test_cmd)?
     } catch {
         e => {
             std.sys.Stdio.eprintln(safe_cli_output("mcp-stdio open failed: $e"))
@@ -744,9 +943,9 @@ priv fn proxy_forward_line(
             .with_max_response_bytes(MAX_MCP_MESSAGE_BYTES)
             .with_timeout(http.ClientTimeout {
                 connect_ms: 5_000,
-                headers_ms: 30_000,
-                total_ms: 60_000,
-                idle_ms: 30_000,
+                headers_ms: 125_000,
+                total_ms: 130_000,
+                idle_ms: 125_000,
             })
         let with_sid = match session_id {
             .Some(sid) => base.with_header("Mcp-Session-Id", sid)?
@@ -1071,9 +1270,9 @@ priv fn run_mcp_call_with_client(
             .with_max_response_bytes(MAX_MCP_MESSAGE_BYTES)
             .with_timeout(http.ClientTimeout {
                 connect_ms: 5_000,
-                headers_ms: 30_000,
-                total_ms: 60_000,
-                idle_ms: 30_000,
+                headers_ms: 125_000,
+                total_ms: 130_000,
+                idle_ms: 125_000,
             })
         match bearer_token {
             .Some(secret) => {
