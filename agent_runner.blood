@@ -1,0 +1,363 @@
+namespace ai_room
+
+@derive(Copy, Eq, Hash, Show)
+priv enum AgentVendor { Claude, Codex, Antigravity, OpenCode, Ollama }
+
+priv fn parse_agent_vendor(raw: str) -> Option<AgentVendor> {
+    match std.text.ascii_lower_str(raw) {
+        "claude" => .Some(.Claude), "codex" => .Some(.Codex),
+        "agy" | "antigravity" => .Some(.Antigravity),
+        "opencode" => .Some(.OpenCode), "ollama" => .Some(.Ollama), _ => .None,
+    }
+}
+priv fn agent_vendor_name(v: AgentVendor) -> str {
+    match v { .Claude => "claude", .Codex => "codex", .Antigravity => "antigravity",
+        .OpenCode => "opencode", .Ollama => "ollama" }
+}
+
+priv struct AgentPreset {
+    vendor: AgentVendor
+    program: str
+    model: str = ""
+    extra_args: Vec<str> = []
+    timeout_ns: u64 = 300_000_000_000
+}
+priv struct AgentRunRequest { preset: AgentPreset, worktree_path: str, prompt: str }
+priv struct AgentRunResult {
+    vendor: AgentVendor
+    model: str
+    exit_code: i32
+    passed: bool
+    duration_ms: u64
+    reply_text: str
+    input_tokens: u64
+    output_tokens: u64
+    cost_micro_usd: u64
+    usage_reported: bool
+    raw_tail: str
+}
+@derive(Eq, Show)
+priv enum AgentRunnerError {
+    InvalidPreset, InvalidPrompt, InvalidWorktree, InvalidTransition,
+    SelfReviewForbidden, TestGateRequired, Io { detail: str }, CommandFailed { detail: str }
+}
+
+priv fn validate_agent_preset(preset: AgentPreset) fails { AgentRunnerError } {
+    let program = preset.program.trim()
+    if program.is_empty() || program != preset.program || preset.extra_args.len() > 16
+        || preset.timeout_ns == 0 || preset.timeout_ns > 1_800_000_000_000 {
+        fail AgentRunnerError.InvalidPreset
+    }
+    let parts = program.replace("\\", "/").split("/")
+    let basename = std.text.ascii_lower_str(parts[parts.len() - 1])
+    let forbidden: [str; 9] = ["sh", "bash", "zsh", "dash", "fish", "cmd", "cmd.exe", "powershell", "powershell.exe"]
+    let blocked = basename == "pwsh" || basename == "pwsh.exe"
+    for name in forbidden { if basename == name { blocked = true } }
+    if blocked {
+        fail AgentRunnerError.InvalidPreset
+    }
+    for i in 0..program.len() {
+        if program.byte(i) == 0 || program.byte(i) < 32 || program.byte(i) == 127 {
+            fail AgentRunnerError.InvalidPreset
+        }
+    }
+    for i in 0..preset.model.len() {
+        let b = preset.model.byte(i)
+        if b < 32 || b == 127 || (b == 0xC2u8 && i + 1 < preset.model.len()
+            && preset.model.byte(i + 1) >= 0x80u8 && preset.model.byte(i + 1) <= 0x9Fu8) { fail AgentRunnerError.InvalidPreset }
+    }
+    for arg in preset.extra_args {
+        if arg.len() > 4096 { fail AgentRunnerError.InvalidPreset }
+        for i in 0..arg.len() { if arg.byte(i) == 0 { fail AgentRunnerError.InvalidPreset } }
+    }
+    if preset.vendor == .Ollama && preset.model.trim().is_empty() { fail AgentRunnerError.InvalidPreset }
+}
+
+priv fn build_agent_argv(preset: AgentPreset, prompt: str) -> Vec<str> fails { AgentRunnerError } {
+    validate_agent_preset(preset)?
+    if prompt.trim().is_empty() || prompt.len() > 65_536 { fail AgentRunnerError.InvalidPrompt }
+    for i in 0..prompt.len() { if prompt.byte(i) == 0 { fail AgentRunnerError.InvalidPrompt } }
+    let args: Vec<str> = match preset.vendor {
+        .Claude => ["-p", prompt.clone(), "--output-format", "json"],
+        .Codex => ["exec", "--json"],
+        .Antigravity => ["--print"],
+        .OpenCode => ["run", "--format", "json"],
+        .Ollama => ["run", preset.model.clone(), prompt.clone()],
+    }
+    if !preset.model.is_empty() && preset.vendor != .Ollama {
+        args.push(if preset.vendor == .Claude || preset.vendor == .Antigravity { "--model" } else { "-m" })
+        args.push(preset.model.clone())
+    }
+    for arg in preset.extra_args { args.push(arg.clone()) }
+    if preset.vendor != .Claude && preset.vendor != .Ollama { args.push(prompt.clone()) }
+    args
+}
+
+priv struct ParsedAgentUsage {
+    model: str = ""
+    reply_text: str = ""
+    input_tokens: u64 = 0
+    output_tokens: u64 = 0
+    cost_micro_usd: u64 = 0
+    usage_reported: bool = false
+}
+
+priv fn agent_clean_text(raw: str, limit: u64) -> str {
+    let out = ""
+    for c in raw.chars() {
+        if out.len() + 4 > limit { break }
+        if (c < 32 && c != 9 && c != 10 && c != 13) || c == 127
+            || (c >= 0x80 && c <= 0x9F) { out.push("?") }
+        else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+priv fn agent_json_str(value: std.json.Value, key: str) -> str {
+    (value.get_view(key) ?? return "").as_str() ?? ""
+}
+priv fn agent_json_u64(value: std.json.Value, key: str) -> Option<u64> {
+    (value.get_view(key) ?? return .None).as_u64()
+}
+priv fn agent_json_usd_cost(value: std.json.Value, key: str) -> Option<u64> {
+    let usd = (value.get_view(key) ?? return .None).as_f64() ?? return .None
+    if usd <= 0.0 { return .Some(0) }
+    let micros = usd * 1_000_000.0
+    if micros >= 18_446_744_073_709_551_615.0 { return .Some(std.u64.MAX) }
+    .Some(micros.to_u64())
+}
+priv fn agent_json_cost(value: std.json.Value) -> Option<u64> {
+    agent_json_usd_cost(value, "total_cost_usd")
+}
+priv fn agent_saturating_add(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
+}
+priv fn agent_read_usage(mut parsed: ParsedAgentUsage, value: std.json.Value) {
+    let usage = value.get_view("usage") ?? value.get_view("token_usage") ?? return
+    if (usage.get_view("input_tokens") ?? return).as_u64() is .Some(n) {
+        parsed.input_tokens = n; parsed.usage_reported = true
+    }
+    if (usage.get_view("output_tokens") ?? return).as_u64() is .Some(n) {
+        parsed.output_tokens = n; parsed.usage_reported = true
+    }
+}
+priv fn agent_apply_json(mut parsed: ParsedAgentUsage, vendor: AgentVendor, value: std.json.Value) {
+    let model = agent_json_str(value, "model")
+    if !model.is_empty() { parsed.model = agent_clean_text(model, 4096) }
+    if vendor == .Claude && parsed.model.is_empty() {
+        if value.get_view("modelUsage") is .Some(models) {
+            if models is .Object { keys, .. } {
+                if keys.len() > 0 { parsed.model = agent_clean_text(keys[0], 4096) }
+            }
+        }
+    }
+    let reply = if vendor == .Claude { agent_json_str(value, "result") }
+        else if vendor == .Ollama { agent_json_str(value, "response") }
+        else { "" }
+    let reply = if reply.is_empty() { agent_json_str(value, "result") } else { reply }
+    let reply = if reply.is_empty() { agent_json_str(value, "content") } else { reply }
+    let reply = if reply.is_empty() { agent_json_str(value, "text") } else { reply }
+    let reply = if reply.is_empty() { agent_json_str(value, "message") } else { reply }
+    if !reply.is_empty() { parsed.reply_text = agent_clean_text(reply, 32_768) }
+    if value.get_view("item") is .Some(item) {
+        let item_text = agent_json_str(item, "text")
+        if !item_text.is_empty() { parsed.reply_text = agent_clean_text(item_text, 32_768) }
+    }
+    agent_read_usage(mut parsed, value)
+    if vendor == .OpenCode && value.get_view("part") is .Some(part) {
+        if agent_json_str(part, "type") == "text" {
+            let text = agent_json_str(part, "text")
+            if !text.is_empty() && parsed.reply_text.len() < 32_768 {
+                parsed.reply_text.push(agent_clean_text(text, 32_768 - parsed.reply_text.len()))
+            }
+        }
+        if part.get_view("tokens") is .Some(tokens) {
+            if agent_json_u64(tokens, "input") is .Some(n) {
+                parsed.input_tokens = agent_saturating_add(parsed.input_tokens, n)
+                parsed.usage_reported = true
+            }
+            if tokens.get_view("cache") is .Some(cache) {
+                if agent_json_u64(cache, "read") is .Some(n) {
+                    parsed.input_tokens = agent_saturating_add(parsed.input_tokens, n)
+                    parsed.usage_reported = true
+                }
+                if agent_json_u64(cache, "write") is .Some(n) {
+                    parsed.input_tokens = agent_saturating_add(parsed.input_tokens, n)
+                    parsed.usage_reported = true
+                }
+            }
+            if agent_json_u64(tokens, "output") is .Some(n) {
+                parsed.output_tokens = agent_saturating_add(parsed.output_tokens, n)
+                parsed.usage_reported = true
+            }
+            if agent_json_u64(tokens, "reasoning") is .Some(n) {
+                parsed.output_tokens = agent_saturating_add(parsed.output_tokens, n)
+                parsed.usage_reported = true
+            }
+        }
+        if agent_json_usd_cost(part, "cost") is .Some(cost) {
+            parsed.cost_micro_usd = agent_saturating_add(parsed.cost_micro_usd, cost)
+            parsed.usage_reported = true
+        }
+    }
+    if agent_json_u64(value, "prompt_eval_count") is .Some(n) {
+        parsed.input_tokens = n; parsed.usage_reported = true
+    }
+    if agent_json_u64(value, "eval_count") is .Some(n) {
+        parsed.output_tokens = n; parsed.usage_reported = true
+    }
+    if agent_json_cost(value) is .Some(cost) {
+        parsed.cost_micro_usd = cost; parsed.usage_reported = true
+    }
+}
+priv fn parse_agent_output(vendor: AgentVendor, stdout_raw: str) -> ParsedAgentUsage {
+    let parsed = ParsedAgentUsage {}
+    if (try std.json.Value.parse(stdout_raw)) is .Ok(value) {
+        agent_apply_json(mut parsed, vendor, value)
+        if !parsed.reply_text.is_empty() || parsed.usage_reported {
+            parsed.reply_text = parsed.reply_text.trim().clone()
+            return parsed
+        }
+    }
+    let found = false
+    for line in stdout_raw.lines() {
+        if (try std.json.Value.parse(line)) is .Ok(value) {
+            found = true
+            agent_apply_json(mut parsed, vendor, value)
+        }
+    }
+    if !found || parsed.reply_text.is_empty() { parsed.reply_text = agent_clean_text(stdout_raw, 32_768) }
+    parsed.reply_text = parsed.reply_text.trim().clone()
+    parsed
+}
+
+priv fn run_agent_in_worktree(req: AgentRunRequest) -> AgentRunResult
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { AgentRunnerError } {
+    let args = build_agent_argv(req.preset, req.prompt)?
+    let stat = try { std.sys.Fs.stat(req.worktree_path)? } catch {
+        std.sys.IoError { .. } => fail AgentRunnerError.InvalidWorktree
+    }
+    if stat.kind != .Dir { fail AgentRunnerError.InvalidWorktree }
+    let start = std.sys.Clock.now()
+    let cmd = std.sys.command(req.preset.program)
+    cmd.args = args
+    cmd.cwd = req.worktree_path.clone()
+    cmd.timeout_ns = req.preset.timeout_ns
+    let out = try { std.sys.run_bytes(cmd, 1_048_576)? } catch {
+        std.sys.IoError { path, kind } => fail AgentRunnerError.Io { detail: "$path: $kind" }
+    }
+    if out.timed_out || out.spawn is .Some(_) {
+        fail AgentRunnerError.CommandFailed { detail: "agent timeout or spawn error" }
+    }
+    let exit_code: i32 = match out.status {
+        .Code { code } => code.to_i32(), .Signal { .. } | .Unknown => -1,
+    }
+    let raw = std.text.from_utf8_lossy(out.stdout.view_of())
+    let usage = parse_agent_output(req.preset.vendor, raw)
+    AgentRunResult {
+        vendor: req.preset.vendor, model: if usage.model.is_empty() { req.preset.model.clone() } else { usage.model },
+        exit_code, passed: exit_code == 0, duration_ms: (std.sys.Clock.now() - start) / 1_000_000,
+        reply_text: usage.reply_text, input_tokens: usage.input_tokens, output_tokens: usage.output_tokens,
+        cost_micro_usd: usage.cost_micro_usd, usage_reported: usage.usage_reported,
+        raw_tail: agent_clean_text(raw, 4096).replace("\t", " ").replace("\n", " ").replace("\r", " ").trim().clone(),
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum AutoStage { Idle, PlanningA, PlanningB, Implementing, Testing, Reviewing, Reworking, ReadyToMerge, Escalated, Halted }
+@derive(Copy, Eq, Hash, Show)
+priv struct AutoRunConfig {
+    blind_mode: bool = false
+    test_cmd_enabled: bool = true
+    require_cross_vendor: bool = true
+    max_reworks: u8 = 2
+    worker_vendor: AgentVendor = .Claude
+    reviewer_vendor: AgentVendor = .Codex
+    planner_b_vendor: AgentVendor = .Codex
+}
+@derive(Copy, Eq, Hash, Show)
+priv struct AutoRunState {
+    stage: AutoStage = .Idle
+    head_rev: u8 = 1
+    tested_rev: u8 = 0
+    test_passed: bool = false
+    reworks: u8 = 0
+    plan_a_done: bool = false
+    plan_b_done: bool = false
+    plan_approved: bool = false
+    last_worker: Option<AgentVendor> = .None
+    last_reviewer: Option<AgentVendor> = .None
+}
+@derive(Copy, Eq, Hash, Show)
+priv enum AutoRunEvent {
+    Start, PlanADone { vendor: AgentVendor }, PlanBDone { vendor: AgentVendor }, ApprovePlan,
+    WorkerDone { vendor: AgentVendor, new_head_rev: u8 }, TestDone { rev: u8, passed: bool },
+    ReviewDone { vendor: AgentVendor, accept: bool }, BudgetExceeded, Cancel
+}
+priv fn auto_orchestrator_step(cfg: AutoRunConfig, mut st: AutoRunState, ev: AutoRunEvent) -> AutoRunState
+    fails { AgentRunnerError } {
+    if st.stage == .ReadyToMerge || st.stage == .Escalated || st.stage == .Halted {
+        fail AgentRunnerError.InvalidTransition
+    }
+    match ev {
+        .BudgetExceeded | .Cancel => { st.stage = .Halted }
+        .Start => {
+            if st.stage != .Idle { fail AgentRunnerError.InvalidTransition }
+            if cfg.require_cross_vendor && cfg.worker_vendor == cfg.reviewer_vendor {
+                fail AgentRunnerError.SelfReviewForbidden
+            }
+            st.stage = if cfg.blind_mode { .PlanningA } else { .Implementing }
+        }
+        .PlanADone { vendor } => {
+            if st.stage != .PlanningA || vendor != cfg.worker_vendor { fail AgentRunnerError.InvalidTransition }
+            st.plan_a_done = true
+            st.stage = .PlanningB
+        }
+        .PlanBDone { vendor } => {
+            if st.stage != .PlanningB || st.plan_b_done || vendor != cfg.planner_b_vendor { fail AgentRunnerError.InvalidTransition }
+            if cfg.require_cross_vendor && vendor == cfg.worker_vendor { fail AgentRunnerError.SelfReviewForbidden }
+            st.plan_b_done = true
+        }
+        .ApprovePlan => {
+            if st.stage != .PlanningB || !st.plan_a_done || !st.plan_b_done { fail AgentRunnerError.InvalidTransition }
+            st.plan_approved = true
+            st.stage = .Implementing
+        }
+        .WorkerDone { vendor, new_head_rev } => {
+            if st.stage != .Implementing && st.stage != .Reworking && st.stage != .Reviewing { fail AgentRunnerError.InvalidTransition }
+            if st.stage == .Reviewing && new_head_rev <= st.head_rev { fail AgentRunnerError.InvalidTransition }
+            if vendor != cfg.worker_vendor || new_head_rev == 0 { fail AgentRunnerError.InvalidTransition }
+            st.head_rev = new_head_rev
+            st.last_worker = .Some(vendor)
+            st.tested_rev = 0
+            st.test_passed = false
+            st.stage = if cfg.test_cmd_enabled { .Testing } else { .Reviewing }
+        }
+        .TestDone { rev, passed } => {
+            if st.stage != .Testing || rev != st.head_rev { fail AgentRunnerError.InvalidTransition }
+            if passed {
+                st.tested_rev = rev
+                st.test_passed = true
+                st.stage = .Reviewing
+            } else {
+                st.test_passed = false
+                st.tested_rev = 0
+                if st.reworks >= cfg.max_reworks { st.stage = .Escalated }
+                else { st.reworks += 1; st.stage = .Reworking }
+            }
+        }
+        .ReviewDone { vendor, accept } => {
+            if st.stage != .Reviewing || vendor != cfg.reviewer_vendor { fail AgentRunnerError.InvalidTransition }
+            if cfg.require_cross_vendor && st.last_worker == .Some(vendor) {
+                fail AgentRunnerError.SelfReviewForbidden
+            }
+            if cfg.test_cmd_enabled && (!st.test_passed || st.tested_rev != st.head_rev) {
+                fail AgentRunnerError.TestGateRequired
+            }
+            st.last_reviewer = .Some(vendor)
+            if accept { st.stage = .ReadyToMerge }
+            else if st.reworks >= cfg.max_reworks { st.stage = .Escalated }
+            else { st.reworks += 1; st.stage = .Reworking }
+        }
+    }
+    st
+}

@@ -1,0 +1,132 @@
+namespace ai_room
+
+@derive(Copy, Eq, Hash, Show)
+priv enum AutoVerifyAction {
+    Start, PlanA, PlanB, Approve, Work1, Work2, Work3, TestPass, TestFail,
+    ReviewYes, ReviewNo, Cancel, Idle,
+}
+@derive(Copy)
+priv struct AutoVerifyModel {
+    cfg: AutoRunConfig
+    self_review_mutant: bool = false
+    stale_test_mutant: bool = false
+    skip_blind_plan_mutant: bool = false
+}
+@derive(Copy, Eq)
+priv enum AutoVerifyGoal { Terminal }
+@derive(Copy, Eq)
+priv enum AutoVerifyLaw { Progress }
+
+priv fn auto_verify_terminal(s: AutoRunState) -> bool {
+    s.stage == .ReadyToMerge || s.stage == .Escalated || s.stage == .Halted
+}
+priv fn auto_verify_event(cfg: AutoRunConfig, action: AutoVerifyAction) -> AutoRunEvent {
+    match action {
+        .Start => .Start,
+        .PlanA => .PlanADone { vendor: cfg.worker_vendor },
+        .PlanB => .PlanBDone { vendor: cfg.planner_b_vendor },
+        .Approve => .ApprovePlan,
+        .Work1 => .WorkerDone { vendor: cfg.worker_vendor, new_head_rev: 1 },
+        .Work2 => .WorkerDone { vendor: cfg.worker_vendor, new_head_rev: 2 },
+        .Work3 => .WorkerDone { vendor: cfg.worker_vendor, new_head_rev: 3 },
+        .TestPass => .TestDone { rev: 0, passed: true },
+        .TestFail => .TestDone { rev: 0, passed: false },
+        .ReviewYes => .ReviewDone { vendor: cfg.reviewer_vendor, accept: true },
+        .ReviewNo => .ReviewDone { vendor: cfg.reviewer_vendor, accept: false },
+        .Cancel | .Idle => .Cancel,
+    }
+}
+priv fn auto_verify_next(m: AutoVerifyModel, s: AutoRunState, action: AutoVerifyAction) -> Option<AutoRunState> {
+    if auto_verify_terminal(s) { return if action == .Idle { .Some(s) } else { .None } }
+    if action == .Idle || (action == .PlanB && s.plan_b_done) { return .None }
+    let cfg = m.cfg
+    if m.self_review_mutant { cfg.require_cross_vendor = false; cfg.reviewer_vendor = cfg.worker_vendor }
+    let event = auto_verify_event(cfg, action)
+    if event is .TestDone { .. } { event = .TestDone { rev: s.head_rev, passed: action == .TestPass } }
+    let state = s
+    let result = try { auto_orchestrator_step(cfg, mut state, event)? }
+    let next = result.ok() ?? return .None
+    if m.skip_blind_plan_mutant && action == .Start && cfg.blind_mode { next.stage = .Implementing }
+    if m.stale_test_mutant && (action == .Work2 || action == .Work3) && s.test_passed {
+        next.test_passed = true
+        next.tested_rev = s.tested_rev
+        next.stage = .Reviewing
+    }
+    .Some(next)
+}
+impl verify.Model<AutoRunState, AutoVerifyAction> for AutoVerifyModel {
+    fn init(_m: Self, mut out: Vec<AutoRunState>) { out.push(AutoRunState {}) }
+    fn actions(m: Self, s: AutoRunState, mut out: Vec<AutoVerifyAction>) {
+        let all: [AutoVerifyAction; 13] = [.Start, .PlanA, .PlanB, .Approve, .Work1, .Work2, .Work3,
+            .TestPass, .TestFail, .ReviewYes, .ReviewNo, .Cancel, .Idle]
+        for a in all { if auto_verify_next(m, s, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, s: AutoRunState, a: AutoVerifyAction) -> Option<AutoRunState> { auto_verify_next(m, s, a) }
+    fn check(m: Self, s: AutoRunState, mut broken: Vec<verify.FailureId>) {
+        if s.stage == .ReadyToMerge && s.last_reviewer == s.last_worker {
+            broken.push(verify.FailureId.invariant("AUTO-NO-SELF-REVIEW", .Custom("same vendor")))
+        }
+        if m.cfg.test_cmd_enabled && (s.stage == .ReadyToMerge || s.stage == .Reviewing)
+            && (!s.test_passed || s.tested_rev != s.head_rev) {
+            broken.push(verify.FailureId.invariant("AUTO-TEST-GATE", .Custom("missing fresh receipt")))
+        }
+        if m.cfg.blind_mode && (s.stage == .Implementing || s.stage == .ReadyToMerge)
+            && (!s.plan_a_done || !s.plan_b_done || !s.plan_approved) {
+            broken.push(verify.FailureId.invariant("AUTO-BLIND-PLAN", .Custom("planning incomplete")))
+        }
+        if s.reworks > m.cfg.max_reworks {
+            broken.push(verify.FailureId.invariant("AUTO-BOUNDED-REWORK", .Custom("rework limit exceeded")))
+        }
+    }
+}
+impl verify.Named<AutoVerifyAction> for AutoVerifyModel {
+    fn action_name(_m: Self, a: AutoVerifyAction) -> str { "$a" }
+}
+impl verify.Temporal<AutoRunState, AutoVerifyAction, AutoVerifyGoal, AutoVerifyLaw> for AutoVerifyModel {
+    fn holds(_m: Self, _p: AutoVerifyGoal, s: AutoRunState) -> bool { auto_verify_terminal(s) }
+    fn properties(_m: Self, mut props: Vec<verify.Property<AutoVerifyGoal>>, mut _fair: Vec<verify.Fairness<AutoVerifyLaw>>) {
+        props.push(.Eventually { pred: .Terminal })
+    }
+}
+@derive(Copy)
+priv struct AutoVerifySut { cfg: AutoRunConfig, state: AutoRunState }
+impl verify.Sut<AutoRunState, AutoVerifyAction> for AutoVerifySut {
+    fn reset(mut sut: Self) { sut.state = AutoRunState {} }
+    fn apply(mut sut: Self, a: AutoVerifyAction) fails { verify.Refused } {
+        if a == .Idle { return }
+        let event = auto_verify_event(sut.cfg, a)
+        if event is .TestDone { .. } { event = .TestDone { rev: sut.state.head_rev, passed: a == .TestPass } }
+        let state = sut.state
+        sut.state = (try { auto_orchestrator_step(sut.cfg, mut state, event)? }).ok() ?? fail verify.Refused {}
+    }
+    fn observe(sut: Self) -> AutoRunState { sut.state }
+}
+
+test "auto orchestrator proves safety liveness and real-engine conformance in both modes" {
+    provide { std.sys.Host } {
+        for blind in [false, true] {
+            let cfg = AutoRunConfig { blind_mode: blind, max_reworks: 1 }
+            let model = AutoVerifyModel { cfg }
+            let spec = verify.spec<AutoVerifyModel, AutoRunState, AutoVerifyAction>(model)
+            let explored = spec.try_explore(.{ name: "auto-safety", deadlock: true })
+            assert explored.verdict is .Proved { .. }
+            assert spec.try_liveness(explored.space, .{ name: "auto-liveness" }) is .Proved { .. }
+            let sut = AutoVerifySut { cfg, state: AutoRunState {} }
+            assert spec.try_conform(explored.space, mut sut, .{ name: "auto-conformance" }) is .Proved { .. }
+        }
+    }
+}
+
+test "auto orchestrator verifier finds self-review stale-test and blind-plan mutants" {
+    let cfg = AutoRunConfig { max_reworks: 1 }
+    let self_review = verify.spec<AutoVerifyModel, AutoRunState, AutoVerifyAction>(AutoVerifyModel { cfg, self_review_mutant: true })
+        .try_explore(.{ name: "self-review-mutant" })
+    assert self_review.verdict is .Violated { witness: .Trace { .. }, .. }
+    let stale = verify.spec<AutoVerifyModel, AutoRunState, AutoVerifyAction>(AutoVerifyModel { cfg, stale_test_mutant: true })
+        .try_explore(.{ name: "stale-test-mutant" })
+    assert stale.verdict is .Violated { witness: .Trace { .. }, .. }
+    let blind = verify.spec<AutoVerifyModel, AutoRunState, AutoVerifyAction>(AutoVerifyModel {
+        cfg: AutoRunConfig { blind_mode: true, max_reworks: 1 }, skip_blind_plan_mutant: true,
+    }).try_explore(.{ name: "skip-blind-plan-mutant" })
+    assert blind.verdict is .Violated { witness: .Trace { .. }, .. }
+}
