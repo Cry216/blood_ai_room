@@ -204,8 +204,8 @@ Global keys: `1`–`5` or `←`/`→` or mouse click switch tabs · `r` refresh 
 | | `worktree_test` | Execute opt-in `--test-cmd` on the card's active worktree (or main repo) `HEAD` and persist a SHA-256 test receipt |
 | | `worktree_merge` | Merge an active card worktree branch into main (refuses dirty main repo) and optionally clean up |
 | | `worktree_cleanup` | Remove a card's worktree directory and optionally delete its `ai-room/<card_id>` branch (idempotent) |
-| **Evidence** | `evidence_list` | List tracked files at local `HEAD` |
-| | `evidence_read` | Read bounded 1-based lines from a `HEAD` file (`<= 64 KiB`, `<= 2,000` lines) |
+| **Evidence** | `evidence_list` | List tracked files at local `HEAD` (main repo or an active card worktree via optional `card_id`) |
+| | `evidence_read` | Read bounded 1-based lines from a `HEAD` file (`<= 64 KiB`, `<= 2,000` lines; optional `card_id` for active worktrees) |
 | | `evidence_diff` | Compute read-only Git commit diff (`<= 256 KiB`) |
 | | `evidence_working_diff` | Compute read-only staged/unstaged working-tree diff (main repo or an active card worktree via `card_id`) |
 | | `evidence_symbol_check` | Check whether a cited function/class/struct shifted vs mutated across commits |

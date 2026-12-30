@@ -1857,10 +1857,14 @@ test "TUI 1:/solve loads and renders Worktree and Tests PASS/FAIL receipts clean
             scope_json: r#"["src/budget.txt"]"#,
             plan_hash: "",
         })?
+        let pass_wt_dir = std.path.join(tmp.path(), "wt-pass-card")
+        let fail_wt_dir = std.path.join(tmp.path(), "wt-fail-card")
+        std.sys.Fs.make_dir_all(pass_wt_dir)?
+        std.sys.Fs.make_dir_all(fail_wt_dir)?
         let _ = upsert_card_worktree(mut store, UpsertCardWorktree {
             card_id: "wt-pass-card",
             branch: "ai-room/wt-pass-card",
-            worktree_path: std.path.join(tmp.path(), "wt-pass-card"),
+            worktree_path: pass_wt_dir,
             base_commit_oid: fx.commit1_oid.clone(),
             status: "active",
         })?
@@ -1888,7 +1892,7 @@ test "TUI 1:/solve loads and renders Worktree and Tests PASS/FAIL receipts clean
         let _ = upsert_card_worktree(mut store, UpsertCardWorktree {
             card_id: "wt-fail-card",
             branch: "ai-room/wt-\x1b[31mfail",
-            worktree_path: std.path.join(tmp.path(), "wt-fail-card"),
+            worktree_path: fail_wt_dir,
             base_commit_oid: fx.commit1_oid.clone(),
             status: "active",
         })?
@@ -2006,6 +2010,97 @@ test "TUI 2:Evidence commit/working diffs track active worktree and refresh_orch
 
         refresh_orchestrator_snapshot(mut state, mut store)
         assert state.screen.commit_oid == new_main_head
+        remove_card_worktree(repo, handle.path, handle.branch, true)?
+    }
+}
+
+test "TUI fails closed on missing active worktree in 1:/solve and 2:Evidence commit/working diffs without falling back to main repo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room_ui_wt_missing_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, base) = init_real_git_test_repo(tmp.path(), "tui_missing_repo")?
+        let wt_root = std.path.join(tmp.path(), "wt_root")
+        let handle = create_card_worktree(WorktreeCreateRequest {
+            repo_path: repo.clone(),
+            worktree_root: wt_root,
+            card_id: "tui-missing",
+            base_rev: "HEAD",
+        })?
+
+        // Introduce an uncommitted edit in the MAIN repo to prove TUI never silently falls back to main!
+        std.sys.write_text(std.path.join(repo, "app.txt"), "module app\nlet MAIN_SECRET_LEAK = 777\nlet guard = true\n")?
+
+        let store = RoomStore.open(std.path.join(tmp.path(), "tui_missing.db"))?
+        defer RoomStore.close(move store)
+        let _ = store.create_room("room:tui_missing_repo", "tui_missing_repo", repo)?
+        let _ = store.create_card(NewSolveCard {
+            id: "tui-missing",
+            room_id: "room:tui_missing_repo",
+            goal: "Fail closed when worktree dir disappears",
+            mode: "normal",
+            status: "submitted",
+            base_commit_oid: base.clone(),
+            scope_json: r#"["app.txt"]"#,
+            plan_hash: "",
+        })?
+        let _ = upsert_card_worktree(mut store, UpsertCardWorktree {
+            card_id: "tui-missing",
+            branch: handle.branch.clone(),
+            worktree_path: handle.path.clone(),
+            base_commit_oid: base.clone(),
+            status: "active",
+        })?
+
+        // Delete active worktree directory on disk!
+        std.sys.Fs.remove_tree(handle.path)?
+        assert !std.sys.Fs.exists(handle.path)?
+
+        let state = new_orchestrator(repo, "LOCAL DB", mut store)?
+        assert state.snapshot.cards.len() == 1
+        assert state.snapshot.cards[0].worktree is .Some(wt) && wt.missing
+
+        // 1:/solve displays [missing] badge cleanly across 80x24..160x40
+        for size in [(80u16, 24u16), (100u16, 24u16), (120u16, 30u16), (160u16, 40u16)] {
+            let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
+            let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+            assert app.contains("Worktree: ai-room/tui-missing [missing]")
+            assert !app.contains("\x1b")
+            assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+            assert tui.audit_focus(app.rt).is_empty()
+            assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+        }
+
+        // 2:Evidence Working Tree diff fails closed with WorktreeMissing and NEVER shows MAIN_SECRET_LEAK!
+        state.tab = 1
+        assert handle_orchestrator_key(mut state, terminal.Event.Key { code: 'w', mods: 0, kind: terminal.KEY_PRESS }, mut store) == .Redraw
+        assert state.show_working_diff
+        assert state.working_diff_text.contains("WorktreeMissing")
+        assert !state.working_diff_text.contains("MAIN_SECRET_LEAK")
+        assert toast_kind_for(state.toast) == .Danger
+
+        let wd_app = tui.TestApp.new<OrchestratorMsg>(120, 30)
+        let _ = wd_app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert wd_app.contains("WorktreeMissing")
+        assert !wd_app.contains("MAIN_SECRET_LEAK")
+        assert tui.lint_layout(wd_app.rt.view.decl, wd_app.rt.laid).is_empty()
+        assert tui.audit_focus(wd_app.rt).is_empty()
+        assert tui.audit_frame(wd_app.rt.view.decl, wd_app.rt.laid, wd_app.rt.grid).is_empty()
+
+        // 2:Evidence Commit Diff also fails closed with WorktreeMissing!
+        state.toast = ""
+        assert handle_orchestrator_key(mut state, terminal.Event.Key { code: 'v', mods: 0, kind: terminal.KEY_PRESS }, mut store) == .Redraw
+        assert state.show_diff && !state.show_working_diff
+        assert state.diff_text.contains("WorktreeMissing")
+        assert toast_kind_for(state.toast) == .Danger
+
+        let cd_app = tui.TestApp.new<OrchestratorMsg>(120, 30)
+        let _ = cd_app.draw { mut v => draw_orchestrator(state, mut v) }
+        assert cd_app.contains("WorktreeMissing")
+        assert tui.lint_layout(cd_app.rt.view.decl, cd_app.rt.laid).is_empty()
+        assert tui.audit_focus(cd_app.rt).is_empty()
+        assert tui.audit_frame(cd_app.rt.view.decl, cd_app.rt.laid, cd_app.rt.grid).is_empty()
+
+        // Clean up pruned git worktree metadata cleanly
         remove_card_worktree(repo, handle.path, handle.branch, true)?
     }
 }

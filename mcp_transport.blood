@@ -14,7 +14,10 @@ namespace ai_room
 pub const DEFAULT_MCP_HTTP_PORT: u16 = 8300
 pub const MAX_AUTH_TOKEN_BYTES: u64 = 4_096
 pub const MAX_HTTP_SESSIONS: u64 = 128
+pub const DEFAULT_MAX_ROOM_WAITERS: u64 = 8
 pub const MCP_TOKEN_PLACEHOLDER: str = "<set-AI_ROOM_TOKEN-env>"
+priv const MCP_HTTP_WORKERS_TARGET: u64 = 16
+priv const MCP_HTTP_MAX_IN_FLIGHT: u64 = 64
 priv const MAX_SESSION_ID_BYTES: u64 = 128
 priv const MAX_PROXY_URL_BYTES: u64 = 2_048
 priv const PROXY_READ_CHUNK_BYTES: u64 = 65_536
@@ -56,6 +59,22 @@ pub struct McpHttpConfig {
     pub bearer_token: Option<std.Redacted<str>> = .None
     pub max_body_bytes: u64 = MAX_MCP_MESSAGE_BYTES
     pub max_sessions: u64 = MAX_HTTP_SESSIONS
+    pub max_waiters: u64 = DEFAULT_MAX_ROOM_WAITERS
+}
+
+/// Shareable worker-pool dispatch hook provided by `McpHttpApp` / `McpHttpLiveApp` so
+/// `POST /mcp` (`room_wait`, `worktree_*`, and all JSON-RPC calls) executes off the HTTP reactor
+/// thread on `http.WorkerPool` without blocking `/health`, `/api/overview`, `DELETE /mcp`, or peer calls.
+pub shareable service McpHttpWorker {
+    fn handle_worker(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome
+    fn cap_max_waiters(limit: u64)
+    fn notify_shutdown()
+}
+
+priv layer McpWorkerHandlerAdapter: http.WorkerHandler needs { McpHttpWorker } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        McpHttpWorker.handle_worker(meta, mut req, body)
+    }
 }
 
 /// Single-owner server state shared safely under `std.sync.Mutex<McpHttpState>`.
@@ -334,6 +353,34 @@ priv enum McpPostPhase1 {
         stateful_sid: Option<str>
         stateless_session: Option<mcp.Session>
     }
+    WaitRoom {
+        call_id: mcp.CallId
+        plan: RoomWaitPlan
+        stateful_sid: Option<str>
+        stateless_session: Option<mcp.Session>
+    }
+}
+
+priv enum RoomWaitPoll {
+    Ready(mcp.Tool.Result)
+    SessionGone
+    Pending
+}
+
+priv fn poll_room_wait_locked(
+    mut st: McpHttpState,
+    plan: RoomWaitPlan,
+    stateful_sid: Option<str>,
+    elapsed_ms: u64,
+) -> RoomWaitPoll needs { std.sys.Fs } {
+    if stateful_sid is .Some(sid) && st.sessions.get_view(sid) is .None {
+        return .SessionGone
+    }
+    match check_room_wait_locked(mut st.hub, plan, elapsed_ms) {
+        .Woken(out) => .Ready(structured_ok(out))
+        .Error(err) => .Ready(err)
+        .Pending { .. } => .Pending
+    }
 }
 
 priv enum McpPostPhase3 {
@@ -358,7 +405,7 @@ priv fn reply_session_tool_locked(
     match stateful_sid {
         .Some(sid) => {
             let .Some(session) = st.sessions.remove(sid) else {
-                return json_error_response(404, "session_not_found", "session expired or closed while worktree command was running")
+                return json_error_response(404, "session_not_found", "session expired or closed while tool call was in progress")
             }
             let _ = session.reply_tool(call_id, move tool_result)
             let frames = session.take_outbound()
@@ -408,6 +455,21 @@ priv fn handle_mcp_post_phase1_locked(
                                 .ImmediateTool(res) => { let _ = session.reply_tool(call_id, move res) }
                                 .ImmediateRpc(rpc) => { let _ = session.reply_error(call_id, move rpc) }
                             }
+                        } else if call.name == "room_wait" {
+                            let call_id = call.id
+                            match prepare_room_wait_tool(mut st.hub, call) {
+                                .Wait(plan) => {
+                                    st.sessions.insert(sid.clone(), move session)
+                                    return .WaitRoom {
+                                        call_id,
+                                        plan,
+                                        stateful_sid: .Some(sid.clone()),
+                                        stateless_session: .None,
+                                    }
+                                }
+                                .ImmediateTool(res) => { let _ = session.reply_tool(call_id, move res) }
+                                .ImmediateRpc(rpc) => { let _ = session.reply_error(call_id, move rpc) }
+                            }
                         } else {
                             dispatch_non_worktree_tool_call(mut st.hub, mut session, call)
                         }
@@ -432,6 +494,20 @@ priv fn handle_mcp_post_phase1_locked(
                             match prepare_worktree_tool(mut st.hub, call) {
                                 .Ready(plan) => {
                                     return .RunSubprocess {
+                                        call_id,
+                                        plan,
+                                        stateful_sid: .None,
+                                        stateless_session: .Some(move session),
+                                    }
+                                }
+                                .ImmediateTool(res) => { let _ = session.reply_tool(call_id, move res) }
+                                .ImmediateRpc(rpc) => { let _ = session.reply_error(call_id, move rpc) }
+                            }
+                        } else if call.name == "room_wait" {
+                            let call_id = call.id
+                            match prepare_room_wait_tool(mut st.hub, call) {
+                                .Wait(plan) => {
+                                    return .WaitRoom {
                                         call_id,
                                         plan,
                                         stateful_sid: .None,
@@ -485,8 +561,180 @@ priv fn handle_mcp_post_phase3_locked(
     }
 }
 
-priv fn handle_mcp_post_mutex(
+priv fn try_acquire_wait_slot(active: std.sync.Atomic<u64>, max_waiters: u64) -> bool {
+    if max_waiters == 0 {
+        return false
+    }
+    loop {
+        let cur = std.sync.Atomic.load(active, .Acquire)
+        if cur >= max_waiters {
+            return false
+        }
+        let (_, ok) = std.sync.Atomic.compare_exchange(active, cur, cur + 1, .AcqRel, .Acquire)
+        if ok {
+            return true
+        }
+    }
+}
+
+priv fn release_wait_slot(active: std.sync.Atomic<u64>) {
+    let _ = std.sync.Atomic.fetch_sub(active, 1, .AcqRel)
+}
+
+priv fn new_zero_u64_atomic() -> std.sync.Atomic<u64> {
+    std.sync.Atomic.new<u64>(0)
+}
+
+priv fn new_waiter_cap_atomic(config: McpHttpConfig) -> std.sync.Atomic<u64> {
+    std.sync.Atomic.new<u64>(config.max_waiters)
+}
+
+priv fn close_wait_flag(move f: std.sync.WaitFlag) {
+    std.sync.WaitFlag.close(move f)
+}
+
+priv fn effective_max_waiters(configured: u64, cap_atomic: std.sync.Atomic<u64>) -> u64 {
+    let cap = std.sync.Atomic.load(cap_atomic, .Acquire)
+    if configured < cap { configured } else { cap }
+}
+
+priv fn execute_room_wait_mutex(
     state: std.sync.Mutex<McpHttpState>,
+    active_waiters: std.sync.Atomic<u64>,
+    max_waiters: u64,
+    shutdown_flag: std.sync.WaitFlag,
+    call_id: mcp.CallId,
+    plan: RoomWaitPlan,
+    stateful_sid: Option<str>,
+    move stateless_session: Option<mcp.Session>,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if !try_acquire_wait_slot(active_waiters, max_waiters) {
+        let limit_err = tool_domain_error(
+            "ResourceLimit",
+            "concurrent room_wait limit ($max_waiters) reached; retry shortly",
+        )
+        return std.sync.Mutex.with<McpHttpState, http.Response>(state) { mut st =>
+            reply_session_tool_locked(mut st, call_id, move limit_err, stateful_sid, move stateless_session)
+        }
+    }
+    defer release_wait_slot(active_waiters)
+
+    let timer = std.time.Timer.start()
+    let max_iters = (plan.timeout_ms / ROOM_WAIT_POLL_MS) * 2 + 16
+    let iters: u64 = 0
+    let final_res: Option<mcp.Tool.Result> = .None
+    while iters < max_iters {
+        if shutdown_flag.is_set() {
+            break
+        }
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= plan.timeout_ms {
+            break
+        }
+        let rem = plan.timeout_ms - elapsed
+        let step = if rem < ROOM_WAIT_POLL_MS { rem } else { ROOM_WAIT_POLL_MS }
+        // Park strictly UNLOCKED outside Mutex<McpHttpState> on WaitFlag (releases PoolTasks carrier token and wakes immediately on shutdown/cancel)!
+        let shutting_down = std.sync.WaitFlag.wait_cancel(shutdown_flag, .Some(step * 1_000_000))
+        iters += 1
+        let poll = std.sync.Mutex.with<McpHttpState, RoomWaitPoll>(state) { mut st =>
+            poll_room_wait_locked(mut st, plan, stateful_sid, timer.elapsed_ms())
+        }
+        match move poll {
+            .Ready(res) => {
+                final_res = .Some(move res)
+                break
+            }
+            .SessionGone => {
+                return json_error_response(404, "session_not_found", "session expired or closed while room_wait was waiting")
+            }
+            .Pending => {
+                if shutting_down || shutdown_flag.is_set() {
+                    break
+                }
+            }
+        }
+    }
+    let done_elapsed = timer.elapsed_ms()
+    std.sync.Mutex.with<McpHttpState, http.Response>(state) { mut st =>
+        let tool_res = match move final_res {
+            .Some(res) => res
+            .None => finish_room_wait_timeout_locked(mut st.hub, plan, done_elapsed)
+        }
+        reply_session_tool_locked(mut st, call_id, move tool_res, stateful_sid, move stateless_session)
+    }
+}
+
+priv fn execute_room_wait_shared_mutex(
+    state: std.sync.Shared<std.sync.Mutex<McpHttpState>>,
+    active_waiters: std.sync.Atomic<u64>,
+    max_waiters: u64,
+    shutdown_flag: std.sync.WaitFlag,
+    call_id: mcp.CallId,
+    plan: RoomWaitPlan,
+    stateful_sid: Option<str>,
+    move stateless_session: Option<mcp.Session>,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if !try_acquire_wait_slot(active_waiters, max_waiters) {
+        let limit_err = tool_domain_error(
+            "ResourceLimit",
+            "concurrent room_wait limit ($max_waiters) reached; retry shortly",
+        )
+        return std.sync.Shared.with_mutex<McpHttpState, http.Response>(state) { mut st =>
+            reply_session_tool_locked(mut st, call_id, move limit_err, stateful_sid, move stateless_session)
+        }
+    }
+    defer release_wait_slot(active_waiters)
+
+    let timer = std.time.Timer.start()
+    let max_iters = (plan.timeout_ms / ROOM_WAIT_POLL_MS) * 2 + 16
+    let iters: u64 = 0
+    let final_res: Option<mcp.Tool.Result> = .None
+    while iters < max_iters {
+        if shutdown_flag.is_set() {
+            break
+        }
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= plan.timeout_ms {
+            break
+        }
+        let rem = plan.timeout_ms - elapsed
+        let step = if rem < ROOM_WAIT_POLL_MS { rem } else { ROOM_WAIT_POLL_MS }
+        // Park strictly UNLOCKED outside Shared<Mutex<McpHttpState>> on WaitFlag (releases PoolTasks carrier token and wakes immediately on shutdown/cancel)!
+        let shutting_down = std.sync.WaitFlag.wait_cancel(shutdown_flag, .Some(step * 1_000_000))
+        iters += 1
+        let poll = std.sync.Shared.with_mutex<McpHttpState, RoomWaitPoll>(state) { mut st =>
+            poll_room_wait_locked(mut st, plan, stateful_sid, timer.elapsed_ms())
+        }
+        match move poll {
+            .Ready(res) => {
+                final_res = .Some(move res)
+                break
+            }
+            .SessionGone => {
+                return json_error_response(404, "session_not_found", "session expired or closed while room_wait was waiting")
+            }
+            .Pending => {
+                if shutting_down || shutdown_flag.is_set() {
+                    break
+                }
+            }
+        }
+    }
+    let done_elapsed = timer.elapsed_ms()
+    std.sync.Shared.with_mutex<McpHttpState, http.Response>(state) { mut st =>
+        let tool_res = match move final_res {
+            .Some(res) => res
+            .None => finish_room_wait_timeout_locked(mut st.hub, plan, done_elapsed)
+        }
+        reply_session_tool_locked(mut st, call_id, move tool_res, stateful_sid, move stateless_session)
+    }
+}
+
+priv fn handle_mcp_post_mutex_bounded(
+    state: std.sync.Mutex<McpHttpState>,
+    active_waiters: std.sync.Atomic<u64>,
+    max_waiters: u64,
+    shutdown_flag: std.sync.WaitFlag,
     body: [u8],
     req_sid: Option<str>,
     config: McpHttpConfig,
@@ -521,11 +769,29 @@ priv fn handle_mcp_post_mutex(
                 }
             }
         }
+        .WaitRoom { call_id, plan, stateful_sid, stateless_session } => {
+            execute_room_wait_mutex(state, active_waiters, max_waiters, shutdown_flag, call_id, plan, stateful_sid, move stateless_session)
+        }
     }
 }
 
-priv fn handle_mcp_post_shared_mutex(
+priv fn handle_mcp_post_mutex(
+    state: std.sync.Mutex<McpHttpState>,
+    body: [u8],
+    req_sid: Option<str>,
+    config: McpHttpConfig,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let active = std.sync.Atomic.new<u64>(0)
+    let flag = std.sync.WaitFlag.new()
+    defer close_wait_flag(move flag)
+    handle_mcp_post_mutex_bounded(state, active, config.max_waiters, flag, body, req_sid, config)
+}
+
+priv fn handle_mcp_post_shared_mutex_bounded(
     state: std.sync.Shared<std.sync.Mutex<McpHttpState>>,
+    active_waiters: std.sync.Atomic<u64>,
+    max_waiters: u64,
+    shutdown_flag: std.sync.WaitFlag,
     body: [u8],
     req_sid: Option<str>,
     config: McpHttpConfig,
@@ -560,7 +826,63 @@ priv fn handle_mcp_post_shared_mutex(
                 }
             }
         }
+        .WaitRoom { call_id, plan, stateful_sid, stateless_session } => {
+            execute_room_wait_shared_mutex(state, active_waiters, max_waiters, shutdown_flag, call_id, plan, stateful_sid, move stateless_session)
+        }
     }
+}
+
+priv fn mcp_check_head(req: http.Request, config: McpHttpConfig) -> http.HeadVerdict {
+    let .Some(host_hdr) = req.header("host") else {
+        return .Reply(json_error_response(403, "forbidden_host", "missing Host header"))
+    }
+    if !is_loopback_host_header(host_hdr) {
+        return .Reply(json_error_response(403, "forbidden_host", "non-loopback Host header rejected"))
+    }
+    if req.header("origin") is .Some(origin_hdr) {
+        if !is_loopback_origin(origin_hdr) {
+            return .Reply(json_error_response(403, "forbidden_origin", "non-loopback Origin header rejected"))
+        }
+    }
+    if req.route_id != ROUTE_HEALTH && req.route_id != ROUTE_WEB_ROOT {
+        if !check_bearer_auth(req, config.bearer_token) {
+            return .Reply(
+                json_error_response(401, "unauthorized", "valid Authorization: Bearer token required")
+                    .with_header("WWW-Authenticate", "Bearer"),
+            )
+        }
+    }
+    .ContinueThenProceed
+}
+
+priv fn validate_mcp_post_request(req: http.Request, config: McpHttpConfig) -> Result<(), http.Response> {
+    let .Some(host_hdr) = req.header("host") else {
+        return .Err(json_error_response(403, "forbidden_host", "missing Host header"))
+    }
+    if !is_loopback_host_header(host_hdr) {
+        return .Err(json_error_response(403, "forbidden_host", "non-loopback Host header rejected"))
+    }
+    if req.header("origin") is .Some(origin_hdr) {
+        if !is_loopback_origin(origin_hdr) {
+            return .Err(json_error_response(403, "forbidden_origin", "non-loopback Origin header rejected"))
+        }
+    }
+    if !check_bearer_auth(req, config.bearer_token) {
+        return .Err(
+            json_error_response(401, "unauthorized", "valid Authorization: Bearer token required")
+                .with_header("WWW-Authenticate", "Bearer"),
+        )
+    }
+    if req.body_bytes().len() > config.max_body_bytes {
+        return .Err(json_error_response(413, "payload_too_large", "request body exceeds maximum allowed size"))
+    }
+    let .Some(ct) = req.header("content-type") else {
+        return .Err(json_error_response(415, "unsupported_media_type", "Content-Type: application/json is required"))
+    }
+    if !is_json_content_type(ct) {
+        return .Err(json_error_response(415, "unsupported_media_type", "Content-Type must be application/json"))
+    }
+    .Ok(())
 }
 
 priv fn remove_from_session_order(mut order: std.VecDeque<str>, target: str) {
@@ -593,12 +915,18 @@ priv fn close_mcp_http_mutex(move state: std.sync.Mutex<McpHttpState>) needs { s
     McpHttpState.close(move inner)
 }
 
-/// Loopback-only HTTP-MCP `http.App` layer owning a single-owner `Mutex<McpHttpState>`.
+/// Loopback-only HTTP-MCP `http.App`, `http.HeadGate`, and `McpHttpWorker` layer owning a
+/// single-owner `Mutex<McpHttpState>`. Offloads `POST /mcp` onto `http.WorkerPool` under
+/// `BoundServer` while remaining 100% compatible with inline `http.Call.Loopback` tests.
 /// Deterministically closes `McpHub` and `RoomStore` when its `provide` scope exits.
 pub layer McpHttpApp(
     move state: std.sync.Mutex<McpHttpState>,
     config: McpHttpConfig,
-): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+): http.App, http.HeadGate, McpHttpWorker needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let active_waiters: std.sync.Atomic<u64> = new_zero_u64_atomic()
+    let max_waiters_cap: std.sync.Atomic<u64> = new_waiter_cap_atomic(config)
+    let shutdown_flag: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer close_wait_flag(move shutdown_flag)
     defer close_mcp_http_mutex(move state)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -607,8 +935,15 @@ pub layer McpHttpApp(
         b.add(.Post, "/api/history", ROUTE_WEB_HISTORY, http.RoutePolicy { max_body: .Some(config.max_body_bytes) })?
         b.add(.Post, "/api/check-stale", ROUTE_WEB_STALE, http.RoutePolicy { max_body: .Some(config.max_body_bytes) })?
         b.add(.Get, "/health", ROUTE_HEALTH, http.RoutePolicy { max_body: .Some(0) })?
-        b.add(.Post, "/mcp", ROUTE_MCP_POST, http.RoutePolicy { max_body: .Some(config.max_body_bytes) })?
+        b.add(.Post, "/mcp", ROUTE_MCP_POST, http.RoutePolicy {
+            max_body: .Some(config.max_body_bytes),
+            body_plan: http.BodyPlan.Worker { max_bytes: .Some(config.max_body_bytes) },
+        })?
         b.add(.Delete, "/mcp", ROUTE_MCP_DELETE, http.RoutePolicy { max_body: .Some(0) })?
+    }
+
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        mcp_check_head(req, config)
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -684,7 +1019,29 @@ pub layer McpHttpApp(
             return std.sync.Mutex.with<McpHttpState, http.Response>(state) { mut st => web_check_stale(mut st, body) }
         }
         let req_sid = req.header("mcp-session-id")
-        handle_mcp_post_mutex(state, body, req_sid, config)
+        let eff_max = effective_max_waiters(config.max_waiters, max_waiters_cap)
+        handle_mcp_post_mutex_bounded(state, active_waiters, eff_max, shutdown_flag, body, req_sid, config)
+    }
+
+    fn handle_worker(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if validate_mcp_post_request(req, config) is .Err(err_resp) {
+            return http.Outcome.Reply(err_resp)
+        }
+        let body = req.body_bytes()
+        let req_sid = req.header("mcp-session-id")
+        let eff_max = effective_max_waiters(config.max_waiters, max_waiters_cap)
+        http.Outcome.Reply(
+            handle_mcp_post_mutex_bounded(state, active_waiters, eff_max, shutdown_flag, body, req_sid, config),
+        )
+    }
+
+    fn cap_max_waiters(limit: u64) {
+        let clamped = if limit < config.max_waiters { limit } else { config.max_waiters }
+        std.sync.Atomic.store(max_waiters_cap, clamped, .Release)
+    }
+
+    fn notify_shutdown() {
+        std.sync.WaitFlag.notify_all(shutdown_flag)
     }
 }
 
@@ -693,8 +1050,11 @@ pub layer McpHttpLiveApp(
     config: McpHttpConfig,
     move sink: std.sync.Sink<OrchestratorMsg>,
     waker: terminal.Waker,
-): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, terminal.TermWakeSys } {
-
+): http.App, http.HeadGate, McpHttpWorker needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, terminal.TermWakeSys } {
+    let active_waiters: std.sync.Atomic<u64> = new_zero_u64_atomic()
+    let max_waiters_cap: std.sync.Atomic<u64> = new_waiter_cap_atomic(config)
+    let shutdown_flag: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer close_wait_flag(move shutdown_flag)
     defer release_live_shared(move state)
     defer release_live_sink(move sink)
 
@@ -704,8 +1064,15 @@ pub layer McpHttpLiveApp(
         b.add(.Post, "/api/history", ROUTE_WEB_HISTORY, http.RoutePolicy { max_body: .Some(config.max_body_bytes) })?
         b.add(.Post, "/api/check-stale", ROUTE_WEB_STALE, http.RoutePolicy { max_body: .Some(config.max_body_bytes) })?
         b.add(.Get, "/health", ROUTE_HEALTH, http.RoutePolicy { max_body: .Some(0) })?
-        b.add(.Post, "/mcp", ROUTE_MCP_POST, http.RoutePolicy { max_body: .Some(config.max_body_bytes) })?
+        b.add(.Post, "/mcp", ROUTE_MCP_POST, http.RoutePolicy {
+            max_body: .Some(config.max_body_bytes),
+            body_plan: http.BodyPlan.Worker { max_bytes: .Some(config.max_body_bytes) },
+        })?
         b.add(.Delete, "/mcp", ROUTE_MCP_DELETE, http.RoutePolicy { max_body: .Some(0) })?
+    }
+
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        mcp_check_head(req, config)
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -778,14 +1145,37 @@ pub layer McpHttpLiveApp(
             return std.sync.Shared.with_mutex<McpHttpState, http.Response>(state) { mut st => web_history(mut st, body) }
         }
         let req_sid = req.header("mcp-session-id")
+        let eff_max = effective_max_waiters(config.max_waiters, max_waiters_cap)
         let response = if req.route_id == ROUTE_WEB_STALE {
             std.sync.Shared.with_mutex<McpHttpState, http.Response>(state) { mut st => web_check_stale(mut st, body) }
         } else {
-            handle_mcp_post_shared_mutex(state, body, req_sid, config)
+            handle_mcp_post_shared_mutex_bounded(state, active_waiters, eff_max, shutdown_flag, body, req_sid, config)
         }
         let _ = std.sync.Sink.try_send(sink, OrchestratorMsg.Refresh)
         let _ = waker.wake()
         response
+    }
+
+    fn handle_worker(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if validate_mcp_post_request(req, config) is .Err(err_resp) {
+            return http.Outcome.Reply(err_resp)
+        }
+        let body = req.body_bytes()
+        let req_sid = req.header("mcp-session-id")
+        let eff_max = effective_max_waiters(config.max_waiters, max_waiters_cap)
+        let response = handle_mcp_post_shared_mutex_bounded(state, active_waiters, eff_max, shutdown_flag, body, req_sid, config)
+        let _ = std.sync.Sink.try_send(sink, OrchestratorMsg.Refresh)
+        let _ = waker.wake()
+        http.Outcome.Reply(response)
+    }
+
+    fn cap_max_waiters(limit: u64) {
+        let clamped = if limit < config.max_waiters { limit } else { config.max_waiters }
+        std.sync.Atomic.store(max_waiters_cap, clamped, .Release)
+    }
+
+    fn notify_shutdown() {
+        std.sync.WaitFlag.notify_all(shutdown_flag)
     }
 }
 
@@ -812,18 +1202,230 @@ pub fn open_mcp_http_state(
     std.sync.Mutex.new<McpHttpState>(move http_state)
 }
 
+priv layer HandleShutdownTicker(handle: http.ServerHandle): http.Ticker needs { McpHttpWorker } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if handle.is_stopping() {
+            McpHttpWorker.notify_shutdown()
+            http.TickAction.Stop
+        } else {
+            http.TickAction.Continue
+        }
+    }
+}
+
+priv layer AtomicStopTicker(stop: std.sync.Atomic<bool>): http.Ticker needs { McpHttpWorker } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if std.sync.Atomic.load(stop, .Acquire) {
+            McpHttpWorker.notify_shutdown()
+            http.TickAction.Stop
+        } else {
+            http.TickAction.Continue
+        }
+    }
+}
+
+priv layer SharedStopTicker(stop: std.sync.Shared<std.sync.Atomic<bool>>): http.Ticker needs { McpHttpWorker } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let should_stop = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, |a: std.sync.Atomic<bool>| -> bool {
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if should_stop {
+            McpHttpWorker.notify_shutdown()
+            http.TickAction.Stop
+        } else {
+            http.TickAction.Continue
+        }
+    }
+}
+
+priv fn open_mcp_worker_pool() -> Result<http.WorkerPool, str> needs { McpHttpWorker, std.tasks.Tasks } {
+    let hw_max = http.WorkerPool.max_workers()
+    let workers: u64 = if hw_max == 0 {
+        1
+    } else if hw_max < MCP_HTTP_WORKERS_TARGET {
+        hw_max
+    } else {
+        MCP_HTTP_WORKERS_TARGET
+    }
+    // Strictly reserve at least half of the worker pool for non-waiting RPCs (room_post, solve_submit, worktree_*).
+    let safe_max_waiters: u64 = if workers <= 1 { 0 } else { workers / 2 }
+    McpHttpWorker.cap_max_waiters(safe_max_waiters)
+    try {
+        .Ok(http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions {
+                max_in_flight: MCP_HTTP_MAX_IN_FLIGHT,
+                retry_after_secs: .Some(1),
+            },
+            workers,
+            max_response_bytes: 0,
+        })?)
+    } catch {
+        e => .Err("worker pool init failed: $e")
+    }
+}
+
+/// Runs the provided `http.App` + `http.HeadGate` + `McpHttpWorker` concurrently on `listener`
+/// using `http.WorkerPool` + `http.BoundServer` until `stop` becomes `true`, closing `listener`
+/// deterministically on exit.
+pub fn serve_mcp_http_concurrent_on_atomic(
+    move listener: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+    max_body: u64,
+    tick_ms: u64,
+    drain_ms: u64,
+) -> Result<(), str> needs {
+    http.App,
+    http.HeadGate,
+    McpHttpWorker,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let bound_port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            return .Err("local_port failed: $e")
+        }
+    }
+    let pool = match open_mcp_worker_pool() {
+        .Ok(p) => p
+        .Err(msg) => {
+            std.sys.Net.close_quiet(move listener)
+            return .Err(msg)
+        }
+    }
+    defer pool.release()
+
+    let srv_cfg = http.ServerConfig {
+        addr: http.LOOPBACK,
+        port: bound_port,
+        config: http.Config { max_body },
+        tick_ms: .Some(tick_ms),
+        drain_ms,
+    }
+    let (bound, handle) = http.BoundServer.from_listener(
+        move listener,
+        http.BoundAddr.Tcp { addr: http.LOOPBACK, port: bound_port },
+        move srv_cfg,
+    )
+    defer handle.release()
+
+    let pool_for_lane = pool.share()
+    defer pool_for_lane.release()
+
+    provide {
+        http.SseHub.None,
+        McpWorkerHandlerAdapter,
+    } {
+        scope {
+            let worker_task = fork {
+                let wp = pool.share()
+                defer wp.release()
+                http.WorkerPool.run(wp)
+            }
+            let run_res: Result<(), str> = provide {
+                http.Exchange.FromAppGated,
+                http.WorkerLane.FromPool(pool_for_lane),
+                http.PipeLane.None,
+                AtomicStopTicker(stop),
+            } {
+                try {
+                    http.BoundServer.run(move bound)?
+                    .Ok(())
+                } catch {
+                    std.sys.IoError { path, kind } => .Err("$path: $kind")
+                    e => .Err("$e")
+                }
+            }
+            McpHttpWorker.notify_shutdown()
+            pool.close()
+            std.tasks.Task.join_ok(move worker_task)
+            run_res
+        }
+    }
+}
+
+priv fn serve_mcp_http_concurrent_on_shared(
+    listener: std.os.Fd,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    max_body: u64,
+    tick_ms: u64,
+    drain_ms: u64,
+) -> Result<(), str> needs {
+    http.App,
+    http.HeadGate,
+    McpHttpWorker,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let pool = match open_mcp_worker_pool() {
+        .Ok(p) => p
+        .Err(msg) => return .Err(msg)
+    }
+    defer pool.release()
+
+    let pool_for_lane = pool.share()
+    defer pool_for_lane.release()
+
+    let opts = http.ServeOptions {
+        addr: http.LOOPBACK,
+        config: http.Config { max_body },
+        tick_ms: .Some(tick_ms),
+        drain_ms,
+    }
+
+    provide {
+        http.SseHub.None,
+        McpWorkerHandlerAdapter,
+    } {
+        scope {
+            let worker_task = fork {
+                let wp = pool.share()
+                defer wp.release()
+                http.WorkerPool.run(wp)
+            }
+            let run_res: Result<(), str> = provide {
+                http.Exchange.FromAppGated,
+                http.WorkerLane.FromPool(pool_for_lane),
+                http.PipeLane.None,
+                SharedStopTicker(stop),
+            } {
+                try {
+                    http.serve_exchange_on(listener, opts)?
+                    .Ok(())
+                } catch {
+                    std.sys.IoError { path, kind } => .Err("$path: $kind")
+                    e => .Err("$e")
+                }
+            }
+            McpHttpWorker.notify_shutdown()
+            pool.close()
+            std.tasks.Task.join_ok(move worker_task)
+            run_res
+        }
+    }
+}
+
 /// Binds strictly on `127.0.0.1:<port>` (including ephemeral port `0`), registers `SIGINT`/`SIGTERM`,
-/// and serves the provided `http.App` until graceful signal shutdown.
+/// and serves the provided `http.App` + `http.HeadGate` + `McpHttpWorker` concurrently over
+/// `http.WorkerPool` + `http.BoundServer` until graceful signal shutdown.
 pub fn serve_mcp_http_loopback(
     port: u16,
     has_auth: bool,
 ) -> u8 needs {
     http.App,
+    http.HeadGate,
+    McpHttpWorker,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Signals,
     std.sys.Stdio,
+    std.tasks.Tasks,
 } {
     let listener = try {
         http.listen(port)?
@@ -833,12 +1435,12 @@ pub fn serve_mcp_http_loopback(
             return 1
         }
     }
-    defer std.sys.Net.close_quiet(move listener)
 
     let bound_port = try {
         std.sys.Net.local_port(listener)?
     } catch {
         e => {
+            std.sys.Net.close_quiet(move listener)
             std.sys.Stdio.eprintln("mcp-http local_port failed: $e")
             return 1
         }
@@ -848,35 +1450,77 @@ pub fn serve_mcp_http_loopback(
         std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     } catch {
         e => {
+            std.sys.Net.close_quiet(move listener)
             std.sys.Stdio.eprintln("mcp-http signal watcher failed: $e")
             return 1
         }
     }
     defer { std.sys.Signals.close(move signals) ?? () }
 
+    let pool = match open_mcp_worker_pool() {
+        .Ok(p) => p
+        .Err(msg) => {
+            std.sys.Net.close_quiet(move listener)
+            std.sys.Stdio.eprintln(safe_cli_output("mcp-http $msg"))
+            return 1
+        }
+    }
+    defer pool.release()
+
     let auth_label = if has_auth { "bearer" } else { "local loopback" }
     std.sys.Stdio.eprintln("Blood AI Room v$MCP_SERVER_VERSION\n  Web UI: http://127.0.0.1:$bound_port/\n  MCP: http://127.0.0.1:$bound_port/mcp\n  Auth: $auth_label")
 
-    let serve_opts = http.ServeOptions {
+    let srv_cfg = http.ServerConfig {
         addr: http.LOOPBACK,
+        port: bound_port,
         config: http.Config { max_body: MAX_MCP_MESSAGE_BYTES },
+        tick_ms: .Some(50),
         drain_ms: 5_000,
     }
-    try {
-        http.serve_on_signals(
-            listener,
-            signals,
-            serve_opts,
-            |_ms: u64| -> http.TickAction { http.TickAction.Continue },
-        )?
-        0
-    } catch {
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln(safe_cli_output("mcp-http serve failed: $path: $kind"))
-            1
+    let (bound, handle) = http.BoundServer.from_listener(
+        move listener,
+        http.BoundAddr.Tcp { addr: http.LOOPBACK, port: bound_port },
+        move srv_cfg,
+    )
+    defer handle.release()
+
+    let pool_for_lane = pool.share()
+    defer pool_for_lane.release()
+
+    let run_res: Result<(), str> = provide {
+        http.SseHub.None,
+        McpWorkerHandlerAdapter,
+    } {
+        scope {
+            let worker_task = fork {
+                let wp = pool.share()
+                defer wp.release()
+                http.WorkerPool.run(wp)
+            }
+            let res: Result<(), str> = provide {
+                http.Exchange.FromAppGated,
+                http.WorkerLane.FromPool(pool_for_lane),
+                http.PipeLane.None,
+                HandleShutdownTicker(handle),
+            } {
+                try {
+                    http.BoundServer.run_on_signals(move bound, signals)?
+                    .Ok(())
+                } catch {
+                    std.sys.IoError { path, kind } => .Err("mcp-http serve failed: $path: $kind")
+                    e => .Err("mcp-http route error: $e")
+                }
+            }
+            McpHttpWorker.notify_shutdown()
+            pool.close()
+            std.tasks.Task.join_ok(move worker_task)
+            res
         }
-        e => {
-            std.sys.Stdio.eprintln(safe_cli_output("mcp-http route error: $e"))
+    }
+    match run_res {
+        .Ok(()) => 0
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(safe_cli_output(msg))
             1
         }
     }

@@ -40,6 +40,14 @@ priv fn serve_until_flag(
     }
 }
 
+priv fn serve_concurrent_until_flag(
+    listener: std.os.Fd,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    max_body: u64,
+) -> Result<(), str> needs { http.App, http.HeadGate, McpHttpWorker, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    serve_mcp_http_concurrent_on_shared(listener, stop, max_body, 5, 500)
+}
+
 test "HTTP-MCP loopback security fence: health, 401 auth, 403 Host/Origin, 413 body cap, 415 CT, broken JSON, multi-agent lease" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ai_room_http_sec_")?
@@ -135,7 +143,7 @@ test "HTTP-MCP loopback security fence: health, 401 auth, 403 Host/Origin, 413 b
                 let tl1 = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_rpc_req("11", "tools/list", "{}"), secret, sid1, "")?)?
                 assert tl1.status == 200
                 let tl1_val = mcp_test_result_val(jsonrpc.parse_response_bytes(tl1.bytes())?)?
-                assert tl1_val.get_view("tools") is .Some(ts) && ts.len() == 27
+                assert tl1_val.get_view("tools") is .Some(ts) && ts.len() == 29
 
                 let mk_card = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_legacy_tool_call("12", "solve_create", r#"{"card_id":"c-shared","goal":"Shared lease test","mode":"normal","scope":["src/budget.txt"]}"#), secret, sid1, "")?)?
                 assert mk_card.status == 200
@@ -263,7 +271,7 @@ test "HTTP-MCP real 127.0.0.1:0 TCP socket multi-agent test and clean RoomStore 
                                                     max_sessions: MAX_HTTP_SESSIONS,
                                                 }
                                                 ok = provide { McpHttpApp(move state, cfg) } {
-                                                    serve_until_flag(listener, srv_stop, MAX_MCP_MESSAGE_BYTES).is_ok()
+                                                    serve_concurrent_until_flag(listener, srv_stop, MAX_MCP_MESSAGE_BYTES).is_ok()
                                                 }
                                             }
                                             .Err(_) => { let _ = port_ch.try_send(0u16) }
@@ -612,7 +620,7 @@ test "mcp-proxy forwards 2025-11-25 initialize, Mcp-Session-Id, 202 notification
                                                     max_sessions: MAX_HTTP_SESSIONS,
                                                 }
                                                 ok = provide { McpHttpApp(move state, cfg) } {
-                                                    serve_until_flag(listener, srv_stop, MAX_MCP_MESSAGE_BYTES).is_ok()
+                                                    serve_concurrent_until_flag(listener, srv_stop, MAX_MCP_MESSAGE_BYTES).is_ok()
                                                 }
                                             }
                                             .Err(_) => { let _ = port_ch.try_send(0u16) }
@@ -783,7 +791,7 @@ test "mcp-call real 127.0.0.1:0 test: Bearer room_post + room_messages, 401 refu
                                                     max_sessions: MAX_HTTP_SESSIONS,
                                                 }
                                                 ok = provide { McpHttpApp(move state, cfg) } {
-                                                    serve_until_flag(listener, srv_stop, MAX_MCP_MESSAGE_BYTES).is_ok()
+                                                    serve_concurrent_until_flag(listener, srv_stop, MAX_MCP_MESSAGE_BYTES).is_ok()
                                                 }
                                             }
                                             .Err(_) => { let _ = port_ch.try_send(0u16) }
@@ -1268,5 +1276,348 @@ test "HTTP-MCP 3-phase worktree dispatch unlocks Mutex<McpHttpState> during subp
             assert cl.status == 200
             assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(cl.bytes())?)?)
         }
+    }
+}
+
+priv struct TcpWaitResult {
+    pub status: u16
+    pub sid: Option<str>
+    pub body: Vec<u8>
+    pub err: str
+}
+
+priv fn run_tcp_room_wait_call(mcp_url: str, body: str, sid: str) -> TcpWaitResult needs { http.Client } {
+    let req = match try http_test_post_mcp(mcp_url, body, "", sid, "") {
+        .Ok(r) => r
+        .Err(e) => return TcpWaitResult { status: 0, sid: .None, body: [], err: "build req: $e" }
+    }
+    match try http.Client.execute(req) {
+        .Ok(resp) => {
+            let bs: Vec<u8> = Vec.with_capacity(resp.bytes().len())
+            bs.push_bytes(resp.bytes())
+            TcpWaitResult { status: resp.status, sid: resp.header("mcp-session-id"), body: move bs, err: "" }
+        }
+        .Err(e) => TcpWaitResult { status: 0, sid: .None, body: [], err: "exec: $e" }
+    }
+}
+
+priv fn assert_resource_limit_wait_result(res: TcpWaitResult, label: str) -> Result<(), str> {
+    if !res.err.is_empty() || res.status != 200 {
+        return .Err("$label expected 200 ResourceLimit, got status=${res.status} err=${res.err}")
+    }
+    let rpc = try { jsonrpc.parse_response_bytes(res.body.view_of())? } catch { e => return .Err("$label parse: $e") }
+    let val = try { mcp_test_result_val(rpc)? } catch { e => return .Err("$label val: $e") }
+    if !mcp_test_is_tool_error(val) || !mcp_test_first_text(val).contains("ResourceLimit") {
+        return .Err("$label expected ResourceLimit, got: ${mcp_test_first_text(val)}")
+    }
+    .Ok(())
+}
+
+priv fn run_wait1_peer_steps(base_url: str, mcp_url: str) -> Result<(), str> needs { http.Client, std.sys.Clock } {
+    // Reactor MUST remain responsive while room_wait is parked on WorkerPool!
+    let h_t = std.time.Timer.start()
+    let h = try { http.Client.execute(http.ClientRequest.get("$base_url/health"))? } catch { e => return .Err("health: $e") }
+    if h.status != 200 || h_t.elapsed_ms() >= 500 {
+        return .Err("health blocked or failed: status=${h.status} ms=${h_t.elapsed_ms()}")
+    }
+    let ov_t = std.time.Timer.start()
+    let ov = try { http.Client.execute(http.ClientRequest.get("$base_url/api/overview"))? } catch { e => return .Err("overview: $e") }
+    if ov.status != 200 || ov_t.elapsed_ms() >= 500 {
+        return .Err("overview blocked or failed: status=${ov.status} ms=${ov_t.elapsed_ms()}")
+    }
+
+    // Peer room_post MUST NOT be starved when max_waiters is saturated, and MUST wake room_wait early!
+    let post_req = try {
+        http_test_post_mcp(mcp_url, mcp_test_modern_tool_call("2", "room_post", r#"{"author":"claude","body":"Wake up @cursor over TCP"}"#), "", "", "")?
+    } catch { e => return .Err("post req: $e") }
+    let pr = try { http.Client.execute(post_req)? } catch { e => return .Err("post exec: $e") }
+    if pr.status != 200 { return .Err("post status ${pr.status}") }
+    .Ok(())
+}
+
+priv fn run_wait2_peer_steps(mcp_url: str) -> Result<(), str> needs { http.Client } {
+    let sub_req = try { http_test_post_mcp(mcp_url, mcp_test_modern_tool_call("13", "solve_submit", r#"{"card_id":"wait-status-card","author":"claude","summary":"Ready over TCP"}"#), "", "", "")? } catch { e => return .Err("sub req: $e") }
+    let sr = try { http.Client.execute(sub_req)? } catch { e => return .Err("sub exec: $e") }
+    if sr.status != 200 { return .Err("sub status ${sr.status}") }
+    .Ok(())
+}
+
+priv fn run_wait3_peer_steps(mcp_url: str, sid: str) -> Result<(), str> needs { http.Client } {
+    let del_req = try { http.ClientRequest.delete(mcp_url).with_header("Mcp-Session-Id", sid)? } catch { e => return .Err("del req: $e") }
+    let del_resp = try { http.Client.execute(del_req)? } catch { e => return .Err("del exec: $e") }
+    if del_resp.status != 204 { return .Err("del status ${del_resp.status}") }
+    .Ok(())
+}
+
+priv fn run_concurrent_tcp_room_wait_suite(port: u16) -> Result<(), str> needs {
+    http.Client,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let base_url = "http://127.0.0.1:$port"
+    let mcp_url = "$base_url/mcp"
+
+    // Scenario 1 & 4: Symmetric 2-waiter barrier over real TCP with max_waiters=1:
+    //   1st to return MUST be ResourceLimit (proving the other waiter is actively parked in WorkerPool!),
+    //   then /health (< 500ms), /api/overview (< 500ms), and room_post execute unblocked and wake survivor < 1500ms!
+    let wait_msg_a = mcp_test_modern_tool_call("1", "room_wait", r#"{"after_message_id":0,"only_for_agent":"cursor","timeout_ms":3000}"#)
+    let wait_msg_b = mcp_test_modern_tool_call("101", "room_wait", r#"{"after_message_id":0,"only_for_agent":"cursor","timeout_ms":3000}"#)
+    let done_ch1 = std.sync.Channel.new<TcpWaitResult>(2)
+    defer std.sync.Channel.release<TcpWaitResult>(move done_ch1)
+    let (w1_first, w1_res, w1_ms, p1_res) = scope {
+        let t0 = std.time.Timer.start()
+        let wa = fork {
+            let r = run_tcp_room_wait_call(mcp_url, wait_msg_a, "")
+            let _ = done_ch1.try_send(move r)
+        }
+        let wb = fork {
+            let r = run_tcp_room_wait_call(mcp_url, wait_msg_b, "")
+            let _ = done_ch1.try_send(move r)
+        }
+        let first_r = match try done_ch1.recv() {
+            .Ok(r) => r
+            .Err(_) => TcpWaitResult { status: 0, sid: .None, body: [], err: "done_ch1 recv1 closed" }
+        }
+        let peer_res: Result<(), str> = match assert_resource_limit_wait_result(first_r, "wait1-limit") {
+            .Ok(()) => run_wait1_peer_steps(base_url, mcp_url)
+            .Err(msg) => .Err(msg)
+        }
+        let second_r = if peer_res is .Err(_) {
+            std.tasks.Task.cancel(move wa)
+            std.tasks.Task.cancel(move wb)
+            TcpWaitResult { status: 0, sid: .None, body: [], err: "cancelled" }
+        } else {
+            let r2 = match try done_ch1.recv() {
+                .Ok(r) => r
+                .Err(_) => TcpWaitResult { status: 0, sid: .None, body: [], err: "done_ch1 recv2 closed" }
+            }
+            std.tasks.Task.join_ok(move wa)
+            std.tasks.Task.join_ok(move wb)
+            r2
+        }
+        (first_r, second_r, t0.elapsed_ms(), peer_res)
+    }
+    assert_resource_limit_wait_result(w1_first, "wait1-limit")?
+    p1_res?
+    if !w1_res.err.is_empty() || w1_res.status != 200 {
+        return .Err("wait1 failed: status=${w1_res.status} err=${w1_res.err}")
+    }
+    if w1_ms >= 1_500 {
+        return .Err("wait1 did not wake early: ${w1_ms}ms")
+    }
+    let w1_val = try { mcp_test_result_val(jsonrpc.parse_response_bytes(w1_res.body.view_of())?)? } catch { e => return .Err("w1 parse: $e") }
+    if mcp_test_is_tool_error(w1_val) { return .Err("w1 tool error: ${mcp_test_first_text(w1_val)}") }
+    let .Some(w1_sc) = w1_val.get_view("structuredContent") else { return .Err("w1 missing structuredContent") }
+    if !(w1_sc.get_view("woken") is .Some(wk1) && wk1.as_bool() == .Some(true)) { return .Err("w1 not woken") }
+    if !(w1_sc.get_view("reason") is .Some(rs1) && rs1.as_str() == .Some("message")) { return .Err("w1 bad reason") }
+    if !(w1_sc.get_view("messages") is .Some(ms1) && ms1.len() == 1) { return .Err("w1 bad messages len") }
+
+    // Scenario 2: Stateful 2025-11-25 session room_wait(wait_for_statuses: ["submitted"]) woken early over real TCP by solve_submit!
+    let init_req = try { http_test_post_mcp(mcp_url, mcp_test_init_msg("10", "2025-11-25"), "", "", "")? } catch { e => return .Err("init req: $e") }
+    let init_resp = try { http.Client.execute(init_req)? } catch { e => return .Err("init exec: $e") }
+    if init_resp.status != 200 { return .Err("init status ${init_resp.status}") }
+    let .Some(sid) = init_resp.header("mcp-session-id") else { return .Err("missing sid") }
+
+    let note_req = try { http_test_post_mcp(mcp_url, mcp_test_initialized_note(), "", sid, "")? } catch { e => return .Err("note req: $e") }
+    let note_resp = try { http.Client.execute(note_req)? } catch { e => return .Err("note exec: $e") }
+    if note_resp.status != 202 { return .Err("note status ${note_resp.status}") }
+
+    let mk_req = try { http_test_post_mcp(mcp_url, mcp_test_modern_tool_call("11", "solve_create", r#"{"card_id":"wait-status-card","goal":"TCP status wake","mode":"normal","scope":["src/budget.txt"]}"#), "", "", "")? } catch { e => return .Err("mk req: $e") }
+    let mk_resp = try { http.Client.execute(mk_req)? } catch { e => return .Err("mk exec: $e") }
+    if mk_resp.status != 200 { return .Err("mk status ${mk_resp.status}") }
+
+    let wait_st_a = mcp_test_legacy_tool_call("12", "room_wait", r#"{"card_id":"wait-status-card","wait_for_statuses":["submitted"],"timeout_ms":3000}"#)
+    let wait_st_b = mcp_test_legacy_tool_call("112", "room_wait", r#"{"card_id":"wait-status-card","wait_for_statuses":["submitted"],"timeout_ms":3000}"#)
+    let done_ch2 = std.sync.Channel.new<TcpWaitResult>(2)
+    defer std.sync.Channel.release<TcpWaitResult>(move done_ch2)
+    let (w2_res, w2_ms, p2_res) = scope {
+        let t1 = std.time.Timer.start()
+        let w2a = fork {
+            let r = run_tcp_room_wait_call(mcp_url, wait_st_a, sid)
+            let _ = done_ch2.try_send(move r)
+        }
+        let w2b = fork {
+            let r = run_tcp_room_wait_call(mcp_url, wait_st_b, sid)
+            let _ = done_ch2.try_send(move r)
+        }
+        let first_r2 = match try done_ch2.recv() {
+            .Ok(r) => r
+            .Err(_) => TcpWaitResult { status: 0, sid: .None, body: [], err: "done_ch2 recv1 closed" }
+        }
+        let peer_res2: Result<(), str> = match assert_resource_limit_wait_result(first_r2, "wait2-limit") {
+            .Ok(()) => run_wait2_peer_steps(mcp_url)
+            .Err(msg) => .Err(msg)
+        }
+        let wr2 = if peer_res2 is .Err(_) {
+            std.tasks.Task.cancel(move w2a)
+            std.tasks.Task.cancel(move w2b)
+            TcpWaitResult { status: 0, sid: .None, body: [], err: "cancelled" }
+        } else {
+            let r2 = match try done_ch2.recv() {
+                .Ok(r) => r
+                .Err(_) => TcpWaitResult { status: 0, sid: .None, body: [], err: "done_ch2 recv2 closed" }
+            }
+            std.tasks.Task.join_ok(move w2a)
+            std.tasks.Task.join_ok(move w2b)
+            r2
+        }
+        (wr2, t1.elapsed_ms(), peer_res2)
+    }
+    p2_res?
+    if !w2_res.err.is_empty() || w2_res.status != 200 {
+        return .Err("wait2 failed: status=${w2_res.status} err=${w2_res.err}")
+    }
+    if w2_res.sid != .Some(sid.clone()) { return .Err("wait2 lost Mcp-Session-Id") }
+    if w2_ms >= 1_500 { return .Err("wait2 did not wake early: ${w2_ms}ms") }
+    let w2_val = try { mcp_test_result_val(jsonrpc.parse_response_bytes(w2_res.body.view_of())?)? } catch { e => return .Err("w2 parse: $e") }
+    if mcp_test_is_tool_error(w2_val) { return .Err("w2 tool error: ${mcp_test_first_text(w2_val)}") }
+    let .Some(w2_sc) = w2_val.get_view("structuredContent") else { return .Err("w2 missing structuredContent") }
+    if !(w2_sc.get_view("woken") is .Some(wk2) && wk2.as_bool() == .Some(true)) { return .Err("w2 not woken") }
+    if !(w2_sc.get_view("reason") is .Some(rs2) && rs2.as_str() == .Some("card_status")) { return .Err("w2 bad reason") }
+    if !(w2_sc.get_view("card_status") is .Some(cs2) && cs2.as_str() == .Some("submitted")) { return .Err("w2 bad card_status") }
+
+    // Scenario 3: Real TCP DELETE /mcp during an active stateful room_wait -> 204 for DELETE and 404 (< 1500ms) for waiter!
+    let wait_del_a = mcp_test_legacy_tool_call("14", "room_wait", r#"{"card_id":"wait-status-card","wait_for_statuses":["accepted"],"timeout_ms":3000}"#)
+    let wait_del_b = mcp_test_legacy_tool_call("114", "room_wait", r#"{"card_id":"wait-status-card","wait_for_statuses":["accepted"],"timeout_ms":3000}"#)
+    let done_ch3 = std.sync.Channel.new<TcpWaitResult>(2)
+    defer std.sync.Channel.release<TcpWaitResult>(move done_ch3)
+    let (w3_res, w3_ms, p3_res) = scope {
+        let t2 = std.time.Timer.start()
+        let w3a = fork {
+            let r = run_tcp_room_wait_call(mcp_url, wait_del_a, sid)
+            let _ = done_ch3.try_send(move r)
+        }
+        let w3b = fork {
+            let r = run_tcp_room_wait_call(mcp_url, wait_del_b, sid)
+            let _ = done_ch3.try_send(move r)
+        }
+        let first_r3 = match try done_ch3.recv() {
+            .Ok(r) => r
+            .Err(_) => TcpWaitResult { status: 0, sid: .None, body: [], err: "done_ch3 recv1 closed" }
+        }
+        let peer_res3: Result<(), str> = match assert_resource_limit_wait_result(first_r3, "wait3-limit") {
+            .Ok(()) => run_wait3_peer_steps(mcp_url, sid)
+            .Err(msg) => .Err(msg)
+        }
+        let wr3 = if peer_res3 is .Err(_) {
+            std.tasks.Task.cancel(move w3a)
+            std.tasks.Task.cancel(move w3b)
+            TcpWaitResult { status: 0, sid: .None, body: [], err: "cancelled" }
+        } else {
+            let r2 = match try done_ch3.recv() {
+                .Ok(r) => r
+                .Err(_) => TcpWaitResult { status: 0, sid: .None, body: [], err: "done_ch3 recv2 closed" }
+            }
+            std.tasks.Task.join_ok(move w3a)
+            std.tasks.Task.join_ok(move w3b)
+            r2
+        }
+        (wr3, t2.elapsed_ms(), peer_res3)
+    }
+    p3_res?
+    if !w3_res.err.is_empty() || w3_res.status != 404 {
+        return .Err("expected 404 after DELETE /mcp during room_wait, got status=${w3_res.status} err=${w3_res.err}")
+    }
+    if w3_ms >= 1_500 {
+        return .Err("wait3 did not abort promptly on DELETE /mcp: ${w3_ms}ms")
+    }
+
+    // Scenario 5: Short timeout (80ms) over real TCP returns 200 with woken: false, reason: "timeout"
+    let to_req = try {
+        http_test_post_mcp(mcp_url, mcp_test_modern_tool_call("15", "room_wait", r#"{"after_message_id":999,"only_for_agent":"nobody","timeout_ms":80}"#), "", "", "")?
+    } catch { e => return .Err("to req: $e") }
+    let to_resp = try { http.Client.execute(to_req)? } catch { e => return .Err("to exec: $e") }
+    if to_resp.status != 200 { return .Err("to status ${to_resp.status}") }
+    let to_val = try { mcp_test_result_val(jsonrpc.parse_response_bytes(to_resp.bytes())?)? } catch { e => return .Err("to parse: $e") }
+    if mcp_test_is_tool_error(to_val) { return .Err("to tool error: ${mcp_test_first_text(to_val)}") }
+    let .Some(to_sc) = to_val.get_view("structuredContent") else { return .Err("to missing structuredContent") }
+    if !(to_sc.get_view("woken") is .Some(wt) && wt.as_bool() == .Some(false)) { return .Err("to expected woken:false") }
+    if !(to_sc.get_view("reason") is .Some(rt) && rt.as_str() == .Some("timeout")) { return .Err("to expected reason:timeout") }
+
+    .Ok(())
+}
+
+test "HTTP-MCP concurrent WorkerPool room_wait over real 127.0.0.1:0 TCP: non-blocking health/overview, early message/status wake, DELETE 404, ResourceLimit, and clean close" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_http_wait_tcp_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_dir = create_sample_fixture_repo(tmp.path())?
+        let db_path = std.path.join(tmp.path(), "http_wait_tcp.db")
+
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic<bool>(move stop)
+        let port_ch = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release<u16>(move port_ch)
+        let cfg_ch = std.sync.Channel.new<(str, str)>(1)
+        defer std.sync.Channel.release<(str, str)>(move cfg_ch)
+        assert cfg_ch.try_send((db_path.clone(), repo_dir.clone())) is .Ok(())
+
+        let (suite_res, srv_ok) = scope {
+            let srv = fork {
+                let srv_stop = stop.share()
+                defer std.sync.Shared.release_atomic<bool>(move srv_stop)
+                let ok = false
+                match cfg_ch.try_recv() {
+                    .Ok((srv_db, srv_repo)) => {
+                        match try http.listen(0) {
+                            .Ok(listener) => {
+                                defer std.sys.Net.close_quiet(move listener)
+                                match try std.sys.Net.local_port(listener) {
+                                    .Ok(bound_port) => {
+                                        match try open_mcp_http_state(srv_db, srv_repo) {
+                                            .Ok(state) => {
+                                                let _ = port_ch.try_send(bound_port)
+                                                let cfg = McpHttpConfig {
+                                                    bearer_token: .None,
+                                                    max_body_bytes: MAX_MCP_MESSAGE_BYTES,
+                                                    max_sessions: MAX_HTTP_SESSIONS,
+                                                    max_waiters: 1,
+                                                }
+                                                ok = provide { McpHttpApp(move state, cfg) } {
+                                                    serve_concurrent_until_flag(listener, srv_stop, MAX_MCP_MESSAGE_BYTES).is_ok()
+                                                }
+                                            }
+                                            .Err(_) => { let _ = port_ch.try_send(0u16) }
+                                        }
+                                    }
+                                    .Err(_) => { let _ = port_ch.try_send(0u16) }
+                                }
+                            }
+                            .Err(_) => { let _ = port_ch.try_send(0u16) }
+                        }
+                    }
+                    .Err(_) => { let _ = port_ch.try_send(0u16) }
+                }
+                ok
+            }
+
+            let port = (try port_ch.recv()).ok() ?? 0u16
+            let cres: Result<(), str> = if port == 0 {
+                .Err("server failed to bind ephemeral port")
+            } else {
+                run_concurrent_tcp_room_wait_suite(port)
+            }
+
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |a: std.sync.Atomic<bool>| {
+                a.store(true, std.sync.Ordering.Release)
+            })
+            let ok = srv.join_ok()
+            (cres, ok)
+        }
+        if suite_res is .Err(msg) {
+            std.sys.Stdio.eprintln("SUITE_ERR: $msg")
+        }
+        assert suite_res is .Ok(())
+        assert srv_ok
+
+        // Verify Windows LockFileEx released cleanly by immediately reopening RoomStore
+        let store = RoomStore.open(db_path)?
+        defer RoomStore.close(move store)
+        assert store.get_card("wait-status-card")? is .Some(_)
     }
 }

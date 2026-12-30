@@ -31,6 +31,7 @@ pub struct CardWorktreeUi {
     pub worktree_path: str
     pub base_commit_oid: str
     pub status: str
+    pub missing: bool = false
 }
 
 pub struct CardTestRunUi {
@@ -154,12 +155,20 @@ pub fn load_room_ui(mut store: RoomStore) -> RoomUiSnapshot needs { std.sys.Fs, 
                 }
             }
             let worktree: Option<CardWorktreeUi> = match get_card_worktree(mut store, card.id)? {
-                .Some(wt) => .Some(CardWorktreeUi {
-                    branch: wt.branch,
-                    worktree_path: wt.worktree_path,
-                    base_commit_oid: wt.base_commit_oid,
-                    status: wt.status,
-                })
+                .Some(wt) => {
+                    let missing = if wt.status == "active" {
+                        !((try std.sys.Fs.exists(wt.worktree_path)) is .Ok(true))
+                    } else {
+                        false
+                    }
+                    .Some(CardWorktreeUi {
+                        branch: wt.branch,
+                        worktree_path: wt.worktree_path,
+                        base_commit_oid: wt.base_commit_oid,
+                        status: wt.status,
+                        missing,
+                    })
+                }
                 .None => .None
             }
             let latest_test_run: Option<CardTestRunUi> = match get_latest_card_test_run(mut store, card.id)? {
@@ -248,7 +257,7 @@ priv fn author_ink(th: tui.Theme, author: str) -> tui.InkPen {
 priv fn toast_kind_for(msg: str) -> tui.kit.ToastKind {
     if msg.contains("failed") || msg.contains("Stale") || msg.contains("cannot")
         || msg.contains("must be") || msg.contains("Cannot") || msg.contains("No HEAD")
-        || msg.contains("Invalid")
+        || msg.contains("Invalid") || msg.contains("missing") || msg.contains("unavailable")
     {
         return .Danger
     }
@@ -858,12 +867,14 @@ priv fn draw_card_detail(
         used += 1
     }
     if item.worktree is .Some(wt) && used < body_limit {
-        let wt_pen = if wt.status == "active" { th.ok } else if wt.status == "merged" { th.link } else { th.quiet }
+        let is_missing = wt.status == "active" && wt.missing
+        let wt_pen = if is_missing { th.danger } else if wt.status == "active" { th.ok } else if wt.status == "merged" { th.link } else { th.quiet }
+        let wt_badge = if is_missing { "missing" } else { wt.status.clone() }
         v.rich(.{ width: .Fill }) { mut v =>
             v.span("Worktree: ", tui.Style { foreground: th.quiet.foreground })
             v.span(sanitize_terminal_label(wt.branch), tui.Style { foreground: th.link.foreground, bold: true })
             v.span(" [", tui.Style { foreground: th.faint.foreground })
-            v.span(sanitize_terminal_label(wt.status), tui.Style { foreground: wt_pen.foreground, attributes: wt_pen.attributes, bold: true })
+            v.span(sanitize_terminal_label(wt_badge), tui.Style { foreground: wt_pen.foreground, attributes: wt_pen.attributes, bold: true })
             v.span("]", tui.Style { foreground: th.faint.foreground })
         }
         used += 1
@@ -1042,14 +1053,30 @@ priv fn draw_card_detail(
 priv fn load_commit_diff_into(mut s: OrchestratorState) needs { std.sys.Fs } {
     s.diff_text = "Select a /solve card with a valid base commit to view its diff."
     if s.snapshot.cards.get_view(s.selected) is .Some(item) {
-        let head_rev = if item.worktree is .Some(wt) && wt.status == "active" && !wt.branch.is_empty() {
-            wt.branch.clone()
+        let target_repo = s.repo_path.clone()
+        let head_rev = if item.worktree is .Some(wt) && wt.status == "active" {
+            match try std.sys.Fs.exists(wt.worktree_path) {
+                .Ok(true) => {
+                    target_repo = wt.worktree_path.clone()
+                    if !wt.branch.is_empty() { wt.branch.clone() } else { "HEAD" }
+                }
+                .Ok(false) => {
+                    s.diff_text = "WorktreeMissing: active worktree '${sanitize_terminal_label(wt.branch)}' is missing on disk (${sanitize_terminal_label(wt.worktree_path)}); run worktree_cleanup to recover."
+                    s.toast = "Active worktree missing on disk"
+                    return
+                }
+                .Err(_) => {
+                    s.diff_text = "WorktreeMissing: failed to inspect active worktree '${sanitize_terminal_label(wt.branch)}'; run worktree_cleanup to recover."
+                    s.toast = "Active worktree unavailable"
+                    return
+                }
+            }
         } else if item.revision is .Some(rev) && !rev.commit_oid.is_empty() {
             rev.commit_oid.clone()
         } else {
             s.screen.commit_oid.clone()
         }
-        let result = try diff_commits(s.repo_path, item.card.base_commit_oid, head_rev)
+        let result = try diff_commits(target_repo, item.card.base_commit_oid, head_rev)
         s.diff_text = match result {
             .Ok(diff) => format_commit_diff(diff)
             .Err(_) => "Diff unavailable for this base commit."
@@ -1062,9 +1089,21 @@ priv fn load_working_diff_into(mut s: OrchestratorState) needs { std.sys.Fs } {
     let wt_header = ""
     if s.snapshot.cards.get_view(s.selected) is .Some(item) {
         if item.worktree is .Some(wt) && wt.status == "active" {
-            if (try std.sys.Fs.exists(wt.worktree_path)) is .Ok(true) {
-                target_path = wt.worktree_path.clone()
-                wt_header = "# Worktree: ${sanitize_terminal_label(wt.branch)}\n"
+            match try std.sys.Fs.exists(wt.worktree_path) {
+                .Ok(true) => {
+                    target_path = wt.worktree_path.clone()
+                    wt_header = "# Worktree: ${sanitize_terminal_label(wt.branch)}\n"
+                }
+                .Ok(false) => {
+                    s.working_diff_text = "WorktreeMissing: active worktree '${sanitize_terminal_label(wt.branch)}' is missing on disk (${sanitize_terminal_label(wt.worktree_path)}); run worktree_cleanup to recover."
+                    s.toast = "Active worktree missing on disk"
+                    return
+                }
+                .Err(_) => {
+                    s.working_diff_text = "WorktreeMissing: failed to inspect active worktree '${sanitize_terminal_label(wt.branch)}'; run worktree_cleanup to recover."
+                    s.toast = "Active worktree unavailable"
+                    return
+                }
             }
         }
     }
@@ -2679,19 +2718,15 @@ pub fn serve_live_mcp_on(
     move listener: std.os.Fd,
     stop: std.sync.Atomic<bool>,
 ) -> u8 needs {
-    http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio,
+    http.App, http.HeadGate, McpHttpWorker, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks,
 } {
-    defer std.sys.Net.close_quiet(move listener)
-    let opts = http.ServeOptions {
-        addr: http.LOOPBACK,
-        config: http.Config { max_body: MAX_MCP_MESSAGE_BYTES },
-        tick_ms: .Some(100),
-        drain_ms: 5_000,
+    match serve_mcp_http_concurrent_on_atomic(move listener, stop, MAX_MCP_MESSAGE_BYTES, 50, 5_000) {
+        .Ok(()) => 0
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(safe_cli_output("hub-tui serve failed: $msg"))
+            1
+        }
     }
-    let served: Option<()> = try http.serve_on(listener, opts, |_ms: u64| -> http.TickAction {
-        if std.sync.Atomic.load(stop, .Acquire) { http.TickAction.Stop } else { http.TickAction.Continue }
-    })
-    match served { .Some(_) => 0, .None => { std.sys.Stdio.eprintln("hub-tui serve failed"); 1 } }
 }
 
 pub fn run_hub_tui(

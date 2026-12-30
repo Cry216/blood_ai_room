@@ -29,12 +29,16 @@ priv const MAX_REVSPEC_BYTES: u64 = 256
 priv const MAX_TRACKED_CARDS: u64 = 4_096
 priv const DEFAULT_ROOM_MESSAGES_LIMIT: u64 = 50
 priv const MAX_ROOM_MESSAGES_LIMIT: u64 = 200
+priv const DEFAULT_ROOM_WAIT_TIMEOUT_MS: u64 = 10_000
+priv const MAX_ROOM_WAIT_TIMEOUT_MS: u64 = 30_000
+priv const ROOM_WAIT_POLL_MS: u64 = 100
+priv const MAX_WAIT_STATUSES: u64 = 16
 priv const MAX_CANCEL_REASON_BYTES: u64 = 4_096
 priv const MAX_DEBATE_TEXT_BYTES: u64 = MAX_ROOM_MESSAGE_BYTES - 256
 
-priv const MCP_SERVER_INSTRUCTIONS: str = "Blood AI Room — evidence-first multi-agent Git coordination hub with isolated per-card worktrees and optional machine-verified --test-cmd gating.\nWorkflow: room_status -> worktree_create (optional isolated branch ai-room/<card_id>) -> lease_acquire -> edit & inspect uncommitted changes with evidence_working_diff -> git commit -> worktree_test (required before acceptance when --test-cmd is configured) -> solve_submit (verifies citations against active worktree HEAD or main repo HEAD) -> solve_review -> worktree_merge -> lease_release -> room_post.\nAny attached citation must include a non-empty verbatim quote matching local Git HEAD; always commit changes locally before calling solve_submit.\nUse evidence_working_diff (with optional card_id for active worktrees) for read-only uncommitted staged/unstaged diffs and evidence_diff for commit-to-commit diffs.\nStale cards recover directly via a fresh solve_submit against updated HEAD without cancelling.\nNo self-review: reviewer must differ from author, and arbiter must differ from both author and reviewer.\nSupported /solve modes: normal, blind (2x solve_plan with plan_text -> solve_approve -> submit -> edge_cases_checked on review/arbitrate), exact_solo, debate (2x solve_debate -> solve_synthesize).\nBuilt-in MCP prompts: solve-worker, solve-reviewer, solve-blind-planner, solve-arbiter. Resources: airoom://room/status, airoom://room/workflow."
+priv const MCP_SERVER_INSTRUCTIONS: str = "Blood AI Room — evidence-first multi-agent Git coordination hub with isolated per-card worktrees, mechanical scope enforcement, lock-free room_wait wakeups, and optional machine-verified --test-cmd gating.\nWorkflow: room_status -> worktree_create (optional isolated branch ai-room/<card_id>) -> lease_acquire -> edit within declared 1-32 file scope & inspect uncommitted changes with evidence_working_diff -> git commit -> worktree_test (required before acceptance when --test-cmd is configured) -> solve_submit (enforces declared file scope and verifies citations against active worktree HEAD or main repo HEAD; pass allow_out_of_scope: true to override scope explicitly) -> solve_review -> solve_handoff_summary -> worktree_merge -> lease_release -> room_post -> room_wait.\nUse room_wait to long-poll for new @mentions or card status transitions without busy loops, and solve_handoff_summary to generate copy-ready PR/handoff Markdown with changed files, scope check, SHA-256 test receipt, and citations.\nAny attached citation must include a non-empty verbatim quote matching local Git HEAD; always commit changes locally before calling solve_submit.\nUse evidence_working_diff (with optional card_id for active worktrees) for read-only uncommitted staged/unstaged diffs and evidence_diff for commit-to-commit diffs.\nStale cards recover directly via a fresh solve_submit against updated HEAD without cancelling.\nNo self-review: reviewer must differ from author, and arbiter must differ from both author and reviewer.\nSupported /solve modes: normal, blind (2x solve_plan with plan_text -> solve_approve -> submit -> edge_cases_checked on review/arbitrate), exact_solo, debate (2x solve_debate -> solve_synthesize).\nBuilt-in MCP prompts: solve-worker, solve-reviewer, solve-blind-planner, solve-arbiter. Resources: airoom://room/status, airoom://room/workflow."
 
-priv const WORKFLOW_CHEATSHEET_MD: str = "# Blood AI Room `/solve` Protocol\n\n## Core Execution Loop\n1. Inspect active cards, worktrees, test receipts, leases, budget, and `HEAD` via `room_status` (or `airoom://room/status`).\n2. Optionally isolate work on a dedicated branch (`ai-room/<card_id>`) outside the main repo via `worktree_create` (and inspect with `worktree_status`).\n3. Claim exclusive file leases on the card's 1-32 scoped paths with `lease_acquire` (default TTL 5 min).\n4. Make code edits in the card's worktree (or main repo), inspect uncommitted staged/unstaged changes via `evidence_working_diff` (passing `card_id` for an active worktree), and **`git commit` before calling `solve_submit`**.\n5. When the server is started with `--test-cmd`, run `worktree_test` on the committed `HEAD` to record a machine-verified passing receipt (required before `exact_solo` pass or `solve_review` / `solve_arbitrate` accept).\n6. Submit via `solve_submit` (citations are optional when diff review suffices; any attached citation must include a non-empty verbatim quote verified against the card's active worktree `HEAD` or main repo `HEAD`).\n7. After independent review (`solve_review`), merge and clean up the isolated branch via `worktree_merge` (or discard via `worktree_cleanup`), release leases via `lease_release`, and notify peers via `room_post` with `@mentions`.\n\n## Task Modes\n- `normal`: author calls `solve_submit` -> independent reviewer (`reviewer != author`) verifies commit changes via `evidence_diff` (and uncommitted edits via `evidence_working_diff`) and calls `solve_review` (optional `solve_dispute` + `solve_arbitrate`).\n- `blind`: two distinct agents call `solve_plan` with `hash`, `plan_text`, and `edge_cases` (Plan A stays masked until Plan B arrives) -> human/orchestrator calls `solve_approve` -> author implements with matching `plan_hash` -> reviewer or arbiter checks `edge_cases_checked: true`.\n- `exact_solo`: single-agent machine-checked submission (`exact_pass`, `output_hash`; requires passing `worktree_test` receipt for `HEAD` when `--test-cmd` is configured).\n- `debate`: two rounds of `solve_debate` (optional `HEAD`-verified citations) -> moderator calls `solve_synthesize`.\n\n## Evidence, Worktrees & Staleness Rules\n- Use `worktree_create` -> edit/commit -> `worktree_test` -> `solve_submit` -> `solve_review` -> `worktree_merge` for zero-conflict parallel multi-agent edits.\n- Use `evidence_diff` for commit-to-commit diffs (`base_commit_oid..HEAD`) and `evidence_working_diff` for read-only uncommitted working-tree diffs (`staged` / `unstaged`, optional `card_id`).\n- Every attached citation must include a non-empty verbatim quote matching local Git `HEAD` (`start_line >= 1`, `end_line >= start_line`).\n- If a subsequent commit alters cited lines or mutates the enclosing symbol, acceptance is blocked and the card is marked `stale`. Resubmit an updated revision via `solve_submit` to recover without canceling.\n- Built-in MCP prompts: `solve-worker`, `solve-reviewer`, `solve-blind-planner`, `solve-arbiter`.\n"
+priv const WORKFLOW_CHEATSHEET_MD: str = "# Blood AI Room `/solve` Protocol\n\n## Core Execution Loop\n1. Inspect active cards, worktrees, test receipts, leases, budget, and `HEAD` via `room_status` (or `airoom://room/status`).\n2. Optionally isolate work on a dedicated branch (`ai-room/<card_id>`) outside the main repo via `worktree_create` (and inspect with `worktree_status`).\n3. Claim exclusive file leases on the card's 1-32 scoped paths with `lease_acquire` (default TTL 5 min).\n4. Make code edits strictly inside the card's declared file scope in the worktree (or main repo), inspect uncommitted staged/unstaged changes via `evidence_working_diff` (passing `card_id` for an active worktree), and **`git commit` before calling `solve_submit`**.\n5. When the server is started with `--test-cmd`, run `worktree_test` on the committed `HEAD` to record a machine-verified passing receipt (required before `exact_solo` pass or `solve_review` / `solve_arbitrate` accept).\n6. Submit via `solve_submit` (enforces declared file scope via read-only Git diff unless `allow_out_of_scope: true` is passed explicitly; citations are optional when diff review suffices, and any attached citation must include a non-empty verbatim quote verified against the card's active worktree `HEAD` or main repo `HEAD`).\n7. After independent review (`solve_review`, which also enforces declared file scope unless `allow_out_of_scope: true`), generate a PR/handoff Markdown summary via `solve_handoff_summary`, merge and clean up the isolated branch via `worktree_merge` (or discard via `worktree_cleanup`), release leases via `lease_release`, and coordinate peers via `room_post` / `room_wait`.\n\n## Task Modes\n- `normal`: author calls `solve_submit` -> independent reviewer (`reviewer != author`) verifies commit changes via `evidence_diff` (and uncommitted edits via `evidence_working_diff`) and calls `solve_review` (optional `solve_dispute` + `solve_arbitrate`).\n- `blind`: two distinct agents call `solve_plan` with `hash`, `plan_text`, and `edge_cases` (Plan A stays masked until Plan B arrives) -> human/orchestrator calls `solve_approve` -> author implements with matching `plan_hash` -> reviewer or arbiter checks `edge_cases_checked: true`.\n- `exact_solo`: single-agent machine-checked submission (`exact_pass`, `output_hash`; requires passing `worktree_test` receipt for `HEAD` when `--test-cmd` is configured).\n- `debate`: two rounds of `solve_debate` (optional `HEAD`-verified citations) -> moderator calls `solve_synthesize`.\n\n## Evidence, Worktrees & Staleness Rules\n- Use `worktree_create` -> edit/commit -> `worktree_test` -> `solve_submit` -> `solve_review` -> `solve_handoff_summary` -> `worktree_merge` for zero-conflict parallel multi-agent edits.\n- Use `room_wait` to long-poll for new `@mentions` or `/solve` card status changes without polling loops.\n- Use `evidence_diff` for commit-to-commit diffs (`base_commit_oid..HEAD`) and `evidence_working_diff` for read-only uncommitted working-tree diffs (`staged` / `unstaged`, optional `card_id`).\n- Every attached citation must include a non-empty verbatim quote matching local Git `HEAD` (`start_line >= 1`, `end_line >= start_line`).\n- If a subsequent commit alters cited lines or mutates the enclosing symbol, acceptance is blocked and the card is marked `stale`. Resubmit an updated revision via `solve_submit` to recover without canceling.\n- Built-in MCP prompts: `solve-worker`, `solve-reviewer`, `solve-blind-planner`, `solve-arbiter`.\n"
 
 @derive(Eq, Show)
 pub enum McpHubError {
@@ -195,6 +199,7 @@ priv struct SolveSubmitArgs {
     pub input_tokens: Option<u64> = .None
     pub output_tokens: Option<u64> = .None
     pub cost_micro_usd: Option<u64> = .None
+    pub allow_out_of_scope: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -205,6 +210,7 @@ priv struct SolveReviewArgs {
     pub action: Option<str> = .None
     pub accept: Option<bool> = .None
     pub edge_cases_checked: Option<bool> = .None
+    pub allow_out_of_scope: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -223,6 +229,7 @@ priv struct SolveArbitrateArgs {
     pub arbiter: str
     pub accept: bool
     pub edge_cases_checked: Option<bool> = .None
+    pub allow_out_of_scope: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -345,6 +352,22 @@ priv struct RoomMessagesArgs {
     pub limit: Option<u64> = .None
     pub card_id: Option<str> = .None
     pub only_for_agent: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RoomWaitArgs {
+    pub after_message_id: Option<i64> = .None
+    pub card_id: Option<str> = .None
+    pub only_for_agent: Option<str> = .None
+    pub wait_for_statuses: Option<Vec<str>> = .None
+    pub timeout_ms: Option<u64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SolveHandoffSummaryArgs {
+    pub card_id: str
 }
 
 @derive(std.Json)
@@ -751,6 +774,48 @@ priv struct RoomMessagesOut {
 }
 
 @derive(std.Json)
+priv struct RoomWaitOut {
+    pub woken: bool
+    pub reason: str
+    pub elapsed_ms: u64
+    pub next_after_id: i64
+    pub messages: Vec<RoomMessageOut>
+    pub card_status: Option<str>
+}
+
+@derive(std.Json)
+priv struct HandoffFileOut {
+    pub path: str
+    pub kind: str
+    pub lines_added: u64
+    pub lines_deleted: u64
+    pub is_binary: bool
+    pub in_scope: bool
+}
+
+@derive(std.Json)
+priv struct SolveHandoffSummaryOut {
+    pub card_id: str
+    pub goal: str
+    pub mode: str
+    pub status: str
+    pub branch: str
+    pub base_commit_oid: str
+    pub head_commit_oid: str
+    pub author: str
+    pub reviewer: str
+    pub arbiter: str
+    pub scope: Vec<str>
+    pub scope_ok: bool
+    pub out_of_scope_files: Vec<str>
+    pub changed_files: Vec<HandoffFileOut>
+    pub test_receipt: Option<CardTestRunOut>
+    pub test_receipt_matches_head: bool
+    pub citations_count: u64
+    pub markdown: str
+}
+
+@derive(std.Json)
 priv struct SolveCancelOut {
     pub card_id: str
     pub status: str
@@ -801,7 +866,7 @@ priv fn state_tool_annotations(title: str) -> mcp.Tool.Annotations {
     }
 }
 
-/// Builds the validated MCP tool catalog for Blood AI Room (27 tools with strict JSON Schemas,
+/// Builds the validated MCP tool catalog for Blood AI Room (29 tools with strict JSON Schemas,
 /// plus dynamic prompts and resources).
 pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     let empty_obj_schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#
@@ -812,13 +877,13 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
 
     let solve_approve_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"plan_hash":{"type":"string","minLength":1}},"required":["card_id","plan_hash"],"additionalProperties":false}"#
 
-    let solve_submit_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"author":{"type":"string","minLength":1},"summary":{"type":"string","minLength":1},"citations":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string","minLength":1},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"quote":{"type":"string"}},"required":["path","start_line","end_line","quote"],"additionalProperties":false}},"plan_hash":{"type":"string"},"exact_pass":{"type":"boolean"},"output_hash":{"type":"string"},"model":{"type":"string"},"input_tokens":{"type":"integer","minimum":0},"output_tokens":{"type":"integer","minimum":0},"cost_micro_usd":{"type":"integer","minimum":0}},"required":["card_id","author","summary"],"additionalProperties":false}"#
+    let solve_submit_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"author":{"type":"string","minLength":1},"summary":{"type":"string","minLength":1},"citations":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string","minLength":1},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"quote":{"type":"string"}},"required":["path","start_line","end_line","quote"],"additionalProperties":false}},"plan_hash":{"type":"string"},"exact_pass":{"type":"boolean"},"output_hash":{"type":"string"},"model":{"type":"string"},"input_tokens":{"type":"integer","minimum":0},"output_tokens":{"type":"integer","minimum":0},"cost_micro_usd":{"type":"integer","minimum":0},"allow_out_of_scope":{"type":"boolean"}},"required":["card_id","author","summary"],"additionalProperties":false}"#
 
-    let solve_review_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"reviewer":{"type":"string","minLength":1},"action":{"type":"string","enum":["begin","claim","accept","reject","review"]},"accept":{"type":"boolean"},"edge_cases_checked":{"type":"boolean"}},"required":["card_id","reviewer"],"additionalProperties":false}"#
+    let solve_review_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"reviewer":{"type":"string","minLength":1},"action":{"type":"string","enum":["begin","claim","accept","reject","review"]},"accept":{"type":"boolean"},"edge_cases_checked":{"type":"boolean"},"allow_out_of_scope":{"type":"boolean"}},"required":["card_id","reviewer"],"additionalProperties":false}"#
 
     let solve_dispute_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"arbiter":{"type":"string","minLength":1},"discriminating_test":{"type":"string","minLength":1},"dispute":{"type":"boolean"}},"required":["card_id","arbiter","discriminating_test","dispute"],"additionalProperties":false}"#
 
-    let solve_arbitrate_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"arbiter":{"type":"string","minLength":1},"accept":{"type":"boolean"},"edge_cases_checked":{"type":"boolean"}},"required":["card_id","arbiter","accept"],"additionalProperties":false}"#
+    let solve_arbitrate_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"arbiter":{"type":"string","minLength":1},"accept":{"type":"boolean"},"edge_cases_checked":{"type":"boolean"},"allow_out_of_scope":{"type":"boolean"}},"required":["card_id","arbiter","accept"],"additionalProperties":false}"#
 
     let evidence_list_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1}},"additionalProperties":false}"#
 
@@ -849,6 +914,10 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     let room_post_schema = r#"{"type":"object","properties":{"author":{"type":"string","minLength":1},"body":{"type":"string","minLength":1},"card_id":{"type":"string","minLength":1},"to_agent":{"type":"string","minLength":1},"kind":{"type":"string","enum":["chat","handoff","review","system"]}},"required":["author","body"],"additionalProperties":false}"#
 
     let room_messages_schema = r#"{"type":"object","properties":{"after_id":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200},"card_id":{"type":"string","minLength":1},"only_for_agent":{"type":"string","minLength":1}},"additionalProperties":false}"#
+
+    let room_wait_schema = r#"{"type":"object","properties":{"after_message_id":{"type":"integer","minimum":0},"card_id":{"type":"string","minLength":1},"only_for_agent":{"type":"string","minLength":1},"wait_for_statuses":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":16},"timeout_ms":{"type":"integer","minimum":1,"maximum":30000}},"additionalProperties":false}"#
+
+    let solve_handoff_summary_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1}},"required":["card_id"],"additionalProperties":false}"#
 
     let solve_cancel_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"reason":{"type":"string"}},"required":["card_id"],"additionalProperties":false}"#
 
@@ -911,6 +980,10 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
             .with_annotations(state_tool_annotations("Merge Card Worktree")),
         mcp.Tool.new("worktree_cleanup", "Remove a card's Git worktree directory and optionally delete its ai-room/<card_id> branch.", mcp.Schema.parse(worktree_cleanup_schema)?)
             .with_annotations(state_tool_annotations("Cleanup Card Worktree")),
+        mcp.Tool.new("room_wait", "Long-poll read-only wait for new room messages (@mentions) or /solve card status transitions (lock-free, 1..=30000 ms timeout).", mcp.Schema.parse(room_wait_schema)?)
+            .with_annotations(read_only_annotations("Wait For Room Events")),
+        mcp.Tool.new("solve_handoff_summary", "Generate a read-only PR and handoff Markdown summary with changed files, scope check, SHA-256 test receipt, and verified citations.", mcp.Schema.parse(solve_handoff_summary_schema)?)
+            .with_annotations(read_only_annotations("Generate Solve Handoff Summary")),
     ]
 
     mcp.Catalog.new(mcp.Catalog.Spec {
@@ -1527,12 +1600,75 @@ priv fn require_verified_passing_test(
     }
 }
 
+priv fn check_commit_scope(
+    repo_path: str,
+    base_commit_oid: str,
+    head_commit_oid: str,
+    scope: [str],
+) -> Result<Vec<str>, EvidenceError> needs { std.sys.Fs } {
+    let cd = match try diff_commits(repo_path, base_commit_oid, head_commit_oid) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let out_of_scope: Vec<str> = []
+    for f in cd.files {
+        let in_scope = for allowed in scope {
+            if allowed == f.path {
+                break true
+            }
+        } else {
+            false
+        }
+        if !in_scope {
+            out_of_scope.push(f.path.clone())
+        }
+    }
+    .Ok(out_of_scope)
+}
+
+priv fn enforce_commit_scope_gate(
+    eff_repo: str,
+    base_commit_oid: str,
+    head_commit_oid: str,
+    scope: [str],
+    allow_out_of_scope: bool,
+) -> Result<(), mcp.Tool.Result> needs { std.sys.Fs } {
+    if allow_out_of_scope || base_commit_oid == head_commit_oid {
+        return .Ok(())
+    }
+    match check_commit_scope(eff_repo, base_commit_oid, head_commit_oid, scope) {
+        .Ok(violations) => {
+            if !violations.is_empty() {
+                let joined = std.text.join(violations, ", ")
+                return .Err(tool_domain_error(
+                    "ScopeViolation",
+                    "commits modified out-of-scope file(s): $joined; expand scope or pass allow_out_of_scope: true",
+                ))
+            }
+            .Ok(())
+        }
+        .Err(ee) => .Err(map_evidence_error(ee))
+    }
+}
+
 priv fn enforce_accept_commit_and_test_gate(
     mut hub: McpHub,
     card_id: str,
     eff_repo: str,
     mut card: SolveCard,
+    allow_out_of_scope: bool,
 ) -> Result<(), mcp.Tool.Result> needs { std.sys.Fs, std.sys.Clock } {
+    let card_rec_opt = try {
+        hub.store.get_card(card_id)?
+    } catch {
+        e => return .Err(map_store_error(e))
+    }
+    let .Some(card_rec) = card_rec_opt else {
+        return .Err(tool_domain_error("NotFound", "solve_card '$card_id' not found"))
+    }
+    if card_rec.room_id != hub.room_id {
+        return .Err(tool_domain_error("NotFound", "solve_card '$card_id' not found"))
+    }
     let latest_rev_opt = try {
         hub.store.get_latest_revision(card_id)?
     } catch {
@@ -1558,7 +1694,13 @@ priv fn enforce_accept_commit_and_test_gate(
         .Some(latest_rev.commit_oid.clone()),
         receipt,
     ) {
-        .Ok(_) => .Ok(())
+        .Ok(_) => enforce_commit_scope_gate(
+            eff_repo,
+            card_rec.base_commit_oid,
+            latest_rev.commit_oid,
+            card.scope.view_of(),
+            allow_out_of_scope,
+        )
         .Err(.CommitMismatch) => {
             let already_marked = match try refresh_card_staleness(mut hub.store, eff_repo, card_id) {
                 .Ok(rep) => rep.is_stale
@@ -2016,6 +2158,18 @@ priv fn tool_solve_submit(mut hub: McpHub, args: SolveSubmitArgs) -> mcp.Tool.Re
         return map_solve_error(e)
     }
 
+    let card_rec_opt = try {
+        hub.store.get_card(args.card_id)?
+    } catch {
+        e => return map_store_error(e)
+    }
+    let .Some(card_rec) = card_rec_opt else {
+        return tool_domain_error("NotFound", "solve_card '${args.card_id}' not found")
+    }
+    if card_rec.room_id != hub.room_id {
+        return tool_domain_error("NotFound", "solve_card '${args.card_id}' not found")
+    }
+
     let eff_repo = match card_effective_repo_path(mut hub.store, hub.repo_path, args.card_id) {
         .Ok(p) => p
         .Err(err) => return map_effective_repo_error(err)
@@ -2024,6 +2178,17 @@ priv fn tool_solve_submit(mut hub: McpHub, args: SolveSubmitArgs) -> mcp.Tool.Re
         open_repo_bundle(eff_repo)?
     } catch {
         e => return map_repo_error(e)
+    }
+
+    // Mechanical scope enforcement BEFORE charging budget or mutating card state.
+    if enforce_commit_scope_gate(
+        eff_repo,
+        card_rec.base_commit_oid,
+        snap.commit_oid,
+        card.scope.view_of(),
+        args.allow_out_of_scope ?? false,
+    ) is .Err(scope_err) {
+        return scope_err
     }
 
     // Machine-verified --test-cmd gate for exact_solo BEFORE charging budget or mutating card status.
@@ -2306,7 +2471,13 @@ priv fn tool_solve_review(
             .Ok(p) => p
             .Err(err) => return .Ok(map_effective_repo_error(err))
         }
-        if enforce_accept_commit_and_test_gate(mut hub, args.card_id, eff_repo, mut card) is .Err(gate_err) {
+        if enforce_accept_commit_and_test_gate(
+            mut hub,
+            args.card_id,
+            eff_repo,
+            mut card,
+            args.allow_out_of_scope ?? false,
+        ) is .Err(gate_err) {
             return .Ok(gate_err)
         }
         let acc_res = try solve_store_accept(
@@ -2427,7 +2598,13 @@ priv fn tool_solve_arbitrate(mut hub: McpHub, args: SolveArbitrateArgs) -> mcp.T
             .Ok(p) => p
             .Err(err) => return map_effective_repo_error(err)
         }
-        if enforce_accept_commit_and_test_gate(mut hub, args.card_id, eff_repo, mut card) is .Err(gate_err) {
+        if enforce_accept_commit_and_test_gate(
+            mut hub,
+            args.card_id,
+            eff_repo,
+            mut card,
+            args.allow_out_of_scope ?? false,
+        ) is .Err(gate_err) {
             return gate_err
         }
         let acc_res = try solve_store_arbitrate_accept(
@@ -2913,6 +3090,529 @@ priv fn tool_room_messages(mut hub: McpHub, args: RoomMessagesArgs) -> mcp.Tool.
         after_id,
         next_after_id,
         messages: move messages,
+    })
+}
+
+priv struct RoomWaitPlan {
+    pub after_message_id: Option<i64>
+    pub card_id: Option<str>
+    pub only_for_agent: Option<str>
+    pub wait_for_statuses: Vec<str>
+    pub timeout_ms: u64
+}
+
+priv enum RoomWaitCheckResult {
+    Woken(RoomWaitOut)
+    Pending {
+        next_after_id: i64
+        card_status: Option<str>
+    }
+    Error(mcp.Tool.Result)
+}
+
+priv enum RoomWaitPrepareResult {
+    Wait(RoomWaitPlan)
+    ImmediateTool(mcp.Tool.Result)
+    ImmediateRpc(jsonrpc.RpcError)
+}
+
+priv fn check_room_wait_locked(
+    mut hub: McpHub,
+    plan: RoomWaitPlan,
+    elapsed_ms: u64,
+) -> RoomWaitCheckResult needs { std.sys.Fs } {
+    let card_status: Option<str> = .None
+    if plan.card_id is .Some(cid) {
+        let card_opt = match try hub.store.get_card(cid) {
+            .Ok(v) => v
+            .Err(se) => return .Error(map_store_error(se))
+        }
+        let .Some(card_rec) = card_opt else {
+            return .Error(tool_domain_error("NotFound", "solve_card '$cid' not found"))
+        }
+        if card_rec.room_id != hub.room_id {
+            return .Error(tool_domain_error("NotFound", "solve_card '$cid' not found"))
+        }
+        card_status = .Some(card_rec.status.clone())
+    }
+
+    let next_after_id: i64 = plan.after_message_id ?? 0
+    if plan.after_message_id is .Some(after_id) {
+        let recs = match try hub.store.list_messages_since(
+            hub.room_id,
+            after_id,
+            DEFAULT_ROOM_MESSAGES_LIMIT,
+            plan.card_id,
+            plan.only_for_agent,
+        ) {
+            .Ok(v) => v
+            .Err(se) => return .Error(map_store_error(se))
+        }
+        let messages: Vec<RoomMessageOut> = Vec.with_capacity(recs.len())
+        for r in recs {
+            if r.id > next_after_id {
+                next_after_id = r.id
+            }
+            messages.push(message_record_to_out(r))
+        }
+        if !messages.is_empty() {
+            return .Woken(RoomWaitOut {
+                woken: true,
+                reason: "message",
+                elapsed_ms,
+                next_after_id,
+                messages: move messages,
+                card_status,
+            })
+        }
+    }
+
+    if !plan.wait_for_statuses.is_empty() && card_status is .Some(cur_st) {
+        if plan.wait_for_statuses.contains(cur_st) {
+            return .Woken(RoomWaitOut {
+                woken: true,
+                reason: "card_status",
+                elapsed_ms,
+                next_after_id,
+                messages: [],
+                card_status: .Some(cur_st.clone()),
+            })
+        }
+    }
+
+    .Pending { next_after_id, card_status }
+}
+
+priv fn prepare_room_wait_tool(
+    mut hub: McpHub,
+    call: mcp.Tool.Call,
+) -> RoomWaitPrepareResult needs { std.sys.Fs } {
+    let args = match try call.decode<RoomWaitArgs>() {
+        .Ok(v) => v
+        .Err(bad) => return .ImmediateRpc(decode_params_error(call.name, bad))
+    }
+    if args.after_message_id is .Some(aid) && aid < 0 {
+        return .ImmediateTool(tool_domain_error("InvalidInput", "after_message_id must be >= 0"))
+    }
+    let timeout_ms = args.timeout_ms ?? DEFAULT_ROOM_WAIT_TIMEOUT_MS
+    if timeout_ms == 0 || timeout_ms > MAX_ROOM_WAIT_TIMEOUT_MS {
+        return .ImmediateTool(tool_domain_error("InvalidInput", "timeout_ms must be between 1 and $MAX_ROOM_WAIT_TIMEOUT_MS"))
+    }
+    if args.only_for_agent is .Some(ag) {
+        if ag.trim().is_empty() || ag.len() > MAX_IDENTIFIER_BYTES || contains_nul(ag) {
+            return .ImmediateTool(tool_domain_error("InvalidInput", "only_for_agent must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes"))
+        }
+    }
+    if args.card_id is .Some(cid) {
+        if cid.trim().is_empty() || cid.len() > MAX_IDENTIFIER_BYTES || contains_nul(cid) {
+            return .ImmediateTool(tool_domain_error("InvalidInput", "card_id must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes"))
+        }
+        let card_opt = match try hub.store.get_card(cid) {
+            .Ok(v) => v
+            .Err(se) => return .ImmediateTool(map_store_error(se))
+        }
+        let .Some(card_rec) = card_opt else {
+            return .ImmediateTool(tool_domain_error("NotFound", "solve_card '$cid' not found"))
+        }
+        if card_rec.room_id != hub.room_id {
+            return .ImmediateTool(tool_domain_error("NotFound", "solve_card '$cid' not found"))
+        }
+    }
+    let wait_statuses: Vec<str> = []
+    if args.wait_for_statuses is .Some(statuses) {
+        if args.card_id is .None {
+            return .ImmediateTool(tool_domain_error("InvalidInput", "wait_for_statuses requires card_id"))
+        }
+        if statuses.is_empty() || statuses.len() > MAX_WAIT_STATUSES {
+            return .ImmediateTool(tool_domain_error("InvalidInput", "wait_for_statuses must contain 1..=$MAX_WAIT_STATUSES statuses"))
+        }
+        for st in statuses {
+            if SolveStatus.from_str(st) is .None {
+                return .ImmediateTool(tool_domain_error("InvalidInput", "invalid SolveStatus '$st' in wait_for_statuses"))
+            }
+            if !wait_statuses.contains(st) {
+                wait_statuses.push(st.clone())
+            }
+        }
+    }
+    if args.after_message_id is .None && wait_statuses.is_empty() {
+        return .ImmediateTool(tool_domain_error("InvalidInput", "room_wait requires at least one of after_message_id or wait_for_statuses"))
+    }
+
+    let plan = RoomWaitPlan {
+        after_message_id: args.after_message_id,
+        card_id: args.card_id.clone(),
+        only_for_agent: args.only_for_agent.clone(),
+        wait_for_statuses: move wait_statuses,
+        timeout_ms,
+    }
+    match check_room_wait_locked(mut hub, plan, 0u64) {
+        .Woken(out) => .ImmediateTool(structured_ok(out))
+        .Error(err) => .ImmediateTool(err)
+        .Pending { .. } => .Wait(plan)
+    }
+}
+
+priv fn finish_room_wait_timeout_locked(
+    mut hub: McpHub,
+    plan: RoomWaitPlan,
+    elapsed_ms: u64,
+) -> mcp.Tool.Result needs { std.sys.Fs } {
+    match check_room_wait_locked(mut hub, plan, elapsed_ms) {
+        .Woken(out) => structured_ok(out)
+        .Error(err) => err
+        .Pending { next_after_id, card_status } => structured_ok(RoomWaitOut {
+            woken: false,
+            reason: "timeout",
+            elapsed_ms,
+            next_after_id,
+            messages: [],
+            card_status,
+        })
+    }
+}
+
+priv fn run_room_wait_sync(
+    mut hub: McpHub,
+    mut session: mcp.Session,
+    call: mcp.Tool.Call,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let id = call.id
+    match prepare_room_wait_tool(mut hub, call) {
+        .ImmediateTool(res) => { let _ = session.reply_tool(id, move res) }
+        .ImmediateRpc(rpc) => { let _ = session.reply_error(id, move rpc) }
+        .Wait(plan) => {
+            let timer = std.time.Timer.start()
+            let max_iters = (plan.timeout_ms / ROOM_WAIT_POLL_MS) * 2 + 16
+            let iters: u64 = 0
+            let final_res: Option<mcp.Tool.Result> = .None
+            while iters < max_iters {
+                let elapsed = timer.elapsed_ms()
+                if elapsed >= plan.timeout_ms {
+                    break
+                }
+                let rem = plan.timeout_ms - elapsed
+                let step = if rem < ROOM_WAIT_POLL_MS { rem } else { ROOM_WAIT_POLL_MS }
+                std.time.sleep(std.time.millis(step.to_i64()))
+                iters += 1
+                match check_room_wait_locked(mut hub, plan, timer.elapsed_ms()) {
+                    .Woken(out) => {
+                        final_res = .Some(structured_ok(out))
+                        break
+                    }
+                    .Error(err) => {
+                        final_res = .Some(err)
+                        break
+                    }
+                    .Pending { .. } => ()
+                }
+            }
+            let res = match move final_res {
+                .Some(r) => r
+                .None => finish_room_wait_timeout_locked(mut hub, plan, timer.elapsed_ms())
+            }
+            let _ = session.reply_tool(id, move res)
+        }
+    }
+}
+
+priv fn short_oid_prefix(oid: str) -> str {
+    let cap = if oid.len() > 12 { 12 } else { oid.len() }
+    let cut = oid.floor_char_boundary(cap)
+    let v: view str = oid[0..cut]
+    v.to_owned()
+}
+
+priv fn sanitize_inline_md(s: str) -> str {
+    let clean = sanitize_terminal_label(s)
+    let out = std.bytes.Bytes.with_capacity(clean.len())
+    let bs: [u8] = clean
+    for b in bs {
+        if b == '`' {
+            out.push_byte('\'')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tool_solve_handoff_summary(mut hub: McpHub, args: SolveHandoffSummaryArgs) -> mcp.Tool.Result needs { std.sys.Fs } {
+    if args.card_id.trim().is_empty() || args.card_id.len() > MAX_IDENTIFIER_BYTES || contains_nul(args.card_id) {
+        return tool_domain_error("InvalidInput", "card_id must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes")
+    }
+    let card_opt = try {
+        hub.store.get_card(args.card_id)?
+    } catch {
+        e => return map_store_error(e)
+    }
+    let .Some(card_rec) = card_opt else {
+        return tool_domain_error("NotFound", "solve_card '${args.card_id}' not found")
+    }
+    if card_rec.room_id != hub.room_id {
+        return tool_domain_error("NotFound", "solve_card '${args.card_id}' not found")
+    }
+    let eff_repo = match card_effective_repo_path(mut hub.store, hub.repo_path, args.card_id) {
+        .Ok(p) => p
+        .Err(err) => return map_effective_repo_error(err)
+    }
+
+    let scope: Vec<str> = (try std.json.decode<Vec<str>>(card_rec.scope_json)).ok() ?? []
+    let live = hub.cards.get_view(args.card_id)
+    let author = if live is .Some(c) { c.author.clone() } else { "" }
+    let reviewer = if live is .Some(c) { c.reviewer.clone() } else { "" }
+    let arbiter = if live is .Some(c) { c.arbiter.clone() } else { "" }
+
+    let wt_opt = try {
+        get_card_worktree(mut hub.store, args.card_id)?
+    } catch {
+        e => return map_store_error(e)
+    }
+    let branch = match wt_opt {
+        .Some(wt) => wt.branch.clone()
+        .None => ""
+    }
+
+    let rev_opt = try {
+        hub.store.get_latest_revision(args.card_id)?
+    } catch {
+        e => return map_store_error(e)
+    }
+    let citations: Vec<CitationRecord> = match rev_opt {
+        .Some(rev) => try {
+            hub.store.list_citations(rev.id)?
+        } catch {
+            e => return map_store_error(e)
+        }
+        .None => []
+    }
+    let latest_test_opt = try {
+        get_latest_card_test_run(mut hub.store, args.card_id)?
+    } catch {
+        e => return map_store_error(e)
+    }
+
+    let head_commit_oid = match rev_opt {
+        .Some(rev) => {
+            if !rev.commit_oid.is_empty() {
+                if author.is_empty() {
+                    author = rev.author_agent.clone()
+                }
+                rev.commit_oid.clone()
+            } else {
+                let (snap, _, _) = try {
+                    open_repo_bundle(eff_repo)?
+                } catch {
+                    e => return map_repo_error(e)
+                }
+                snap.commit_oid
+            }
+        }
+        .None => {
+            let (snap, _, _) = try {
+                open_repo_bundle(eff_repo)?
+            } catch {
+                e => return map_repo_error(e)
+            }
+            snap.commit_oid
+        }
+    }
+
+    let changed_files: Vec<HandoffFileOut> = []
+    let out_of_scope_files: Vec<str> = []
+    if card_rec.base_commit_oid != head_commit_oid {
+        let cd = try {
+            diff_commits(eff_repo, card_rec.base_commit_oid, head_commit_oid)?
+        } catch {
+            e => return map_evidence_error(e)
+        }
+        for f in cd.files {
+            let in_scope = scope.contains(f.path)
+            if !in_scope {
+                out_of_scope_files.push(f.path.clone())
+            }
+            changed_files.push(HandoffFileOut {
+                path: f.path.clone(),
+                kind: change_kind_name(f.kind),
+                lines_added: f.lines_added,
+                lines_deleted: f.lines_deleted,
+                is_binary: f.is_binary,
+                in_scope,
+            })
+        }
+    }
+    let scope_ok = out_of_scope_files.is_empty()
+    let test_receipt: Option<CardTestRunOut> = match latest_test_opt {
+        .Some(tr) => .Some(card_test_run_to_out(tr))
+        .None => .None
+    }
+    let test_receipt_matches_head = match latest_test_opt {
+        .Some(tr) => tr.commit_oid == head_commit_oid
+        .None => false
+    }
+
+    let md = std.bytes.Bytes.new()
+    md.push_str("## ")
+    md.push_str(sanitize_inline_md(card_rec.goal))
+    md.push_str(" (`")
+    md.push_str(sanitize_inline_md(card_rec.id))
+    md.push_str("`)\n\n")
+    md.push_str("- **Status:** `")
+    md.push_str(sanitize_inline_md(card_rec.status))
+    md.push_str("` | **Mode:** `")
+    md.push_str(sanitize_inline_md(card_rec.mode))
+    md.push_str("`\n")
+    if !branch.is_empty() {
+        md.push_str("- **Branch:** `")
+        md.push_str(sanitize_inline_md(branch))
+        md.push_str("`\n")
+    }
+    md.push_str("- **Commits:** `")
+    md.push_str(short_oid_prefix(card_rec.base_commit_oid))
+    md.push_str("..")
+    md.push_str(short_oid_prefix(head_commit_oid))
+    md.push_str("`\n")
+    md.push_str("- **Participants:** author `")
+    md.push_str(if author.is_empty() { "—" } else { sanitize_inline_md(author) })
+    md.push_str("` | reviewer `")
+    md.push_str(if reviewer.is_empty() { "—" } else { sanitize_inline_md(reviewer) })
+    md.push_str("`")
+    if !arbiter.is_empty() {
+        md.push_str(" | arbiter `")
+        md.push_str(sanitize_inline_md(arbiter))
+        md.push_str("`")
+    }
+    md.push_str("\n- **Scope check:** ")
+    if scope_ok {
+        md.push_str("PASS (")
+        md.push_u64(changed_files.len())
+        md.push_str("/")
+        md.push_u64(changed_files.len())
+        md.push_str(" changed files within declared scope)\n")
+    } else {
+        md.push_str("WARN — out-of-scope file(s): ")
+        for i in 0..out_of_scope_files.len() {
+            if i > 0 { md.push_str(", ") }
+            md.push_str("`")
+            md.push_str(sanitize_inline_md(out_of_scope_files[i]))
+            md.push_str("`")
+        }
+        md.push_str("\n")
+    }
+
+    md.push_str("\n### Summary\n")
+    match rev_opt {
+        .Some(rev) => {
+            md.push_str(safe_cli_output(rev.summary))
+            md.push_str("\n")
+            if rev.is_stale {
+                md.push_str("\n> Stale warning: ")
+                md.push_str(sanitize_inline_md(rev.stale_reason))
+                md.push_str("\n")
+            }
+        }
+        .None => md.push_str("_No revision submitted yet._\n")
+    }
+
+    md.push_str("\n### Changed Files (")
+    md.push_u64(changed_files.len())
+    md.push_str(")\n")
+    if changed_files.is_empty() {
+        md.push_str("_No committed file changes between base and head._\n")
+    } else {
+        for cf in changed_files {
+            md.push_str("- `")
+            md.push_str(cf.kind)
+            md.push_str("` `")
+            md.push_str(sanitize_inline_md(cf.path))
+            md.push_str("`")
+            if cf.is_binary {
+                md.push_str(" (binary)")
+            } else {
+                md.push_str(" (+")
+                md.push_u64(cf.lines_added)
+                md.push_str(" -")
+                md.push_u64(cf.lines_deleted)
+                md.push_str(")")
+            }
+            if !cf.in_scope {
+                md.push_str(" **[OUT OF SCOPE]**")
+            }
+            md.push_str("\n")
+        }
+    }
+
+    md.push_str("\n### Verification Receipt\n")
+    match latest_test_opt {
+        .Some(tr) => {
+            md.push_str("- **Status:** `")
+            md.push_str(if tr.passed { "PASS" } else { "FAIL" })
+            md.push_str("` (exit `")
+            md.push_str("${tr.exit_code}")
+            md.push_str("`, ")
+            md.push_u64(tr.duration_ms)
+            md.push_str("ms)\n- **Commit:** `")
+            md.push_str(sanitize_inline_md(tr.commit_oid))
+            md.push_str("`")
+            if test_receipt_matches_head {
+                md.push_str(" (matches HEAD)\n")
+            } else {
+                md.push_str(" (WARNING: does not match revision HEAD)\n")
+            }
+            md.push_str("- **SHA-256:** `")
+            md.push_str(sanitize_inline_md(tr.output_hash))
+            md.push_str("`\n")
+        }
+        .None => md.push_str("_No machine-verified test run recorded._\n")
+    }
+
+    md.push_str("\n### Verified Citations (")
+    md.push_u64(citations.len())
+    md.push_str(")\n")
+    if citations.is_empty() {
+        md.push_str("_No citations attached._\n")
+    } else {
+        for c in citations {
+            md.push_str("- `")
+            md.push_str(sanitize_inline_md(c.path))
+            md.push_str(":")
+            md.push_u64(c.start_line)
+            md.push_str("-")
+            md.push_u64(c.end_line)
+            md.push_str("`")
+            let q_clean = sanitize_inline_md(c.quote)
+            if !q_clean.is_empty() {
+                let cap = if q_clean.len() > 140 { 140 } else { q_clean.len() }
+                let cut = q_clean.floor_char_boundary(cap)
+                let qv: view str = q_clean[0..cut]
+                md.push_str(" — `")
+                md.push_str(qv)
+                if cut < q_clean.len() { md.push_str("...") }
+                md.push_str("`")
+            }
+            md.push_str("\n")
+        }
+    }
+
+    structured_ok(SolveHandoffSummaryOut {
+        card_id: card_rec.id,
+        goal: card_rec.goal,
+        mode: card_rec.mode,
+        status: card_rec.status,
+        branch,
+        base_commit_oid: card_rec.base_commit_oid,
+        head_commit_oid,
+        author,
+        reviewer,
+        arbiter,
+        scope,
+        scope_ok,
+        out_of_scope_files: move out_of_scope_files,
+        changed_files: move changed_files,
+        test_receipt,
+        test_receipt_matches_head,
+        citations_count: citations.len(),
+        markdown: std.bytes.Bytes.into_str_lossy(move md),
     })
 }
 
@@ -4142,11 +4842,11 @@ priv fn handle_get_prompt(mut session: mcp.Session, req: mcp.Prompt.Get) {
     let (desc, text) = match req.name {
         "solve-worker" => (
             "Worker role instructions for implementing and submitting a /solve card.",
-            "You are the implementation worker in Blood AI Room. $target_clause\n1. Call `room_status` to confirm the card scope (1-32 files), mode, worktree, and `HEAD` commit.\n2. For isolated parallel edits, call `worktree_create` (branch `ai-room/<card_id>` outside the main repo) and inspect status via `worktree_status`.\n3. Call `lease_acquire` on every file you plan to edit.\n4. Implement the fix cleanly within scope inside the card's worktree (or main repo), inspect uncommitted changes with `evidence_working_diff` (pass `card_id` for an active worktree), and run `git commit`.\n5. When `--test-cmd` is configured, call `worktree_test` on the committed `HEAD` to record a passing machine-verified receipt.\n6. Call `solve_submit` (verifies optional verbatim quotes against active worktree `HEAD` or main repo `HEAD`). If a card becomes `stale`, resubmit an updated revision via `solve_submit` to recover without canceling.\n7. Call `lease_release` on your files and post a handoff note to `@reviewer` via `room_post`. After acceptance, call `worktree_merge` to merge and clean up the worktree.",
+            "You are the implementation worker in Blood AI Room. $target_clause\n1. Call `room_status` to confirm the card scope (1-32 files), mode, worktree, and `HEAD` commit.\n2. For isolated parallel edits, call `worktree_create` (branch `ai-room/<card_id>` outside the main repo) and inspect status via `worktree_status`.\n3. Call `lease_acquire` on every file you plan to edit.\n4. Implement the fix strictly within the card's declared file scope inside the worktree (or main repo), inspect uncommitted changes with `evidence_working_diff` (pass `card_id` for an active worktree), and run `git commit`.\n5. When `--test-cmd` is configured, call `worktree_test` on the committed `HEAD` to record a passing machine-verified receipt.\n6. Call `solve_submit` (enforces declared file scope and verifies optional verbatim quotes against active worktree `HEAD` or main repo `HEAD`). If a card becomes `stale`, resubmit an updated revision via `solve_submit` to recover without canceling.\n7. Call `lease_release` on your files, post a handoff note to `@reviewer` via `room_post`, and optionally wait for review feedback via `room_wait`. After acceptance, call `solve_handoff_summary` for a PR summary and `worktree_merge` to merge and clean up the worktree.",
         )
         "solve-reviewer" => (
             "Independent reviewer role instructions for verifying a submitted /solve revision.",
-            "You are the independent reviewer in Blood AI Room (`reviewer != author`). $target_clause\n1. Call `room_status`, `worktree_status` (if the card has a worktree), and `room_messages` to inspect the submitted card, test receipt, and handoff context.\n2. Run `evidence_diff` between `base_commit_oid` and the submitted commit (and `evidence_working_diff` with `card_id` to inspect uncommitted worktree edits), and inspect cited lines with `evidence_read` and `evidence_symbol_check`.\n3. Verify that all citations are accurate, edge cases are covered (for `blind` mode, pass `edge_cases_checked: true`), and when `--test-cmd` is configured confirm a passing `worktree_test` receipt exists for the current `HEAD`.\n4. Complete the review with `solve_review` (`accept: true` or `accept: false`), post concise feedback via `room_post`, and coordinate `worktree_merge` (or `worktree_cleanup`) once accepted.",
+            "You are the independent reviewer in Blood AI Room (`reviewer != author`). $target_clause\n1. Call `room_status`, `worktree_status` (if the card has a worktree), and `room_messages` (or `room_wait`) to inspect the submitted card, test receipt, and handoff context.\n2. Run `evidence_diff` between `base_commit_oid` and the submitted commit (and `evidence_working_diff` with `card_id` to inspect uncommitted worktree edits), and inspect cited lines with `evidence_read` and `evidence_symbol_check`.\n3. Verify that changed files stay within declared scope, citations are accurate, edge cases are covered (for `blind` mode, pass `edge_cases_checked: true`), and when `--test-cmd` is configured confirm a passing `worktree_test` receipt exists for the current `HEAD`.\n4. Complete the review with `solve_review` (`accept: true` or `accept: false`), generate a PR/handoff summary via `solve_handoff_summary`, post concise feedback via `room_post`, and coordinate `worktree_merge` (or `worktree_cleanup`) once accepted.",
         )
         "solve-blind-planner" => (
             "Independent planner role instructions for blind-mode planning.",
@@ -4376,6 +5076,12 @@ priv fn dispatch_non_worktree_tool_call(
                 .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
             }
         }
+        "solve_handoff_summary" => {
+            match try call.decode<SolveHandoffSummaryArgs>() {
+                .Ok(args) => { let _ = session.reply_tool(id, tool_solve_handoff_summary(mut hub, args)) }
+                .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+            }
+        }
         other => {
             let _ = session.reply_error(id, jsonrpc.RpcError.invalid_params("unknown tool: $other"))
         }
@@ -4406,6 +5112,8 @@ pub fn McpHub.dispatch_tool_call(
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if is_worktree_subprocess_tool(call.name) {
         run_worktree_tool_sync(mut hub, mut session, call)
+    } else if call.name == "room_wait" {
+        run_room_wait_sync(mut hub, mut session, call)
     } else {
         dispatch_non_worktree_tool_call(mut hub, mut session, call)
     }

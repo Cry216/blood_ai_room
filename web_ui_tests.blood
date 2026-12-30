@@ -508,3 +508,77 @@ test "Web UI v0.6.0 /api/overview serializes worktree and latest_test_run and /a
         }
     }
 }
+
+test "Web UI v1.0.0 Wave 1: Review Card modal, PR Summary modal, a11y wiring, zero innerHTML, and live review/handoff calls" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("web_v100_w1_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, _) = init_real_git_test_repo(tmp.path(), "web_v100_repo")?
+        let wt_dir = std.path.join(tmp.path(), "wt_root")
+        let db_path = std.path.join(tmp.path(), "web_v100.db")
+        let state = open_mcp_http_state(db_path, repo, default_mcp_budget_policy(), wt_dir, ["git", "--version"])?
+        let cfg = McpHttpConfig {}
+        provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+            let shell = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/"))?
+            assert shell.status == 200
+            let html = shell.text()?
+            assert !html.contains("innerHTML")
+            assert !html.contains("https://")
+            assert !html.contains("src=\"http://") && !html.contains("href=\"http://")
+
+            // Review Card modal + a11y htmlFor labels + blind edge-case & scope-override controls
+            for needle in [
+                "button('Review Card',()=>reviewCardModal(c),'btn primary')",
+                "function reviewCardModal(c)",
+                "review-reviewer",
+                "noteLbl.htmlFor='review-note'",
+                "edgeLbl.htmlFor='review-edge-cases'",
+                "oosLbl.htmlFor='review-allow-oos'",
+                "Blind edge cases to verify",
+                "Verified edge cases from Plan A and Plan B",
+                "Allow out-of-scope file modifications",
+                "Request Rework",
+                "action('solve_review',args)",
+                "postOk=Boolean(await action('room_post',postArgs))",
+                "if(reworkBtn.isConnected){if(postOk)notice(",
+                // PR Summary modal
+                "button('PR Summary',()=>prSummaryModal(c),'btn')",
+                "function prSummaryModal(c)",
+                "PR / Handoff Summary",
+                "call('solve_handoff_summary',{card_id:c.id})",
+                "Copy Markdown",
+                "Scope: PASS",
+                "Scope: WARN",
+                "test_receipt_matches_head",
+                "Tests: STALE",
+            ] {
+                assert html.contains(needle)
+            }
+
+            // End-to-end live MCP calls backing Review Card & PR Summary modals
+            let mk = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("1", "solve_create", r#"{"card_id":"web-rev-1","goal":"Human review flow","mode":"normal","scope":["app.txt"]}"#), "")?)?
+            assert mk.status == 200
+            let sub = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("2", "solve_submit", r#"{"card_id":"web-rev-1","author":"claude","summary":"Initial patch"}"#), "")?)?
+            assert sub.status == 200 && !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(sub.bytes())?)?)
+
+            let rework = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("3", "solve_review", r#"{"card_id":"web-rev-1","reviewer":"orchestrator","accept":false}"#), "")?)?
+            assert rework.status == 200 && !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(rework.bytes())?)?)
+
+            let resub = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("4", "solve_submit", r#"{"card_id":"web-rev-1","author":"claude","summary":"Addressed review"}"#), "")?)?
+            assert resub.status == 200 && !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(resub.bytes())?)?)
+
+            let tr = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("5", "worktree_test", r#"{"card_id":"web-rev-1"}"#), "")?)?
+            assert tr.status == 200 && !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(tr.bytes())?)?)
+
+            let acc = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("6", "solve_review", r#"{"card_id":"web-rev-1","reviewer":"orchestrator","accept":true}"#), "")?)?
+            assert acc.status == 200 && !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(acc.bytes())?)?)
+
+            let ho = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("7", "solve_handoff_summary", r#"{"card_id":"web-rev-1"}"#), "")?)?
+            assert ho.status == 200
+            let ho_val = mcp_test_result_val(jsonrpc.parse_response_bytes(ho.bytes())?)?
+            assert !mcp_test_is_tool_error(ho_val)
+            let ho_txt = ho.text()?
+            assert ho_txt.contains("Human review flow") && ho_txt.contains("Scope check:") && ho_txt.contains("Verification Receipt")
+        }
+    }
+}
