@@ -5,6 +5,11 @@ priv fn agent_test_preset(vendor: AgentVendor) -> AgentPreset {
 }
 
 test "agent vendor presets validate programs timeouts and arguments" {
+    assert parse_agent_preset_spec("ollama:--help", .None) is .Err(.InvalidPreset)
+    assert parse_agent_preset_spec("codex", .Some("script.CMD")) is .Err(.InvalidPreset)
+    assert !agent_advisory_enabled(agent_test_preset(.Antigravity))
+    assert !agent_advisory_enabled(agent_test_preset(.OpenCode))
+    assert parse_agent_preset_spec("opencode", .Some("restricted-adapter")) is .Ok(p) && agent_advisory_enabled(p)
     assert parse_agent_vendor("AGY") == .Some(.Antigravity)
     assert parse_agent_vendor("OpenCode") == .Some(.OpenCode)
     assert parse_agent_vendor("claude-extra") == .None
@@ -27,21 +32,21 @@ test "agent vendor presets validate programs timeouts and arguments" {
 }
 
 test "agent argv is exact for five vendor CLIs" {
-    assert build_agent_argv(AgentPreset { vendor: .Claude, program: "claude", model: "sonnet", extra_args: ["--verbose"] }, "task")?
-        == ["-p", "task", "--output-format", "json", "--model", "sonnet", "--verbose"]
-    assert build_agent_argv(AgentPreset { vendor: .Codex, program: "codex", model: "o3" }, "task")?
-        == ["exec", "--json", "-m", "o3", "task"]
-    assert build_agent_argv(AgentPreset { vendor: .Antigravity, program: "agy", model: "gemini" }, "task")?
+    assert build_agent_argv(AgentPreset { vendor: .Claude, program: "claude", model: "sonnet", extra_args: ["--verbose"] }, .Work, "task")?
+        == ["-p", "task", "--output-format", "json", "--permission-mode", "acceptEdits", "--model", "sonnet", "--verbose"]
+    assert build_agent_argv(AgentPreset { vendor: .Codex, program: "codex", model: "o3" }, .Work, "task")?
+        == ["exec", "--json", "-s", "workspace-write", "-m", "o3", "task"]
+    assert build_agent_argv(AgentPreset { vendor: .Antigravity, program: "agy", model: "gemini" }, .Work, "task")?
         == ["--print", "--model", "gemini", "task"]
-    assert build_agent_argv(AgentPreset { vendor: .OpenCode, program: "opencode", extra_args: ["--quiet"] }, "task")?
+    assert build_agent_argv(AgentPreset { vendor: .OpenCode, program: "opencode", extra_args: ["--quiet"] }, .Work, "task")?
         == ["run", "--format", "json", "--quiet", "task"]
-    assert build_agent_argv(agent_test_preset(.Ollama), "task")? == ["run", "llama3", "task"]
+    assert build_agent_argv(agent_test_preset(.Ollama), .Plan, "task")? == ["run", "llama3", "task"]
     let preset = agent_test_preset(.Codex)
-    assert try { build_agent_argv(preset, " \t ")? } is .Err(.InvalidPrompt)
-    assert try { build_agent_argv(preset, "a\u{0}b")? } is .Err(.InvalidPrompt)
+    assert try { build_agent_argv(preset, .Work, " \t ")? } is .Err(.InvalidPrompt)
+    assert try { build_agent_argv(preset, .Work, "a\u{0}b")? } is .Err(.InvalidPrompt)
     let long = ""
     for _ in 0..65_537 { long.push("x") }
-    assert try { build_agent_argv(preset, long)? } is .Err(.InvalidPrompt)
+    assert try { build_agent_argv(preset, .Work, long)? } is .Err(.InvalidPrompt)
 }
 
 test "agent usage is parsed from JSON and malformed output stays safe" {
@@ -78,10 +83,12 @@ test "agent runner executes direct argv in a directory and rejects missing workt
             is .Err(.InvalidWorktree)
         let result = run_agent_in_worktree(AgentRunRequest {
             preset: AgentPreset { vendor: .Ollama, program: "git", model: "llama3" },
-            worktree_path: tmp.path().clone(), prompt: "ignored",
+            worktree_path: tmp.path().clone(), prompt: "ignored", role: .Plan,
         })?
         assert !result.passed && result.exit_code != 0
         assert result.model == "llama3" && !result.usage_reported
+        assert !result.stderr_tail.is_empty() && result.raw_tail == result.stderr_tail
+        assert result.stderr_tail.len() <= 4096 && !result.stderr_tail.contains("\n")
     }
 }
 
@@ -120,4 +127,51 @@ test "orchestrator enforces blind plan cross-vendor reviews and fresh tests" {
     let failed = auto_orchestrator_step(cfg2, mut failed, .WorkerDone { vendor: .Claude, new_head_rev: 2 })?
     let failed = auto_orchestrator_step(cfg2, mut failed, .TestDone { rev: 2, passed: false })?
     assert failed.stage == .Escalated && failed.reworks == 1
+}
+
+test "role permissions presets usage and review parsing reject ambiguous input" {
+    assert build_agent_argv(agent_test_preset(.Claude), .Review, "task")?
+        == ["-p", "task", "--output-format", "json", "--permission-mode", "plan"]
+    assert build_agent_argv(agent_test_preset(.Codex), .Plan, "task")?
+        == ["exec", "--json", "-s", "read-only", "task"]
+    assert try { build_agent_argv(agent_test_preset(.Ollama), .Work, "task")? } is .Err(.InvalidPreset)
+    let preset = parse_agent_preset_spec("ollama:qwen2.5-coder:3b", .Some("C:\\Tools\\ollama.exe"))?
+    assert preset.vendor == .Ollama && preset.model == "qwen2.5-coder:3b"
+    assert format_agent_preset_display(preset) == "ollama:qwen2.5-coder:3b"
+    for bin in ["BASH.EXE", "C:\\Windows\\wscript.exe", "wsl.exe", "cscript.exe"] {
+        assert parse_agent_preset_spec("claude", .Some(bin.clone())) is .Err(.InvalidPreset)
+    }
+    assert agent_collapse_text("  a\t  b\n c  ", 4096) == "a b c"
+    assert agent_collapse_text("abcdef", 4) == "cdef"
+    let usage = parse_agent_output(.Codex, "{\"usage\":{\"output_tokens\":3}}\n{\"usage\":{\"input_tokens\":2,\"output_tokens\":4}}")
+    assert usage.input_tokens == 2 && usage.output_tokens == 7
+    assert parse_auto_review_verdict("{\"accept\":true,\"edge_cases_checked\":true,\"feedback\":\"ok\"}").accept
+    assert parse_auto_review_verdict("VERDICT: ACCEPT\nEDGE_CASES_CHECKED: true").accept
+    for reply in ["", "VERDICT: ACCEPT", "VERDICT: ACCEPT\nEDGE_CASES_CHECKED: true\nActually reject", "VERDICT: ACCEPT\nVERDICT: REWORK\nEDGE_CASES_CHECKED: true",
+        "{\"accept\":true,\"edge_cases_checked\":false,\"feedback\":\"x\"}"] {
+        assert !parse_auto_review_verdict(reply).accept
+    }
+}
+
+test "review verdict cannot hide conflicting text beyond capture bounds or in another JSONL turn" {
+    let prefix = "VERDICT: ACCEPT\nEDGE_CASES_CHECKED: true"
+    let text = prefix
+    while text.len() < 33_000 { text.push("                          ") }
+    text.push("\nVERDICT: REWORK")
+    let reply = parse_agent_output(.Ollama, text)
+    assert reply.incomplete_reply && !parse_auto_review_verdict(reply.reply_text).accept
+    let encoded = std.json.encode(text)
+    let parsed = parse_agent_output(.Claude, "{\"result\":$encoded,\"usage\":{\"input_tokens\":9}}")
+    assert parsed.input_tokens == 9 && !parse_auto_review_verdict(parsed.reply_text).accept
+    let conflict = parse_agent_output(.Codex, "{\"item\":{\"text\":\"VERDICT: REWORK\"}}\n{\"item\":{\"text\":\"VERDICT: ACCEPT\\nEDGE_CASES_CHECKED: true\"}}")
+    assert !parse_auto_review_verdict(conflict.reply_text).accept
+}
+
+test "agent timeout keeps partial usage but never an approval" {
+    let raw = "{\"result\":\"VERDICT: ACCEPT\\nEDGE_CASES_CHECKED: true\",\"usage\":{\"output_tokens\":13},\"total_cost_usd\":0.0000027}"
+    let failed = agent_finish_capture(agent_test_preset(.Claude), raw, "timeout", -1, 250, true, false)
+    assert failed.usage_reported && failed.output_tokens == 13 && failed.cost_micro_usd == 3
+    assert failed.raw_tail == "timeout" && !failed.passed && failed.reply_text.is_empty()
+    let mixed = parse_agent_output(.Claude, "VERDICT: REWORK\n$raw")
+    assert !parse_auto_review_verdict(mixed.reply_text).accept && mixed.output_tokens == 13
 }

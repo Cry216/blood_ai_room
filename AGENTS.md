@@ -1,4 +1,4 @@
-# AGENTS.md — Blood AI Room (`v0.6.0`, Blood `0.0.25`)
+# AGENTS.md — Blood AI Room (`v1.0.0`, Blood `0.0.25`)
 
 Instructions for all coding agents (Devin, Antigravity, Claude, Codex, Gemini) working in this repository.
 
@@ -36,8 +36,11 @@ Never guess Blood syntax from memory — Blood is early pre-alpha and changes ra
 
 ## 3. Project Invariants (Do Not Violate)
 
-1. **Read-Only Evidence Safety & Narrow Capability Boundary:** Read-only code inspection, state-machine, storage, and web modules (`repo.blood`, `evidence.blood`, `working_diff.blood`, `symbol_anchor.blood`, `solve.blood`, `store.blood`, `web_ui.blood`) must never require `std.sys.Process`, execute code from inspected repositories, or mutate them. `worktree_runner.blood` is the **sole** module permitted to invoke `std.sys.command` / `std.sys.run_bytes` — strictly via direct argv (zero shell invocation) with strict input validation for opt-in per-card `git worktree` and `--test-cmd` operations; `mcp_hub.blood`, `mcp_transport.blood`, `tui_orchestrator.blood`, and `main.blood` may only propagate `std.sys.Process` in `needs { ... }` for tool dispatch and must never spawn subprocesses directly. Never bind `0.0.0.0` / `ANY_ADDR`, wire `pkg/tls` directly, or use `unsafe` / `innerHTML` anywhere in `ai_room.*`.
+1. **Read-Only Evidence Safety & Narrow Capability Boundary:** Read-only code inspection, state-machine, storage, and web modules (`repo.blood`, `evidence.blood`, `working_diff.blood`, `symbol_anchor.blood`, `solve.blood`, `store.blood`, `web_ui.blood`) must never require `std.sys.Process`, execute code from inspected repositories, or mutate them. `worktree_runner.blood` and `agent_runner.blood` are the **only** modules permitted to invoke `std.sys.command` / `std.sys.run_bytes` — strictly via direct argv (zero shell invocation) with strict input validation for opt-in per-card Git, test and agent CLI operations; `mcp_hub.blood`, `mcp_transport.blood`, `auto_orchestrator.blood`, `tui_orchestrator.blood`, and `main.blood` may only propagate `std.sys.Process` in `needs { ... }` for tool dispatch and must never spawn subprocesses directly. Never bind `0.0.0.0` / `ANY_ADDR`, wire `pkg/tls` directly, or use `unsafe` / `innerHTML` anywhere in `ai_room.*`.
    - **`store.blood` `v5` worktree invariant:** `update_card_worktree_status` does not check active-branch duplicates — use it only for `"merged"` / `"cleaned"` transitions, and always use `upsert_card_worktree` when activating (`status: "active"`).
+   - Never hold `Mutex<McpHttpState>` during a process call or sleep. Locked helpers must omit `std.sys.Process` from their effect requirements.
+   - `AI_ROOM_AGENT_TOKENS` binds each HTTP bearer to one agent. Keep `AI_ROOM_TOKEN` and unauthenticated loopback modes cooperative. Keep the token map out of child environments. Ollama may advise only.
+   - Each Web response must use a fresh random script nonce. Match the script tag to `script-src 'nonce-…'` and render user text via DOM text nodes.
 2. **Untrusted Input Sanitization:** Every string coming from an inspected Git repository (`repo_name`, `branch`, `path`, file contents) must be sanitized before reaching terminal labels, OSC titles, or raw UI surfaces (`v.text_untrusted` / `terminal.push_sanitized`).
 3. **Budget Accounting Integrity:** Call counters must be charged on dispatch (before transport/parse errors can early-return) and arithmetic must be overflow-safe.
 4. **Windows Compatibility:**
@@ -55,4 +58,4 @@ blood test --show-output
 blood build ai_room.main -o ./ai_room
 ```
 
-All four commands must exit `0` with `0 lint findings` and `0` failed/skipped/refused tests before committing or opening a PR. See `ROADMAP.md` and `CONTRIBUTING.md` for milestone scope and invariants.
+The v1.0.0 baseline has 30 MCP tools and 172 passing tests. All four commands must exit `0` with `0 lint findings` and `0` failed/skipped/refused tests before committing or opening a PR. See `ROADMAP.md` and `CONTRIBUTING.md` for milestone scope and invariants.

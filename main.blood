@@ -1,9 +1,9 @@
 namespace ai_room
 
-priv const CLI_VERSION_TEXT: str = "blood-ai-room 0.6.0 (blood 0.0.25)\n"
+priv const CLI_VERSION_TEXT: str = "blood-ai-room 1.0.0 (blood 0.0.25)\n"
 
 priv fn usage_text() -> str {
-    "Usage:\n  ai_room [start [repo_path]] [--port <PORT>] [--tui] [--worktrees-dir <DIR>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --version | -V\n  ai_room --web <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --hub-tui <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --mcp-http <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --mcp-stdio <db_path> <repo_path>\n  ai_room --mcp-proxy <loopback_url>\n  ai_room --mcp-config [--port <PORT> | --url <loopback_url>]\n  ai_room --call <loopback_url> <tool_name> [json_args | - | --stdin | --file <json_path>]\n  ai_room --tui <repo_path> [--db <db_path>]\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --working-diff <repo_path> [--staged | --unstaged]\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --sim-seed <SEED> [--steps <N>]\n  ai_room --symbol-check <repo_path> <base_rev> <head_rev> <rel_path> <start_line> <end_line> [quote]\n  ai_room --help\n"
+    "Usage:\n  ai_room [start [repo_path]] [--port <PORT>] [--tui] [--worktrees-dir <DIR>] [--auto-worker <vendor[:model]> --auto-reviewer <vendor[:model]>] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]\n  Auto options: --auto-worker-bin <PROG>, --auto-reviewer-bin <PROG>, --auto-allow-same-vendor. Test timeout 10..1800s (default 300). Put --test-cmd last.\n  ai_room --version | -V\n  ai_room --web <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--auto-worker <vendor[:model]> --auto-reviewer <vendor[:model]>] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --hub-tui <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--auto-worker <vendor[:model]> --auto-reviewer <vendor[:model]>] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --mcp-http <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--auto-worker <vendor[:model]> --auto-reviewer <vendor[:model]>] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --mcp-stdio <db_path> <repo_path>\n  ai_room --mcp-proxy <loopback_url>\n  ai_room --mcp-config [--port <PORT> | --url <loopback_url>]\n  ai_room --call <loopback_url> <tool_name> [json_args | - | --stdin | --file <json_path>]\n  ai_room --tui <repo_path> [--db <db_path>]\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --working-diff <repo_path> [--staged | --unstaged]\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --sim-seed <SEED> [--steps <N>]\n  ai_room --symbol-check <repo_path> <base_rev> <head_rev> <rel_path> <start_line> <end_line> [quote]\n  ai_room --help\n"
 }
 
 priv fn print_version() -> u8 needs { std.sys.Stdio } {
@@ -841,6 +841,91 @@ priv fn read_call_args_from_file(path: str, max_bytes: u64) -> Result<str, str> 
     strip_utf8_bom_and_validate_call_json(bytes.view_of(), max_bytes, "--call file")
 }
 
+priv struct AutoCliOptions {
+    pub worker: Option<str> = .None
+    pub reviewer: Option<str> = .None
+    pub worker_bin: Option<str> = .None
+    pub reviewer_bin: Option<str> = .None
+    pub allow_same_vendor: bool = false
+    pub timeout: u64 = 300
+}
+
+priv fn is_auto_option(flag: str) -> bool {
+    flag.starts_with("--auto-") || flag == "--test-timeout"
+}
+
+priv fn parse_auto_option(mut opts: AutoCliOptions, args: Vec<str>, i: u64) -> Result<u64, str> {
+    let flag = args[i]
+    if flag == "--auto-allow-same-vendor" {
+        opts.allow_same_vendor = true
+        return .Ok(i + 1)
+    }
+    if flag != "--auto-worker" && flag != "--auto-reviewer" && flag != "--auto-worker-bin" &&
+        flag != "--auto-reviewer-bin" && flag != "--test-timeout" {
+        return .Err("unknown option: $flag")
+    }
+    let .Some(value) = args.get_view(i + 1) else { return .Err("missing value after $flag") }
+    if value.is_empty() || value.starts_with("-") {
+        return .Err("invalid value after $flag")
+    }
+    if flag == "--auto-worker" { opts.worker = .Some(value.to_owned()) }
+    else if flag == "--auto-reviewer" { opts.reviewer = .Some(value.to_owned()) }
+    else if flag == "--auto-worker-bin" { opts.worker_bin = .Some(value.to_owned()) }
+    else if flag == "--auto-reviewer-bin" { opts.reviewer_bin = .Some(value.to_owned()) }
+    else {
+        let n: u64 = try { std.num.parse_u64(value)? } catch { _ => return .Err("invalid --test-timeout") }
+        if n < 10 || n > 1800 { return .Err("--test-timeout must be in 10..=1800") }
+        opts.timeout = n
+    }
+    .Ok(i + 2)
+}
+
+priv fn apply_auto_options(move initial: McpHubRuntimeConfig, opts: AutoCliOptions) -> Result<McpHubRuntimeConfig, str> {
+    let runtime = move initial
+    if opts.worker_bin is .Some(_) && opts.worker is .None {
+        return .Err("--auto-worker-bin requires --auto-worker")
+    }
+    if opts.reviewer_bin is .Some(_) && opts.reviewer is .None {
+        return .Err("--auto-reviewer-bin requires --auto-reviewer")
+    }
+    if opts.worker is .Some(spec) {
+        let worker = match parse_agent_preset_spec(spec, opts.worker_bin) {
+            .Ok(p) => p
+            .Err(_) => return .Err("invalid --auto-worker preset or binary")
+        }
+        if worker.vendor == .Ollama { return .Err("Ollama cannot be an auto worker") }
+        runtime.auto_worker = .Some(worker)
+    }
+    if opts.reviewer is .Some(spec) {
+        let reviewer = match parse_agent_preset_spec(spec, opts.reviewer_bin) {
+            .Ok(p) => p
+            .Err(_) => return .Err("invalid --auto-reviewer preset or binary")
+        }
+        runtime.auto_reviewer = .Some(reviewer)
+    }
+    if runtime.auto_worker is .Some(w) && runtime.auto_reviewer is .Some(r) {
+        if w.vendor == r.vendor && !opts.allow_same_vendor {
+            return .Err("same-vendor auto pipeline requires --auto-allow-same-vendor")
+        }
+    }
+    if (opts.worker is .Some(_)) != (opts.reviewer is .Some(_)) {
+        return .Err("--auto-worker and --auto-reviewer must be configured together")
+    }
+    runtime.auto_allow_same_vendor = opts.allow_same_vendor
+    runtime.test_timeout_secs = opts.timeout
+    .Ok(runtime)
+}
+
+priv fn runtime_with_auth(move initial: McpHubRuntimeConfig, has_shared: bool) -> Result<(McpHubRuntimeConfig, Vec<AgentToken>), str> needs { std.sys.Env } {
+    let runtime = move initial
+    let tokens = read_env_agent_tokens()?
+    runtime.auth_mode = if !tokens.is_empty() { "per_agent_tokens" } else if has_shared { "shared_token" } else { "local_loopback" }
+    if has_shared || !tokens.is_empty() {
+        runtime.child_env = .Some(room_child_environment())
+    }
+    .Ok((runtime, tokens))
+}
+
 priv struct McpHttpCliArgs {
     pub db_path: str
     pub repo_path: str
@@ -871,6 +956,13 @@ priv fn log_runtime_config(runtime: McpHubRuntimeConfig) needs { std.sys.Stdio }
     if !runtime.worktrees_dir.is_empty() {
         std.sys.Stdio.eprintln(safe_cli_output("Worktrees dir: ${runtime.worktrees_dir}"))
     }
+    if runtime.auto_worker is .Some(worker) {
+        std.sys.Stdio.eprintln(safe_cli_output("Auto worker: ${format_agent_preset_display(worker)}"))
+    }
+    if runtime.auto_reviewer is .Some(reviewer) {
+        std.sys.Stdio.eprintln(safe_cli_output("Auto reviewer: ${format_agent_preset_display(reviewer)}"))
+    }
+    std.sys.Stdio.eprintln("Test timeout: ${runtime.test_timeout_secs}s")
     if !runtime.test_cmd.is_empty() {
         let display = format_test_cmd_display(runtime.test_cmd.view_of())
         std.sys.Stdio.eprintln(safe_cli_output("Test cmd: $display"))
@@ -881,7 +973,7 @@ priv fn parse_mcp_http_cli_args(
     cmd: str,
     args: Vec<str>,
 ) -> Result<McpHttpCliArgs, str> {
-    let usage = "usage: ai_room $cmd <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--test-cmd [--] <PROG> [ARGS...]]"
+    let usage = "usage: ai_room $cmd <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--auto-worker <vendor[:model]> --auto-reviewer <vendor[:model]>] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]"
     let .Some(db_path) = args.get_view(1) else {
         return .Err("missing <db_path> <repo_path> for $cmd\n$usage")
     }
@@ -891,6 +983,7 @@ priv fn parse_mcp_http_cli_args(
     let port: u16 = DEFAULT_MCP_HTTP_PORT
     let worktrees_dir = ""
     let test_cmd: Vec<str> = []
+    let auto_opts = AutoCliOptions {}
     let i: u64 = 3
     while i < args.len() {
         let flag = args[i]
@@ -921,6 +1014,8 @@ priv fn parse_mcp_http_cli_args(
             }
             worktrees_dir = dir
             i += 2
+        } else if is_auto_option(flag) {
+            i = parse_auto_option(mut auto_opts, args, i)?
         } else if flag == "--test-cmd" {
             let parsed_cmd = match parse_test_cmd_tail(args, i + 1) {
                 .Ok(c) => c
@@ -936,7 +1031,7 @@ priv fn parse_mcp_http_cli_args(
         db_path: db_path.to_owned(),
         repo_path: repo_path.to_owned(),
         port,
-        runtime: McpHubRuntimeConfig { worktrees_dir, test_cmd },
+        runtime: apply_auto_options(McpHubRuntimeConfig { worktrees_dir, test_cmd }, auto_opts)?,
     })
 }
 
@@ -1076,6 +1171,7 @@ priv fn parse_start_cli_args(args: Vec<str>, start_idx: u64) -> Result<StartCliA
     let use_tui = false
     let worktrees_dir = ""
     let test_cmd: Vec<str> = []
+    let auto_opts = AutoCliOptions {}
     let seen_repo = false
     let i = start_idx
     while i < args.len() {
@@ -1110,6 +1206,8 @@ priv fn parse_start_cli_args(args: Vec<str>, start_idx: u64) -> Result<StartCliA
             }
             worktrees_dir = dir
             i += 2
+        } else if is_auto_option(arg) {
+            i = parse_auto_option(mut auto_opts, args, i)?
         } else if arg == "--test-cmd" {
             let parsed_cmd = match parse_test_cmd_tail(args, i + 1) {
                 .Ok(c) => c
@@ -1121,7 +1219,7 @@ priv fn parse_start_cli_args(args: Vec<str>, start_idx: u64) -> Result<StartCliA
             return .Err("unknown option: $arg (try ai_room --help)")
         } else {
             if seen_repo {
-                return .Err("usage: ai_room [start [repo_path]] [--port <PORT>] [--tui] [--worktrees-dir <DIR>] [--test-cmd [--] <PROG> [ARGS...]]")
+                return .Err("usage: ai_room [start [repo_path]] [--port <PORT>] [--tui] [--worktrees-dir <DIR>] [--auto-worker <vendor[:model]> --auto-reviewer <vendor[:model]>] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]")
             }
             repo_path = arg.clone()
             seen_repo = true
@@ -1132,7 +1230,7 @@ priv fn parse_start_cli_args(args: Vec<str>, start_idx: u64) -> Result<StartCliA
         repo_path,
         port,
         use_tui,
-        runtime: McpHubRuntimeConfig { worktrees_dir, test_cmd },
+        runtime: apply_auto_options(McpHubRuntimeConfig { worktrees_dir, test_cmd }, auto_opts)?,
     })
 }
 
@@ -1164,6 +1262,10 @@ priv fn run_start(req: StartCliArgs) -> u8 needs {
             return 2
         }
     }
+    let (runtime, agent_tokens) = match runtime_with_auth(req.runtime.clone(), token is .Some(_)) {
+        .Ok(r) => r
+        .Err(msg) => { std.sys.Stdio.eprintln(safe_cli_output("start config error: $msg")); return 2 }
+    }
     let db_path = match compute_start_db_path(snap.name, snap.root) {
         .Ok(p) => p
         .Err(msg) => {
@@ -1171,22 +1273,19 @@ priv fn run_start(req: StartCliArgs) -> u8 needs {
             return 1
         }
     }
-    let effective_wt = if req.runtime.worktrees_dir.is_empty() {
+    let effective_wt = if runtime.worktrees_dir.is_empty() {
         resolve_default_worktrees_dir(snap.name, snap.root)
     } else {
-        req.runtime.worktrees_dir.clone()
+        runtime.worktrees_dir.clone()
     }
     std.sys.Stdio.eprintln(safe_cli_output("Room DB: $db_path"))
     if req.use_tui {
-        return run_hub_tui(db_path, snap.root, req.port, effective_wt, req.runtime.test_cmd)
+        return run_hub_tui(db_path, snap.root, req.port, effective_wt, runtime.test_cmd, runtime)
     }
-    log_runtime_config(McpHubRuntimeConfig {
-        worktrees_dir: effective_wt.clone(),
-        test_cmd: req.runtime.test_cmd.clone(),
-    })
-    let has_auth = token is .Some(_)
+    log_runtime_config(runtime)
+    let has_auth = token is .Some(_) || runtime.auth_mode == "per_agent_tokens"
     let state = try {
-        open_mcp_http_state(db_path, snap.root, policy, effective_wt, req.runtime.test_cmd)?
+        open_mcp_http_state(db_path, snap.root, policy, effective_wt, runtime.test_cmd, runtime.clone())?
     } catch {
         e => {
             std.sys.Stdio.eprintln(safe_cli_output("start open failed: $e"))
@@ -1195,10 +1294,11 @@ priv fn run_start(req: StartCliArgs) -> u8 needs {
     }
     let cfg = McpHttpConfig {
         bearer_token: token,
+        agent_tokens,
         max_body_bytes: MAX_MCP_MESSAGE_BYTES,
         max_sessions: MAX_HTTP_SESSIONS,
     }
-    provide { McpHttpApp(move state, cfg) } {
+    provide { LiveAgentRunnerExec, McpHttpApp(move state, cfg) } {
         serve_mcp_http_loopback(req.port, has_auth)
     }
 }
@@ -1228,7 +1328,7 @@ pub fn main() -> u8 {
         if cmd == "--help" || cmd == "-h" {
             return print_usage()
         }
-        if cmd == "start" || cmd == "--port" || cmd == "--worktrees-dir" || cmd == "--test-cmd" {
+        if cmd == "start" || cmd == "--port" || cmd == "--worktrees-dir" || cmd == "--test-cmd" || is_auto_option(cmd) {
             let start_idx: u64 = if cmd == "start" { 1 } else { 0 }
             let parsed = match parse_start_cli_args(args, start_idx) {
                 .Ok(v) => v
@@ -1420,14 +1520,15 @@ pub fn main() -> u8 {
                     return 2
                 }
             }
-            let effective_wt = resolve_effective_worktrees_dir(parsed.repo_path, parsed.runtime.worktrees_dir)
-            log_runtime_config(McpHubRuntimeConfig {
-                worktrees_dir: effective_wt.clone(),
-                test_cmd: parsed.runtime.test_cmd.clone(),
-            })
-            let has_auth = token is .Some(_)
+            let (runtime, agent_tokens) = match runtime_with_auth(parsed.runtime.clone(), token is .Some(_)) {
+                .Ok(r) => r
+                .Err(msg) => { std.sys.Stdio.eprintln(safe_cli_output("mcp-http config error: $msg")); return 2 }
+            }
+            let effective_wt = resolve_effective_worktrees_dir(parsed.repo_path, runtime.worktrees_dir)
+            log_runtime_config(runtime)
+            let has_auth = token is .Some(_) || runtime.auth_mode == "per_agent_tokens"
             let state = try {
-                open_mcp_http_state(parsed.db_path, parsed.repo_path, policy, effective_wt, parsed.runtime.test_cmd)?
+                open_mcp_http_state(parsed.db_path, parsed.repo_path, policy, effective_wt, runtime.test_cmd, runtime.clone())?
             } catch {
                 e => {
                     std.sys.Stdio.eprintln(safe_cli_output("mcp-http open failed: $e"))
@@ -1436,10 +1537,11 @@ pub fn main() -> u8 {
             }
             let cfg = McpHttpConfig {
                 bearer_token: token,
+                agent_tokens,
                 max_body_bytes: MAX_MCP_MESSAGE_BYTES,
                 max_sessions: MAX_HTTP_SESSIONS,
             }
-            return provide { McpHttpApp(move state, cfg) } {
+            return provide { LiveAgentRunnerExec, McpHttpApp(move state, cfg) } {
                 serve_mcp_http_loopback(parsed.port, has_auth)
             }
         }
@@ -1450,6 +1552,14 @@ pub fn main() -> u8 {
             }
             let .Some(repo_path) = args.get_view(2) else {
                 std.sys.Stdio.eprintln("missing <repo_path> for --mcp-stdio")
+                return 2
+            }
+            let tokens = match read_env_agent_tokens() {
+                .Ok(t) => t
+                .Err(msg) => { std.sys.Stdio.eprintln(safe_cli_output(msg)); return 2 }
+            }
+            if !tokens.is_empty() {
+                std.sys.Stdio.eprintln("Direct stdio cannot enforce per-agent identity; use --mcp-proxy with the HTTP hub")
                 return 2
             }
             if args.len() != 3 {
@@ -1606,7 +1716,15 @@ pub fn main() -> u8 {
                     return 2
                 }
             }
-            return run_hub_tui(parsed.db_path, parsed.repo_path, parsed.port, parsed.runtime.worktrees_dir, parsed.runtime.test_cmd)
+            let token = match read_env_bearer_token() {
+                .Ok(t) => t
+                .Err(msg) => { std.sys.Stdio.eprintln(safe_cli_output(msg)); return 2 }
+            }
+            let (runtime, _) = match runtime_with_auth(parsed.runtime.clone(), token is .Some(_)) {
+                .Ok(r) => r
+                .Err(msg) => { std.sys.Stdio.eprintln(safe_cli_output(msg)); return 2 }
+            }
+            return run_hub_tui(parsed.db_path, parsed.repo_path, parsed.port, runtime.worktrees_dir, runtime.test_cmd, runtime)
         }
         if cmd.starts_with("-") {
             std.sys.Stdio.eprintln(safe_cli_output("unknown option: $cmd (try ai_room --help)"))

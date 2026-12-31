@@ -114,7 +114,7 @@ test "MCP dual-era lifecycle: 2025-11-25 handshake and 2026-07-28 stateless disc
         let list_resp = mcp_test_send_one(mut hub, mut s2025, mcp_test_rpc_req("2", "tools/list", "{}"))?
         let list_val = mcp_test_result_val(list_resp)?
         let .Some(tools_arr) = list_val.get_view("tools") else { assert false; return }
-        assert tools_arr.len() == 29
+        assert tools_arr.len() == 30
 
         let call_resp = mcp_test_send_one(mut hub, mut s2025, mcp_test_legacy_tool_call("3", "evidence_list", "{}"))?
         let call_val = mcp_test_result_val(call_resp)?
@@ -814,7 +814,7 @@ test "MCP semantic evidence and deterministic room simulation expose validated s
         let session = new_mcp_session()?
         let list = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_req("1", "tools/list", ""))?)?
         let .Some(tools) = list.get_view("tools") else { assert false; return }
-        assert tools.len() == 29
+        assert tools.len() == 30
         let symbol_tool = false
         let simulate_tool = false
         let debate_tool = false
@@ -1017,14 +1017,14 @@ test "MCP initialize instructions, prompts/list + prompts/get, resources/list + 
         let hub = McpHub.open(db_path, repo_dir)?
         defer McpHub.close(move hub)
 
-        // 1. initialize returns rich instructions mentioning HEAD and solve_submit, plus version 0.6.0
+        // 1. initialize returns rich instructions mentioning HEAD and solve_submit, plus version 1.0.0
         let s = new_mcp_session()?
         let init_resp = mcp_test_send_one(mut hub, mut s, mcp_test_init_msg("1", "2025-11-25"))?
         let init_val = mcp_test_result_val(init_resp)?
         let .Some(instr) = init_val.get_view("instructions") else { assert false; return }
         let instr_txt = instr.as_str() ?? ""
         assert !instr_txt.is_empty() && instr_txt.contains("HEAD") && instr_txt.contains("solve_submit")
-        assert init_val.get_view("serverInfo") is .Some(si) && si.get_view("version") is .Some(ver) && ver.as_str() == .Some("0.6.0")
+        assert init_val.get_view("serverInfo") is .Some(si) && si.get_view("version") is .Some(ver) && ver.as_str() == .Some("1.0.0")
         assert init_val.get_view("capabilities") is .Some(caps)
             && caps.get_view("prompts") is .Some(_)
             && caps.get_view("resources") is .Some(_)
@@ -1219,15 +1219,15 @@ test "MCP v0.5.0: true blind isolation, 32-file scope, optional citations, empty
             assert anc_sc.get_view("status") is .Some(st) && st.as_str() == .Some("accepted")
 
             // 4. StaleBlocked -> Resubmit recovery over MCP (against new HEAD) -> Accepted!
-            let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("13", "solve_create", r#"{"card_id":"stale-rec","goal":"Recover stale card","mode":"normal","scope":["src/budget.txt"]}"#))?)?
+            let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("13", "solve_create", r#"{"card_id":"stale-rec","goal":"Recover stale card","mode":"normal","scope":["src/budget.txt","src/citation.txt","docs/notes.md","src/added.txt","src/bin_turn.txt","src/shifted.txt","src/bad_utf8.txt"]}"#))?)?
             let s_c1 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("14", "solve_submit", r#"{"card_id":"stale-rec","author":"claude","summary":"At commit 1","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#))?)?
             assert !mcp_test_is_tool_error(s_c1)
             set_repo_head(fx.repo_dir, fx.commit2_oid)?
             let hit_stale = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("15", "solve_review", r#"{"card_id":"stale-rec","reviewer":"cursor","accept":true}"#))?)?
             assert mcp_test_is_tool_error(hit_stale) && mcp_test_first_text(hit_stale).contains("RevisionStale")
 
-            // Resubmit cleanly with empty citations against commit 2 (allow_out_of_scope because commit 2 modified other fixture files) -> recovers from stale to submitted!
-            let s_c2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("16", "solve_submit", r#"{"card_id":"stale-rec","author":"claude","summary":"Rebased onto commit 2","citations":[],"allow_out_of_scope":true}"#))?)?
+            // Resubmit cleanly with empty citations against commit 2 with the full declared fixture scope -> recovers from stale to submitted!
+            let s_c2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("16", "solve_submit", r#"{"card_id":"stale-rec","author":"claude","summary":"Rebased onto commit 2","citations":[]}"#))?)?
             assert !mcp_test_is_tool_error(s_c2)
             let .Some(sc2) = s_c2.get_view("structuredContent") else { assert false; return }
             assert sc2.get_view("status") is .Some(st2) && st2.as_str() == .Some("submitted")
@@ -1237,7 +1237,7 @@ test "MCP v0.5.0: true blind isolation, 32-file scope, optional citations, empty
             let hub = McpHub.open(db_path, fx.repo_dir)?
             defer McpHub.close(move hub)
             let s = new_mcp_session()?
-            let acc_c2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("17", "solve_review", r#"{"card_id":"stale-rec","reviewer":"cursor","accept":true,"allow_out_of_scope":true}"#))?)?
+            let acc_c2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("17", "solve_review", r#"{"card_id":"stale-rec","reviewer":"cursor","accept":true}"#))?)?
             assert !mcp_test_is_tool_error(acc_c2)
             let .Some(ac2_sc) = acc_c2.get_view("structuredContent") else { assert false; return }
             assert ac2_sc.get_view("status") is .Some(st3) && st3.as_str() == .Some("accepted")
@@ -1294,10 +1294,10 @@ test "MCP tool #22 evidence_working_diff, read-only annotations, prompt docs, an
         let s = new_mcp_session()?
         mcp_test_handshake_2025(mut hub, mut s)?
 
-        // 1. tools/list has 29 tools and read-only tools carry read-only annotations
+        // 1. tools/list has 30 tools and read-only tools carry read-only annotations
         let tl = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_rpc_req("2", "tools/list", "{}"))?)?
         let .Some(tools) = tl.get_view("tools") else { assert false; return }
-        assert tools.len() == 29
+        assert tools.len() == 30
         let found_ro = false
         let found_wt_status_ro = false
         let found_room_wait_ro = false
@@ -1441,18 +1441,18 @@ test "MCP tool #22 evidence_working_diff, read-only annotations, prompt docs, an
 priv fn init_real_git_test_repo(root: str, name: str) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, WorktreeError } {
     let repo = std.path.join(root, name)
     std.sys.Fs.make_dir_all(repo)?
-    let _init = worktree_git(["-c", "init.defaultBranch=main", "init", repo.clone()])?
-    let _u = worktree_git(["-C", repo.clone(), "config", "user.name", "Test"])?
-    let _e = worktree_git(["-C", repo.clone(), "config", "user.email", "test@example.com"])?
+    let _init = worktree_git(["-c", "init.defaultBranch=main", "init", repo.clone()], .None)?
+    let _u = worktree_git(["-C", repo.clone(), "config", "user.name", "Test"], .None)?
+    let _e = worktree_git(["-C", repo.clone(), "config", "user.email", "test@example.com"], .None)?
     let app_file = std.path.join(repo, "app.txt")
     std.sys.write_text(app_file, "module app\nlet version = 1\nlet guard = true\n")?
-    let _a = worktree_git(["-C", repo.clone(), "add", "app.txt"])?
-    let _c = worktree_git(["-C", repo.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "initial"])?
-    let base = worktree_git(["-C", repo.clone(), "rev-parse", "HEAD"])?
+    let _a = worktree_git(["-C", repo.clone(), "add", "app.txt"], .None)?
+    let _c = worktree_git(["-C", repo.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "initial"], .None)?
+    let base = worktree_git(["-C", repo.clone(), "rev-parse", "HEAD"], .None)?
     (repo, base)
 }
 
-test "MCP v0.6.0 real-Git per-card worktree lifecycle, worktree-aware diff/citations, and machine-verified --test-cmd gate" {
+test "MCP v1.0.0 real-Git per-card worktree lifecycle, worktree-aware diff/citations, and machine-verified --test-cmd gate" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ai_room_wt_e2e_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -1534,9 +1534,9 @@ test "MCP v0.6.0 real-Git per-card worktree lifecycle, worktree-aware diff/citat
             assert wsd_sc.get_view("dirty_count") is .Some(dc) && dc.as_u64() == .Some(1)
 
             // Commit inside worktree (c1)
-            let _a1 = worktree_git(["-C", wt_path.clone(), "add", "app.txt"])?
-            let _c1 = worktree_git(["-C", wt_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "worktree v2"])?
-            c1_oid = worktree_git(["-C", wt_path.clone(), "rev-parse", "HEAD"])?
+            let _a1 = worktree_git(["-C", wt_path.clone(), "add", "app.txt"], .None)?
+            let _c1 = worktree_git(["-C", wt_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "worktree v2"], .None)?
+            c1_oid = worktree_git(["-C", wt_path.clone(), "rev-parse", "HEAD"], .None)?
             assert c1_oid != base
 
             // solve_submit verifies citation against WORKTREE HEAD (not main repo HEAD!) and records c1_oid
@@ -1590,9 +1590,9 @@ test "MCP v0.6.0 real-Git per-card worktree lifecycle, worktree-aware diff/citat
 
             // New commit c2 inside worktree causes commit mismatch -> solve_review fails RevisionStale (marking card stale)!
             std.sys.write_text(std.path.join(wt_path, "extra.txt"), "added in c2\n")?
-            let _a2 = worktree_git(["-C", wt_path.clone(), "add", "extra.txt"])?
-            let _c2 = worktree_git(["-C", wt_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "second commit"])?
-            let c2_oid = worktree_git(["-C", wt_path.clone(), "rev-parse", "HEAD"])?
+            let _a2 = worktree_git(["-C", wt_path.clone(), "add", "extra.txt"], .None)?
+            let _c2 = worktree_git(["-C", wt_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "second commit"], .None)?
+            let c2_oid = worktree_git(["-C", wt_path.clone(), "rev-parse", "HEAD"], .None)?
             assert c2_oid != c1_oid
 
             let rev_commit_drift = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("21", "solve_review", r#"{"card_id":"wt-e2e","reviewer":"cursor","accept":true}"#))?)?
@@ -1631,7 +1631,7 @@ test "MCP v0.6.0 real-Git per-card worktree lifecycle, worktree-aware diff/citat
             assert std.bytes.Bytes.into_str_lossy(move merged_raw).contains("let version = 2")
             assert std.sys.Fs.exists(std.path.join(repo, "extra.txt"))?
             assert !std.sys.Fs.exists(wt_path)?
-            assert try { worktree_git(["-C", repo.clone(), "show-ref", "--verify", "refs/heads/ai-room/wt-e2e"])? } is .Err
+            assert try { worktree_git(["-C", repo.clone(), "show-ref", "--verify", "refs/heads/ai-room/wt-e2e"], .None)? } is .Err
 
             // Idempotent worktree_cleanup on already cleaned worktree succeeds
             let cl_idem = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("26", "worktree_cleanup", r#"{"card_id":"wt-e2e"}"#))?)?
@@ -1724,7 +1724,7 @@ test "MCP v0.6.0 real-Git per-card worktree lifecycle, worktree-aware diff/citat
     }
 }
 
-test "MCP v0.6.0 adversarial security guards: dirty test/merge refusal, non-accepted merge block, missing worktree fail-closed, cross-room isolation, and nested worktrees_dir rejection" {
+test "MCP v1.0.0 adversarial security guards: dirty test/merge refusal, non-accepted merge block, missing worktree fail-closed, cross-room isolation, and nested worktrees_dir rejection" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ai_room_wt_adv_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -1815,9 +1815,20 @@ test "MCP v0.6.0 adversarial security guards: dirty test/merge refusal, non-acce
         assert mcp_test_is_tool_error(dirty_t) && mcp_test_first_text(dirty_t).contains("DirtyWorktree")
         assert get_latest_card_test_run(mut hub.store, "adv-merge")? is .None
 
+        // An apparently clean status must not authorize a receipt when tracked
+        // changes are suppressed by either Git index flag.
+        for flag in ["assume-unchanged", "skip-worktree"] {
+            let _ = worktree_git(["-C", wt_path.clone(), "update-index", "--$flag", "app.txt"], .None)?
+            assert worktree_git(["-C", wt_path.clone(), "status", "--porcelain"], .None)?.is_empty()
+            let hidden = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("131", "worktree_test", r#"{"card_id":"adv-merge"}"#))?)?
+            assert mcp_test_is_tool_error(hidden) && mcp_test_first_text(hidden).contains("DirtyWorktree")
+            assert get_latest_card_test_run(mut hub.store, "adv-merge")? is .None
+            let _ = worktree_git(["-C", wt_path.clone(), "update-index", "--no-$flag", "app.txt"], .None)?
+        }
+
         // Commit cleanly -> worktree_test passes -> submit -> still cannot merge while submitted -> accept!
-        let _a1 = worktree_git(["-C", wt_path.clone(), "add", "app.txt"])?
-        let _c1 = worktree_git(["-C", wt_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v77"])?
+        let _a1 = worktree_git(["-C", wt_path.clone(), "add", "app.txt"], .None)?
+        let _c1 = worktree_git(["-C", wt_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v77"], .None)?
         let ok_t1 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("14", "worktree_test", r#"{"card_id":"adv-merge"}"#))?)?
         assert !mcp_test_is_tool_error(ok_t1)
         let ok_sub = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("15", "solve_submit", r#"{"card_id":"adv-merge","author":"claude","summary":"v77","citations":[{"path":"app.txt","start_line":2,"end_line":2,"quote":"let version = 77"}]}"#))?)?
@@ -1835,20 +1846,20 @@ test "MCP v0.6.0 adversarial security guards: dirty test/merge refusal, non-acce
         assert mcp_test_is_tool_error(dirty_m) && mcp_test_first_text(dirty_m).contains("DirtyWorktree")
 
         // Post-acceptance commit blocks merge unconditionally with RevisionStale (commit-binding guard)!
-        let _a2 = worktree_git(["-C", wt_path.clone(), "add", "sneaky.txt"])?
-        let _c2 = worktree_git(["-C", wt_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "post-accept"])?
+        let _a2 = worktree_git(["-C", wt_path.clone(), "add", "sneaky.txt"], .None)?
+        let _c2 = worktree_git(["-C", wt_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "post-accept"], .None)?
         let untest_m = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("19", "worktree_merge", r#"{"card_id":"adv-merge"}"#))?)?
         assert mcp_test_is_tool_error(untest_m) && mcp_test_first_text(untest_m).contains("RevisionStale")
 
         // Detached HEAD back to tested c1 while ai-room/adv-merge still points to untested c2 MUST fail InvalidBranch (no bypass!)
-        let _det = worktree_git(["-C", wt_path.clone(), "checkout", "--detach", "HEAD~1"])?
+        let _det = worktree_git(["-C", wt_path.clone(), "checkout", "--detach", "HEAD~1"], .None)?
         let det_m = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("191", "worktree_merge", r#"{"card_id":"adv-merge","cleanup":false}"#))?)?
         assert mcp_test_is_tool_error(det_m) && mcp_test_first_text(det_m).contains("InvalidBranch")
         assert !std.sys.Fs.exists(std.path.join(repo, "sneaky.txt"))?
-        let _reatt = worktree_git(["-C", wt_path.clone(), "checkout", "ai-room/adv-merge"])?
+        let _reatt = worktree_git(["-C", wt_path.clone(), "checkout", "ai-room/adv-merge"], .None)?
 
         // Reset worktree back to tested c1 -> merge(cleanup: false) -> status=="merged" -> worktree_cleanup -> status=="cleaned"!
-        let _rst = worktree_git(["-C", wt_path.clone(), "reset", "--hard", "HEAD~1"])?
+        let _rst = worktree_git(["-C", wt_path.clone(), "reset", "--hard", "HEAD~1"], .None)?
         let m_keep = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("20", "worktree_merge", r#"{"card_id":"adv-merge","cleanup":false}"#))?)?
         assert !mcp_test_is_tool_error(m_keep)
         let .Some(mk_sc) = m_keep.get_view("structuredContent") else { assert false; return }
@@ -1869,8 +1880,8 @@ test "MCP v0.6.0 adversarial security guards: dirty test/merge refusal, non-acce
         let .Some(dwp_v) = dcr_sc.get_view("worktree_path") else { assert false; return }
         let dwt_path = dwp_v.as_str() ?? ""
         std.sys.write_text(std.path.join(dwt_path, "app.txt"), "module app\nlet version = 303\nlet guard = true\n")?
-        let _da = worktree_git(["-C", dwt_path.clone(), "add", "app.txt"])?
-        let _dc = worktree_git(["-C", dwt_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v303"])?
+        let _da = worktree_git(["-C", dwt_path.clone(), "add", "app.txt"], .None)?
+        let _dc = worktree_git(["-C", dwt_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v303"], .None)?
         let dr1 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("32", "solve_debate", r#"{"card_id":"deb-wt","speaker":"claude","position":"Use 303","citations":[{"path":"app.txt","start_line":2,"end_line":2,"quote":"let version = 303"}]}"#))?)?
         assert !mcp_test_is_tool_error(dr1)
         let dr2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("33", "solve_debate", r#"{"card_id":"deb-wt","speaker":"cursor","position":"Agreed"}"#))?)?
@@ -1897,7 +1908,7 @@ test "MCP v0.6.0 adversarial security guards: dirty test/merge refusal, non-acce
     }
 }
 
-test "MCP v0.6.0 remediation: missing-worktree cleanup recovery, test-cmd-off commit-binding, worktree evidence_list/read, rich room_status, and concurrent commit rollback" {
+test "MCP v1.0.0 remediation: missing-worktree cleanup recovery, test-cmd-off commit-binding, worktree evidence_list/read, rich room_status, and concurrent commit rollback" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ai_room_wt_rem_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -1935,15 +1946,15 @@ test "MCP v0.6.0 remediation: missing-worktree cleanup recovery, test-cmd-off co
         //    (a) unsubmitted commit blocks solve_review(accept: true) with RevisionStale even with empty citations
         //    (b) post-acceptance commit blocks worktree_merge with RevisionStale even with --test-cmd disabled!
         std.sys.write_text(std.path.join(wt1_path, "app.txt"), "module app\nlet version = 50\nlet guard = true\n")?
-        let _a1 = worktree_git(["-C", wt1_path.clone(), "add", "app.txt"])?
-        let _c1 = worktree_git(["-C", wt1_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v50"])?
+        let _a1 = worktree_git(["-C", wt1_path.clone(), "add", "app.txt"], .None)?
+        let _c1 = worktree_git(["-C", wt1_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v50"], .None)?
         let sub1 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("6", "solve_submit", r#"{"card_id":"wt-rec","author":"claude","summary":"v50 no cites"}"#))?)?
         assert !mcp_test_is_tool_error(sub1)
 
         // Commit new file only_in_wt.txt without resubmitting!
         std.sys.write_text(std.path.join(wt1_path, "only_in_wt.txt"), "line1_wt\nline2_wt_secret\n")?
-        let _a2 = worktree_git(["-C", wt1_path.clone(), "add", "only_in_wt.txt"])?
-        let _c2 = worktree_git(["-C", wt1_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "add only_in_wt"])?
+        let _a2 = worktree_git(["-C", wt1_path.clone(), "add", "only_in_wt.txt"], .None)?
+        let _c2 = worktree_git(["-C", wt1_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "add only_in_wt"], .None)?
 
         // 3. Worktree-aware evidence_list(card_id) and evidence_read(card_id) see files that exist ONLY in the worktree!
         let ev_main_list = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("7", "evidence_list", "{}"))?)?
@@ -1974,13 +1985,13 @@ test "MCP v0.6.0 remediation: missing-worktree cleanup recovery, test-cmd-off co
         let acc2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("14", "solve_review", r#"{"card_id":"wt-rec","reviewer":"cursor","accept":true}"#))?)?
         assert !mcp_test_is_tool_error(acc2)
         std.sys.write_text(std.path.join(wt1_path, "sneak_after.txt"), "unreviewed\n")?
-        let _a3 = worktree_git(["-C", wt1_path.clone(), "add", "sneak_after.txt"])?
-        let _c3 = worktree_git(["-C", wt1_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "post-accept unreviewed"])?
+        let _a3 = worktree_git(["-C", wt1_path.clone(), "add", "sneak_after.txt"], .None)?
+        let _c3 = worktree_git(["-C", wt1_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "post-accept unreviewed"], .None)?
         let blocked_m = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("15", "worktree_merge", r#"{"card_id":"wt-rec","cleanup":true}"#))?)?
         assert mcp_test_is_tool_error(blocked_m) && mcp_test_first_text(blocked_m).contains("RevisionStale")
 
         // Reset back to accepted c2 -> worktree_merge succeeds!
-        let _rst = worktree_git(["-C", wt1_path.clone(), "reset", "--hard", "HEAD~1"])?
+        let _rst = worktree_git(["-C", wt1_path.clone(), "reset", "--hard", "HEAD~1"], .None)?
         let ok_m = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("16", "worktree_merge", r#"{"card_id":"wt-rec","cleanup":true}"#))?)?
         assert !mcp_test_is_tool_error(ok_m)
         assert std.sys.Fs.exists(std.path.join(repo, "only_in_wt.txt"))?
@@ -2007,7 +2018,7 @@ test "MCP v0.6.0 remediation: missing-worktree cleanup recovery, test-cmd-off co
         let final_err = execute_worktree_rollback(rollback, error_code, error_msg)
         assert final_err.is_error()
         assert !std.sys.Fs.exists(rb_path)?
-        assert try { worktree_git(["-C", repo, "show-ref", "--verify", "refs/heads/ai-room/wt-race"])? } is .Err
+        assert try { worktree_git(["-C", repo, "show-ref", "--verify", "refs/heads/ai-room/wt-race"], .None)? } is .Err
         assert get_card_worktree(mut hub.store, "wt-race")? is .None
     }
 }
@@ -2033,8 +2044,8 @@ test "MCP v1.0.0 mechanical scope enforcement blocks out-of-scope commits withou
 
         std.sys.write_text(std.path.join(wt1_path, "app.txt"), "module app\nlet version = 11\nlet guard = true\n")?
         std.sys.write_text(std.path.join(wt1_path, "rogue.txt"), "out of scope edit\n")?
-        let _a1 = worktree_git(["-C", wt1_path.clone(), "add", "app.txt", "rogue.txt"])?
-        let _c1 = worktree_git(["-C", wt1_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "touch rogue.txt"])?
+        let _a1 = worktree_git(["-C", wt1_path.clone(), "add", "app.txt", "rogue.txt"], .None)?
+        let _c1 = worktree_git(["-C", wt1_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "touch rogue.txt"], .None)?
 
         let sub_blocked = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("3", "solve_submit", r#"{"card_id":"scope-oos","author":"claude","summary":"Sneaky out-of-scope edit","input_tokens":500,"cost_micro_usd":100}"#))?)?
         assert mcp_test_is_tool_error(sub_blocked)
@@ -2045,10 +2056,12 @@ test "MCP v1.0.0 mechanical scope enforcement blocks out-of-scope commits withou
         assert hub.store.get_latest_revision("scope-oos")? is .None
         assert hub.store.get_card("scope-oos")? is .Some(rec_open) && rec_open.status == "open"
 
-        // 2. Explicit allow_out_of_scope: true lets submit proceed, while solve_review(accept: true) STILL enforces scope!
-        let sub_override = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("4", "solve_submit", r#"{"card_id":"scope-oos","author":"claude","summary":"Explicitly approved scope expansion","allow_out_of_scope":true}"#))?)?
-        assert !mcp_test_is_tool_error(sub_override)
-        assert hub.store.get_room_budget_ledger(hub.room_id)?.calls_used == 1
+        // Unknown fields must be rejected before a worker can bypass the gate.
+        let attempt = mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("4", "solve_submit", r#"{"card_id":"scope-oos","author":"claude","summary":"Bypass","allow_out_of_scope":true}"#))?
+        assert attempt.is_err()
+        assert hub.store.get_latest_revision("scope-oos")? is .None
+        assert hub.store.get_room_budget_ledger(hub.room_id)?.calls_used == 0
+        seed_legacy_submission(mut hub, "scope-oos", "claude", wt1_path)?
 
         let rev_blocked = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("5", "solve_review", r#"{"card_id":"scope-oos","reviewer":"cursor","accept":true}"#))?)?
         assert mcp_test_is_tool_error(rev_blocked)
@@ -2068,8 +2081,8 @@ test "MCP v1.0.0 mechanical scope enforcement blocks out-of-scope commits withou
         let wt2_path = (cr2_sc.get_view("worktree_path") ?? fail StoreError.Internal { detail: "missing path" }).as_str() ?? ""
 
         std.sys.write_text(std.path.join(wt2_path, "app.txt"), "module app\nlet version = 12\nlet guard = true\n")?
-        let _a2 = worktree_git(["-C", wt2_path.clone(), "add", "app.txt"])?
-        let _c2 = worktree_git(["-C", wt2_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "in-scope app.txt"])?
+        let _a2 = worktree_git(["-C", wt2_path.clone(), "add", "app.txt"], .None)?
+        let _c2 = worktree_git(["-C", wt2_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "in-scope app.txt"], .None)?
 
         let sub_ok = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("12", "solve_submit", r#"{"card_id":"scope-clean","author":"claude","summary":"Clean in-scope edit"}"#))?)?
         assert !mcp_test_is_tool_error(sub_ok)
@@ -2084,11 +2097,10 @@ test "MCP v1.0.0 mechanical scope enforcement blocks out-of-scope commits withou
         let .Some(cr3_sc) = cr3.get_view("structuredContent") else { assert false; return }
         let wt3_path = (cr3_sc.get_view("worktree_path") ?? fail StoreError.Internal { detail: "missing path" }).as_str() ?? ""
         std.sys.write_text(std.path.join(wt3_path, "arb_rogue.txt"), "arb out of scope\n")?
-        let _a3 = worktree_git(["-C", wt3_path.clone(), "add", "arb_rogue.txt"])?
-        let _c3 = worktree_git(["-C", wt3_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "arb rogue"])?
+        let _a3 = worktree_git(["-C", wt3_path.clone(), "add", "arb_rogue.txt"], .None)?
+        let _c3 = worktree_git(["-C", wt3_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "arb rogue"], .None)?
         for round in 1..=6u64 {
-            let sr = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("22$round", "solve_submit", r#"{"card_id":"scope-arb","author":"dev-a","summary":"Attempt","allow_out_of_scope":true}"#))?)?
-            assert !mcp_test_is_tool_error(sr)
+            seed_legacy_submission(mut hub, "scope-arb", "dev-a", wt3_path)?
             let rr = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("23$round", "solve_review", r#"{"card_id":"scope-arb","reviewer":"rev-b","accept":false}"#))?)?
             assert !mcp_test_is_tool_error(rr)
         }
@@ -2190,16 +2202,17 @@ test "MCP tool #29 solve_handoff_summary generates PR Markdown with changed file
 
         std.sys.write_text(std.path.join(wt_path, "app.txt"), "module app\nlet version = 99\nlet guard = true\n")?
         std.sys.write_text(std.path.join(wt_path, "extra_oos.txt"), "extra file\n")?
-        let _a = worktree_git(["-C", wt_path.clone(), "add", "app.txt", "extra_oos.txt"])?
-        let _c = worktree_git(["-C", wt_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v99 + extra"])?
+        let _a = worktree_git(["-C", wt_path.clone(), "add", "app.txt", "extra_oos.txt"], .None)?
+        let _c = worktree_git(["-C", wt_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v99 + extra"], .None)?
 
         let tr = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("12", "worktree_test", r#"{"card_id":"ho-oos"}"#))?)?
         assert !mcp_test_is_tool_error(tr)
         let .Some(tr_sc) = tr.get_view("structuredContent") else { assert false; return }
         let expected_hash = (tr_sc.get_view("output_hash") ?? fail StoreError.Internal { detail: "missing hash" }).as_str() ?? ""
 
-        let sub = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("13", "solve_submit", r#"{"card_id":"ho-oos","author":"claude","summary":"Bumped version to 99 with extra fixture","citations":[{"path":"app.txt","start_line":2,"end_line":2,"quote":"let version = 99"}],"allow_out_of_scope":true}"#))?)?
-        assert !mcp_test_is_tool_error(sub)
+        seed_legacy_submission(mut hub, "ho-oos", "claude", wt_path, [NewCitation {
+            path: "app.txt", start_line: 2, end_line: 2, quote: "let version = 99", verified: true,
+        }])?
         let acc = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("14", "solve_review", r#"{"card_id":"ho-oos","reviewer":"cursor","accept":true,"allow_out_of_scope":true}"#))?)?
         assert !mcp_test_is_tool_error(acc)
 
@@ -2229,8 +2242,8 @@ test "MCP tool #29 solve_handoff_summary generates PR Markdown with changed file
         let .Some(cr2_sc) = cr2.get_view("structuredContent") else { assert false; return }
         let wt2_path = (cr2_sc.get_view("worktree_path") ?? fail StoreError.Internal { detail: "missing path" }).as_str() ?? ""
         std.sys.write_text(std.path.join(wt2_path, "app.txt"), "module app\nlet version = 100\nlet guard = true\n")?
-        let _a2 = worktree_git(["-C", wt2_path.clone(), "add", "app.txt"])?
-        let _c2 = worktree_git(["-C", wt2_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v100"])?
+        let _a2 = worktree_git(["-C", wt2_path.clone(), "add", "app.txt"], .None)?
+        let _c2 = worktree_git(["-C", wt2_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v100"], .None)?
         let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("22", "solve_submit", r#"{"card_id":"ho-clean","author":"claude","summary":"Clean v100"}"#))?)?
         let ho2 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("23", "solve_handoff_summary", r#"{"card_id":"ho-clean"}"#))?)?
         assert !mcp_test_is_tool_error(ho2)
@@ -2241,4 +2254,18 @@ test "MCP tool #29 solve_handoff_summary generates PR Markdown with changed file
         assert md2.contains("PASS (1/1 changed files within declared scope)")
         let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("24", "worktree_cleanup", r#"{"card_id":"ho-clean","delete_branch":true}"#))?)?
     }
+}
+
+// Simulate a revision persisted by the previous release. No submit override is
+// exposed to MCP. Review and arbitration still need to handle these databases.
+priv fn seed_legacy_submission(mut hub: McpHub, id: str, author: str, path: str, citations: Vec<NewCitation> = [])
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { StoreError, SolveError, WorktreeError } {
+    let card = hub.cards.get_cloned_str(id) ?? fail StoreError.Internal { detail: "missing fixture card" }
+    let ledger = hub.store.get_room_budget_ledger(hub.room_id)?
+    let head = inspect_worktree_status(path, .None)?.head_commit_oid
+    let _ = solve_store_submit(mut hub.store, SolveStoreSubmission {
+        card_id: id.clone(), author: author.clone(), plan_hash: "", commit_oid: head, summary: "legacy revision",
+    }, mut card, citations.view_of(), .None, hub.policy, mut ledger)?
+    persist_card_state(mut hub.store, id, card)?
+    hub.cards.insert(id.clone(), move card)
 }

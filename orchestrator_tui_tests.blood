@@ -14,6 +14,22 @@ priv fn empty_orchestrator() -> OrchestratorState {
     }
 }
 
+test "Auto pipeline label is sanitized and fits supported terminal sizes" {
+    let state = empty_orchestrator()
+    state.mode_label = "HUB LIVE 127.0.0.1:8300 auth=bearer"
+    state.auto_label = "Auto: claude -> codex\x1b[31m"
+    for size in [(80u16, 24u16), (100u16, 24u16), (120u16, 30u16), (160u16, 40u16)] {
+        let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
+        let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+        if size.0 >= 100u16 { assert app.contains("AI Room v1.0.0") }
+        assert app.contains("Auto: claude -> codex")
+        assert !app.contains("\x1b")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+        assert tui.audit_focus(app.rt).is_empty()
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+    }
+}
+
 test "five-tab orchestrator renders empty room at small and wide viewports" {
     let state = empty_orchestrator()
     for tab in 0..5u64 {
@@ -105,7 +121,7 @@ test "live MCP layer shares RoomStore and posts refresh after authenticated muta
         defer release_live_sink(move sink)
         let secret = "test-token-not-for-display"
         let cfg = McpHttpConfig { bearer_token: .Some(std.Redacted.new<str>(secret.clone())), max_body_bytes: MAX_MCP_MESSAGE_BYTES, max_sessions: MAX_HTTP_SESSIONS }
-        provide { McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
+        provide { LiveAgentRunnerExec, McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
             let call = mcp_test_modern_tool_call("1", "solve_create", r#"{"card_id":"live-ui-card","goal":"Check live refresh","mode":"normal","scope":["src/budget.txt"]}"#)
             let denied = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", call, "", "", "")?)?
             assert denied.status == 401
@@ -226,7 +242,7 @@ test "live hub-tui blind approval and stale check synchronize McpHub in-memory c
         defer release_live_sink(move sink)
         let secret = "sync-regression-token"
         let cfg = McpHttpConfig { bearer_token: .Some(std.Redacted.new<str>(secret.clone())), max_body_bytes: MAX_MCP_MESSAGE_BYTES, max_sessions: MAX_HTTP_SESSIONS }
-        provide { McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
+        provide { LiveAgentRunnerExec, McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
             let mk = mcp_test_modern_tool_call("1", "solve_create", r#"{"card_id":"blind-sync","goal":"Verify live cache sync","mode":"blind","scope":["src/budget.txt"]}"#)
             let r_mk = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mk, secret, "", "")?)?
             assert r_mk.status == 200
@@ -408,7 +424,7 @@ test "5:Chat tab sends orchestrator message, sanitizes escapes, scrolls with cla
         let secret = "chat-live-secret"
         let cfg = McpHttpConfig { bearer_token: .Some(std.Redacted.new<str>(secret.clone())), max_body_bytes: MAX_MCP_MESSAGE_BYTES, max_sessions: MAX_HTTP_SESSIONS }
 
-        provide { McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
+        provide { LiveAgentRunnerExec, McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
             let ui_state = std.sync.Shared.with_mutex<McpHttpState, OrchestratorState>(state) { mut server =>
                 new_orchestrator(repo_dir, "HUB LIVE 127.0.0.1:8300 auth=bearer", mut server.hub.store)?
             }
@@ -499,7 +515,7 @@ test "1:/solve n (new card), x (cancel with confirm + lease release + hub sync),
         let secret = "nxg-live-secret"
         let cfg = McpHttpConfig { bearer_token: .Some(std.Redacted.new<str>(secret.clone())), max_body_bytes: MAX_MCP_MESSAGE_BYTES, max_sessions: MAX_HTTP_SESSIONS }
 
-        provide { McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
+        provide { LiveAgentRunnerExec, McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
             let ui_state = std.sync.Shared.with_mutex<McpHttpState, OrchestratorState>(state) { mut server =>
                 new_orchestrator(fx.repo_dir, "HUB LIVE 127.0.0.1:8300 auth=bearer", mut server.hub.store)?
             }
@@ -580,6 +596,20 @@ test "1:/solve n (new card), x (cancel with confirm + lease release + hub sync),
             assert tui.audit_focus(dlg_app.rt).is_empty()
             assert tui.audit_frame(dlg_app.rt.view.decl, dlg_app.rt.laid, dlg_app.rt.grid).is_empty()
 
+            // A running auto-solve owns the card even when the dialog was already open.
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                server.hub.auto_cards.push(created_id.clone())
+                let _ = update_live_orchestrator(mut ui_state, .CancelConfirm, mut server.hub)
+                assert !ui_state.confirming_cancel && ui_state.toast.contains("Auto-solve")
+                assert ui_state.snapshot.cards[0].card.status != "cancelled"
+                assert !ui_state.snapshot.leases.is_empty()
+                ui_state.toast = ""
+                let _ = update_live_orchestrator(mut ui_state, .CheckStale, mut server.hub)
+                assert ui_state.toast.contains("Auto-solve")
+                server.hub.auto_cards = []
+                ui_state.confirming_cancel = true
+                .Redraw
+            }
             let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
                 update_live_orchestrator(mut ui_state, .CancelConfirm, mut server.hub)
             }
@@ -674,7 +704,7 @@ test "hub-tui port 0 binds real ephemeral port before OrchestratorState header a
             let srv = fork {
                 match listener_ch.try_recv() {
                     .Ok(srv_listener) => {
-                        provide { McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), waker) } {
+                        provide { LiveAgentRunnerExec, McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), waker) } {
                             serve_live_mcp_on(move srv_listener, stop)
                         }
                     }
@@ -1524,7 +1554,7 @@ test "1:/solve blind plan_ready shows Approve Plan A & B, approves plan_b_hash i
         defer release_live_sink(move sink)
         let cfg = McpHttpConfig {}
 
-        provide { McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
+        provide { LiveAgentRunnerExec, McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
             for (name, args) in [
                 ("solve_create", r#"{"card_id":"blind-b","goal":"Choose plan B","mode":"blind","scope":["src/budget.txt"]}"#),
                 ("solve_plan", r#"{"card_id":"blind-b","agent":"planner-a","hash":"hash-alpha","plan_text":"Alpha plan preview line","edge_cases":"zero"}"#),
@@ -1619,7 +1649,7 @@ test "1:/solve blind plan_ready shows Approve Plan A & B, approves plan_b_hash i
     }
 }
 
-test "CLI --version prints 0.6.0 banner and start rejects non-Git directory with friendly hint exit 2" {
+test "CLI --version prints 1.0.0 banner and start rejects non-Git directory with friendly hint exit 2" {
     provide {
         std.sys.Host,
         std.os.Libc,
@@ -1634,7 +1664,7 @@ test "CLI --version prints 0.6.0 banner and start rejects non-Git directory with
 
         provide { std.sys.Stdio.Capture } {
             assert print_version() == 0
-            assert std.sys.Stdio.Capture.stdout_text()? == "blood-ai-room 0.6.0 (blood 0.0.25)\n"
+            assert std.sys.Stdio.Capture.stdout_text()? == "blood-ai-room 1.0.0 (blood 0.0.25)\n"
 
             std.sys.Stdio.Capture.clear_stdout()
             let rc = run_start(StartCliArgs {
@@ -1964,8 +1994,8 @@ test "TUI 2:Evidence commit/working diffs track active worktree and refresh_orch
 
         // Commit a change inside worktree AND leave an unstaged edit inside worktree (main repo stays clean at base!)
         std.sys.write_text(std.path.join(handle.path, "app.txt"), "module app\nlet version = 42\nlet guard = true\n")?
-        let _wa = worktree_git(["-C", handle.path.clone(), "add", "app.txt"])?
-        let _wc = worktree_git(["-C", handle.path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "wt commit 42"])?
+        let _wa = worktree_git(["-C", handle.path.clone(), "add", "app.txt"], .None)?
+        let _wc = worktree_git(["-C", handle.path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "wt commit 42"], .None)?
         std.sys.write_text(std.path.join(handle.path, "app.txt"), "module app\nlet version = 43\nlet guard = true\n")?
 
         let store = RoomStore.open(std.path.join(tmp.path(), "tui_wt.db"))?
@@ -2003,14 +2033,14 @@ test "TUI 2:Evidence commit/working diffs track active worktree and refresh_orch
 
         // Advance main repo HEAD -> refresh_orchestrator_snapshot reloads state.screen.commit_oid!
         std.sys.write_text(std.path.join(repo, "main_new.txt"), "merged\n")?
-        let _ma = worktree_git(["-C", repo.clone(), "add", "main_new.txt"])?
-        let _mc = worktree_git(["-C", repo.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "main advanced"])?
-        let new_main_head = worktree_git(["-C", repo.clone(), "rev-parse", "HEAD"])?
+        let _ma = worktree_git(["-C", repo.clone(), "add", "main_new.txt"], .None)?
+        let _mc = worktree_git(["-C", repo.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "main advanced"], .None)?
+        let new_main_head = worktree_git(["-C", repo.clone(), "rev-parse", "HEAD"], .None)?
         assert new_main_head != base
 
         refresh_orchestrator_snapshot(mut state, mut store)
         assert state.screen.commit_oid == new_main_head
-        remove_card_worktree(repo, handle.path, handle.branch, true)?
+        remove_card_worktree(repo, handle.path, handle.branch, true, .None)?
     }
 }
 
@@ -2101,6 +2131,6 @@ test "TUI fails closed on missing active worktree in 1:/solve and 2:Evidence com
         assert tui.audit_frame(cd_app.rt.view.decl, cd_app.rt.laid, cd_app.rt.grid).is_empty()
 
         // Clean up pruned git worktree metadata cleanly
-        remove_card_worktree(repo, handle.path, handle.branch, true)?
+        remove_card_worktree(repo, handle.path, handle.branch, true, .None)?
     }
 }

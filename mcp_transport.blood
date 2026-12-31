@@ -1,6 +1,6 @@
 namespace ai_room
 
-// Stage A3 MCP transports (100% pure Blood 0.0.25, zero direct subprocess calls, zero `pkg/tls`):
+// Stage A3 MCP transports (100% pure Blood 0.0.25, zero direct subprocess calls):
 //   1. Loopback HTTP-MCP (`POST /mcp`, `DELETE /mcp`, `GET /health`) strictly on `127.0.0.1:<port>`
 //      with DNS-rebinding guards (`Host` + `Origin`), fail-closed constant-time `Bearer` auth via
 //      `std.Redacted<str>`, strict body limit (`<= 1 MiB`), bounded `std.SecureMap` session table,
@@ -57,6 +57,7 @@ priv struct HttpErrorBody {
 /// Configuration for `McpHttpApp` (all secret tokens wrapped in `std.Redacted<str>`).
 pub struct McpHttpConfig {
     pub bearer_token: Option<std.Redacted<str>> = .None
+    pub agent_tokens: Vec<AgentToken> = []
     pub max_body_bytes: u64 = MAX_MCP_MESSAGE_BYTES
     pub max_sessions: u64 = MAX_HTTP_SESSIONS
     pub max_waiters: u64 = DEFAULT_MAX_ROOM_WAITERS
@@ -155,7 +156,7 @@ priv fn parse_valid_port_bytes(bs: [u8]) -> Option<u16> {
 }
 
 /// Checks whether a `Host` header value is strictly loopback (`127.0.0.1[:port]`,
-/// `localhost[:port]`, or `[::1][:port]`). Rejects DNS-rebinding lookalikes and `0.0.0.0`.
+/// `localhost[:port]`, or `[::1][:port]`). Rejects DNS-rebinding lookalikes and wildcard addresses.
 pub fn is_loopback_host_header(host: str) -> bool {
     let bs: [u8] = host
     let n = bs.len()
@@ -250,7 +251,12 @@ priv fn is_valid_session_id(sid: str) -> bool {
     true
 }
 
-priv fn check_bearer_auth(req: http.Request, expected: Option<std.Redacted<str>>) -> bool {
+priv fn check_bearer_auth(req: http.Request, config: McpHttpConfig) -> bool {
+    if !config.agent_tokens.is_empty() {
+        let .Some(presented) = req.bearer() else { return false }
+        return authenticated_agent(config.agent_tokens, presented) is .Some(_)
+    }
+    let expected = config.bearer_token
     match expected {
         .None => true
         .Some(secret) => {
@@ -266,7 +272,7 @@ priv fn check_bearer_auth(req: http.Request, expected: Option<std.Redacted<str>>
 /// Strictly validates a loopback proxy target URL:
 /// accepts ONLY `http://127.0.0.1[:port]/...` or `http://localhost[:port]/...`.
 /// Rejects `https://`, non-loopback hosts, DNS-rebinding suffixes (`127.0.0.1.evil.com`),
-/// `0.0.0.0`, fragments, backslashes, userinfo (`@`), and control bytes.
+/// wildcard addresses, fragments, backslashes, userinfo (`@`), and control bytes.
 pub fn validate_loopback_proxy_url(raw_url: str) -> http.Url fails { ProxyUrlError } {
     let bs: [u8] = raw_url
     let n = bs.len()
@@ -347,6 +353,12 @@ priv fn build_mcp_frames_response(frames: Vec<mcp.Outbound>, sid_header: Option<
 
 priv enum McpPostPhase1 {
     Done(http.Response)
+    RunAutoSolve {
+        call_id: mcp.CallId
+        plan: AutoPlan
+        stateful_sid: Option<str>
+        stateless_session: Option<mcp.Session>
+    }
     RunSubprocess {
         call_id: mcp.CallId
         plan: WorktreeSubprocessPlan
@@ -428,6 +440,7 @@ priv fn handle_mcp_post_phase1_locked(
     body: [u8],
     req_sid: Option<str>,
     config: McpHttpConfig,
+    authenticated: Option<str> = .None,
 ) -> McpPostPhase1 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     match req_sid {
         .Some(sid) => {
@@ -440,7 +453,21 @@ priv fn handle_mcp_post_phase1_locked(
             if session.feed(body) is .Some(ev) {
                 match move ev {
                     .CallTool(call) => {
-                        if is_worktree_subprocess_tool(call.name) {
+                        if !authorize_agent_tool(authenticated, call.name, call.arguments_raw) {
+                            let _ = session.reply_tool(call.id, tool_domain_error("IdentityMismatch", "authenticated agent cannot perform this operation"))
+                        } else if call.name == "solve_auto_run" {
+                            let call_id = call.id
+                            match prepare_auto_tool(mut st.hub, call) {
+                                .Ready(plan) => {
+                                    st.sessions.insert(sid.clone(), move session)
+                                    return .RunAutoSolve {
+                                        call_id, plan, stateful_sid: .Some(sid.clone()), stateless_session: .None,
+                                    }
+                                }
+                                .ImmediateTool(res) => { let _ = session.reply_tool(call_id, move res) }
+                                .ImmediateRpc(rpc) => { let _ = session.reply_error(call_id, move rpc) }
+                            }
+                        } else if is_worktree_subprocess_tool(call.name) {
                             let call_id = call.id
                             match prepare_worktree_tool(mut st.hub, call) {
                                 .Ready(plan) => {
@@ -489,7 +516,20 @@ priv fn handle_mcp_post_phase1_locked(
             if session.feed(body) is .Some(ev) {
                 match move ev {
                     .CallTool(call) => {
-                        if is_worktree_subprocess_tool(call.name) {
+                        if !authorize_agent_tool(authenticated, call.name, call.arguments_raw) {
+                            let _ = session.reply_tool(call.id, tool_domain_error("IdentityMismatch", "authenticated agent cannot perform this operation"))
+                        } else if call.name == "solve_auto_run" {
+                            let call_id = call.id
+                            match prepare_auto_tool(mut st.hub, call) {
+                                .Ready(plan) => {
+                                    return .RunAutoSolve {
+                                        call_id, plan, stateful_sid: .None, stateless_session: .Some(move session),
+                                    }
+                                }
+                                .ImmediateTool(res) => { let _ = session.reply_tool(call_id, move res) }
+                                .ImmediateRpc(rpc) => { let _ = session.reply_error(call_id, move rpc) }
+                            }
+                        } else if is_worktree_subprocess_tool(call.name) {
                             let call_id = call.id
                             match prepare_worktree_tool(mut st.hub, call) {
                                 .Ready(plan) => {
@@ -738,12 +778,29 @@ priv fn handle_mcp_post_mutex_bounded(
     body: [u8],
     req_sid: Option<str>,
     config: McpHttpConfig,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    authenticated: Option<str> = .None,
+) -> http.Response needs { AgentRunnerExec, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let phase1 = std.sync.Mutex.with<McpHttpState, McpPostPhase1>(state) { mut st =>
-        handle_mcp_post_phase1_locked(mut st, body, req_sid, config)
+        handle_mcp_post_phase1_locked(mut st, body, req_sid, config, authenticated)
     }
     match move phase1 {
         .Done(resp) => resp
+        .RunAutoSolve { call_id, plan, stateful_sid, stateless_session } => {
+            let run = plan
+            let command = auto_first_command(run)
+            loop {
+                let event = execute_auto_command(command, shutdown_flag)
+                let next = std.sync.Mutex.with<McpHttpState, AutoNext>(state) { mut st =>
+                    advance_auto_locked(mut st.hub, mut run, move event, shutdown_flag.is_set())
+                }
+                match move next {
+                    .Continue(cmd) => { command = cmd }
+                    .Done(res) => return std.sync.Mutex.with<McpHttpState, http.Response>(state) { mut st =>
+                        reply_session_tool_locked(mut st, call_id, move res, stateful_sid, move stateless_session)
+                    }
+                }
+            }
+        }
         .RunSubprocess { call_id, plan, stateful_sid, stateless_session } => {
             // Phase 2 executes UNLOCKED outside Mutex<McpHttpState>!
             let outcome = execute_worktree_plan(plan)
@@ -784,7 +841,7 @@ priv fn handle_mcp_post_mutex(
     let active = std.sync.Atomic.new<u64>(0)
     let flag = std.sync.WaitFlag.new()
     defer close_wait_flag(move flag)
-    handle_mcp_post_mutex_bounded(state, active, config.max_waiters, flag, body, req_sid, config)
+    provide { LiveAgentRunnerExec } { handle_mcp_post_mutex_bounded(state, active, config.max_waiters, flag, body, req_sid, config) }
 }
 
 priv fn handle_mcp_post_shared_mutex_bounded(
@@ -795,12 +852,29 @@ priv fn handle_mcp_post_shared_mutex_bounded(
     body: [u8],
     req_sid: Option<str>,
     config: McpHttpConfig,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    authenticated: Option<str> = .None,
+) -> http.Response needs { AgentRunnerExec, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let phase1 = std.sync.Shared.with_mutex<McpHttpState, McpPostPhase1>(state) { mut st =>
-        handle_mcp_post_phase1_locked(mut st, body, req_sid, config)
+        handle_mcp_post_phase1_locked(mut st, body, req_sid, config, authenticated)
     }
     match move phase1 {
         .Done(resp) => resp
+        .RunAutoSolve { call_id, plan, stateful_sid, stateless_session } => {
+            let run = plan
+            let command = auto_first_command(run)
+            loop {
+                let event = execute_auto_command(command, shutdown_flag)
+                let next = std.sync.Shared.with_mutex<McpHttpState, AutoNext>(state) { mut st =>
+                    advance_auto_locked(mut st.hub, mut run, move event, shutdown_flag.is_set())
+                }
+                match move next {
+                    .Continue(cmd) => { command = cmd }
+                    .Done(res) => return std.sync.Shared.with_mutex<McpHttpState, http.Response>(state) { mut st =>
+                        reply_session_tool_locked(mut st, call_id, move res, stateful_sid, move stateless_session)
+                    }
+                }
+            }
+        }
         .RunSubprocess { call_id, plan, stateful_sid, stateless_session } => {
             // Phase 2 executes UNLOCKED outside Shared<Mutex<McpHttpState>>!
             let outcome = execute_worktree_plan(plan)
@@ -832,6 +906,19 @@ priv fn handle_mcp_post_shared_mutex_bounded(
     }
 }
 
+priv fn http_authenticated_agent(req: http.Request, config: McpHttpConfig) -> Option<str> {
+    if config.agent_tokens.is_empty() { return .None }
+    let .Some(token) = req.bearer() else { return .None }
+    authenticated_agent(config.agent_tokens, token)
+}
+
+priv fn is_human_http_actor(req: http.Request, config: McpHttpConfig) -> bool {
+    if config.agent_tokens.is_empty() { return true }
+    let .Some(token) = req.bearer() else { return false }
+    let .Some(agent) = authenticated_agent(config.agent_tokens, token) else { return false }
+    agent == "human" || agent == "orchestrator"
+}
+
 priv fn mcp_check_head(req: http.Request, config: McpHttpConfig) -> http.HeadVerdict {
     let .Some(host_hdr) = req.header("host") else {
         return .Reply(json_error_response(403, "forbidden_host", "missing Host header"))
@@ -845,12 +932,15 @@ priv fn mcp_check_head(req: http.Request, config: McpHttpConfig) -> http.HeadVer
         }
     }
     if req.route_id != ROUTE_HEALTH && req.route_id != ROUTE_WEB_ROOT {
-        if !check_bearer_auth(req, config.bearer_token) {
+        if !check_bearer_auth(req, config) {
             return .Reply(
                 json_error_response(401, "unauthorized", "valid Authorization: Bearer token required")
                     .with_header("WWW-Authenticate", "Bearer"),
             )
         }
+    }
+    if req.route_id == ROUTE_WEB_STALE && !is_human_http_actor(req, config) {
+        return .Reply(json_error_response(403, "identity_mismatch", "human identity required"))
     }
     .ContinueThenProceed
 }
@@ -867,7 +957,7 @@ priv fn validate_mcp_post_request(req: http.Request, config: McpHttpConfig) -> R
             return .Err(json_error_response(403, "forbidden_origin", "non-loopback Origin header rejected"))
         }
     }
-    if !check_bearer_auth(req, config.bearer_token) {
+    if !check_bearer_auth(req, config) {
         return .Err(
             json_error_response(401, "unauthorized", "valid Authorization: Bearer token required")
                 .with_header("WWW-Authenticate", "Bearer"),
@@ -922,7 +1012,7 @@ priv fn close_mcp_http_mutex(move state: std.sync.Mutex<McpHttpState>) needs { s
 pub layer McpHttpApp(
     move state: std.sync.Mutex<McpHttpState>,
     config: McpHttpConfig,
-): http.App, http.HeadGate, McpHttpWorker needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+): http.App, http.HeadGate, McpHttpWorker needs { AgentRunnerExec, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let active_waiters: std.sync.Atomic<u64> = new_zero_u64_atomic()
     let max_waiters_cap: std.sync.Atomic<u64> = new_waiter_cap_atomic(config)
     let shutdown_flag: std.sync.WaitFlag = std.sync.WaitFlag.new()
@@ -978,7 +1068,7 @@ pub layer McpHttpApp(
         }
 
         // 2. Fail-closed Bearer auth fence BEFORE reading body, parsing JSON, or touching SQLite.
-        if !check_bearer_auth(req, config.bearer_token) {
+        if !check_bearer_auth(req, config) {
             return json_error_response(401, "unauthorized", "valid Authorization: Bearer token required")
                 .with_header("WWW-Authenticate", "Bearer")
         }
@@ -986,7 +1076,7 @@ pub layer McpHttpApp(
         if req.route_id == ROUTE_WEB_OVERVIEW {
             let host = req.header("host") ?? ""
             return std.sync.Mutex.with<McpHttpState, http.Response>(state) { mut st =>
-                web_overview(mut st, host, config.bearer_token is .Some(_))
+                web_overview(mut st, host, (config.bearer_token is .Some(_) || !config.agent_tokens.is_empty()), http_authenticated_agent(req, config))
             }
         }
 
@@ -1016,11 +1106,15 @@ pub layer McpHttpApp(
             return std.sync.Mutex.with<McpHttpState, http.Response>(state) { mut st => web_history(mut st, body) }
         }
         if req.route_id == ROUTE_WEB_STALE {
+            if !is_human_http_actor(req, config) {
+                return json_error_response(403, "identity_mismatch", "human identity required")
+            }
             return std.sync.Mutex.with<McpHttpState, http.Response>(state) { mut st => web_check_stale(mut st, body) }
         }
         let req_sid = req.header("mcp-session-id")
+        let authenticated = http_authenticated_agent(req, config)
         let eff_max = effective_max_waiters(config.max_waiters, max_waiters_cap)
-        handle_mcp_post_mutex_bounded(state, active_waiters, eff_max, shutdown_flag, body, req_sid, config)
+        handle_mcp_post_mutex_bounded(state, active_waiters, eff_max, shutdown_flag, body, req_sid, config, authenticated)
     }
 
     fn handle_worker(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -1029,9 +1123,10 @@ pub layer McpHttpApp(
         }
         let body = req.body_bytes()
         let req_sid = req.header("mcp-session-id")
+        let authenticated = http_authenticated_agent(req, config)
         let eff_max = effective_max_waiters(config.max_waiters, max_waiters_cap)
         http.Outcome.Reply(
-            handle_mcp_post_mutex_bounded(state, active_waiters, eff_max, shutdown_flag, body, req_sid, config),
+            handle_mcp_post_mutex_bounded(state, active_waiters, eff_max, shutdown_flag, body, req_sid, config, authenticated),
         )
     }
 
@@ -1050,7 +1145,7 @@ pub layer McpHttpLiveApp(
     config: McpHttpConfig,
     move sink: std.sync.Sink<OrchestratorMsg>,
     waker: terminal.Waker,
-): http.App, http.HeadGate, McpHttpWorker needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, terminal.TermWakeSys } {
+): http.App, http.HeadGate, McpHttpWorker needs { AgentRunnerExec, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, terminal.TermWakeSys } {
     let active_waiters: std.sync.Atomic<u64> = new_zero_u64_atomic()
     let max_waiters_cap: std.sync.Atomic<u64> = new_waiter_cap_atomic(config)
     let shutdown_flag: std.sync.WaitFlag = std.sync.WaitFlag.new()
@@ -1107,7 +1202,7 @@ pub layer McpHttpLiveApp(
         }
 
         // 2. Fail-closed Bearer auth fence BEFORE reading body, parsing JSON, or touching SQLite.
-        if !check_bearer_auth(req, config.bearer_token) {
+        if !check_bearer_auth(req, config) {
             return json_error_response(401, "unauthorized", "valid Authorization: Bearer token required")
                 .with_header("WWW-Authenticate", "Bearer")
         }
@@ -1115,7 +1210,7 @@ pub layer McpHttpLiveApp(
         if req.route_id == ROUTE_WEB_OVERVIEW {
             let host = req.header("host") ?? ""
             return std.sync.Shared.with_mutex<McpHttpState, http.Response>(state) { mut st =>
-                web_overview(mut st, host, config.bearer_token is .Some(_))
+                web_overview(mut st, host, (config.bearer_token is .Some(_) || !config.agent_tokens.is_empty()), http_authenticated_agent(req, config))
             }
         }
 
@@ -1145,11 +1240,15 @@ pub layer McpHttpLiveApp(
             return std.sync.Shared.with_mutex<McpHttpState, http.Response>(state) { mut st => web_history(mut st, body) }
         }
         let req_sid = req.header("mcp-session-id")
+        let authenticated = http_authenticated_agent(req, config)
         let eff_max = effective_max_waiters(config.max_waiters, max_waiters_cap)
         let response = if req.route_id == ROUTE_WEB_STALE {
+            if !is_human_http_actor(req, config) {
+                return json_error_response(403, "identity_mismatch", "human identity required")
+            }
             std.sync.Shared.with_mutex<McpHttpState, http.Response>(state) { mut st => web_check_stale(mut st, body) }
         } else {
-            handle_mcp_post_shared_mutex_bounded(state, active_waiters, eff_max, shutdown_flag, body, req_sid, config)
+            handle_mcp_post_shared_mutex_bounded(state, active_waiters, eff_max, shutdown_flag, body, req_sid, config, authenticated)
         }
         let _ = std.sync.Sink.try_send(sink, OrchestratorMsg.Refresh)
         let _ = waker.wake()
@@ -1162,8 +1261,9 @@ pub layer McpHttpLiveApp(
         }
         let body = req.body_bytes()
         let req_sid = req.header("mcp-session-id")
+        let authenticated = http_authenticated_agent(req, config)
         let eff_max = effective_max_waiters(config.max_waiters, max_waiters_cap)
-        let response = handle_mcp_post_shared_mutex_bounded(state, active_waiters, eff_max, shutdown_flag, body, req_sid, config)
+        let response = handle_mcp_post_shared_mutex_bounded(state, active_waiters, eff_max, shutdown_flag, body, req_sid, config, authenticated)
         let _ = std.sync.Sink.try_send(sink, OrchestratorMsg.Refresh)
         let _ = waker.wake()
         http.Outcome.Reply(response)
@@ -1191,13 +1291,17 @@ pub fn open_mcp_http_state(
     policy: BudgetPolicy = default_mcp_budget_policy(),
     worktrees_dir: str = "",
     test_cmd: Vec<str> = [],
+    move initial_runtime: McpHubRuntimeConfig = McpHubRuntimeConfig {},
 ) -> std.sync.Mutex<McpHttpState> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { McpHubError } {
     let sip_key = try {
         std.crypto.SipKey.random()?
     } catch {
         e => fail McpHubError.Random(e)
     }
-    let hub = McpHub.open(db_path, repo_path, policy, worktrees_dir, test_cmd)?
+    let runtime = move initial_runtime
+    runtime.worktrees_dir = worktrees_dir.clone()
+    runtime.test_cmd = test_cmd.clone()
+    let hub = open_mcp_hub_with_policy(db_path, repo_path, policy, runtime)?
     let http_state = McpHttpState.new(move hub, sip_key)
     std.sync.Mutex.new<McpHttpState>(move http_state)
 }
@@ -1534,9 +1638,9 @@ pub fn run_mcp_stdio_server(
     policy: BudgetPolicy = default_mcp_budget_policy(),
     worktrees_dir: str = "",
     test_cmd: Vec<str> = [],
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
     let hub = try {
-        McpHub.open(db_path, repo_path, policy, worktrees_dir, test_cmd)?
+        McpHub.open(db_path, repo_path, policy, worktrees_dir, test_cmd, .Some(room_child_environment()))?
     } catch {
         e => {
             std.sys.Stdio.eprintln(safe_cli_output("mcp-stdio open failed: $e"))
@@ -1571,6 +1675,21 @@ pub fn run_mcp_stdio_server(
     }
 }
 
+// Keep ordinary RPCs short. Test calls can use a 30-minute test command,
+// and an auto run can include six worker/test/review attempts.
+priv fn mcp_tool_timeout(name: str) -> http.ClientTimeout {
+    let wait: u64 = if name == "solve_auto_run" { 36_000_000 }
+        else if name == "worktree_test" { 1_860_000 } else { 125_000 }
+    http.ClientTimeout { connect_ms: 5_000, headers_ms: wait, total_ms: wait + 5_000, idle_ms: wait }
+}
+
+priv fn proxy_tool_name(line: [u8]) -> str {
+    let .Ok(v) = try std.json.Value.parse(std.text.from_utf8_lossy(line)) else { return "" }
+    if agent_json_str(v, "method") != "tools/call" { return "" }
+    let .Some(params) = v.get_view("params") else { return "" }
+    agent_json_str(params, "name")
+}
+
 priv fn proxy_forward_line(
     raw_url: str,
     line: [u8],
@@ -1585,12 +1704,7 @@ priv fn proxy_forward_line(
             .with_header("Accept", "application/json")?
             .with_bytes_body(move payload)
             .with_max_response_bytes(MAX_MCP_MESSAGE_BYTES)
-            .with_timeout(http.ClientTimeout {
-                connect_ms: 5_000,
-                headers_ms: 125_000,
-                total_ms: 130_000,
-                idle_ms: 125_000,
-            })
+            .with_timeout(mcp_tool_timeout(proxy_tool_name(line)))
         let with_sid = match session_id {
             .Some(sid) => base.with_header("Mcp-Session-Id", sid)?
             .None => base
@@ -1912,12 +2026,7 @@ priv fn run_mcp_call_with_client(
             .with_header("Accept", "application/json")?
             .with_text_body(body_str)
             .with_max_response_bytes(MAX_MCP_MESSAGE_BYTES)
-            .with_timeout(http.ClientTimeout {
-                connect_ms: 5_000,
-                headers_ms: 125_000,
-                total_ms: 130_000,
-                idle_ms: 125_000,
-            })
+            .with_timeout(mcp_tool_timeout(tool_name))
         match bearer_token {
             .Some(secret) => {
                 let tok = std.Redacted.expose(secret).to_owned()

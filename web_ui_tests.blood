@@ -13,7 +13,7 @@ test "Web UI shell is offline and no data or secret leaks before authorization" 
         let secret = "web-ui-sentinel-secret-abc"
         let state = open_mcp_http_state(std.path.join(tmp.path(), "shell.db"), fx.repo_dir)?
         let cfg = McpHttpConfig { bearer_token: .Some(std.Redacted.new<str>(secret.clone())) }
-        provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+        provide { LiveAgentRunnerExec, McpHttpApp(move state, cfg), http.Call.Loopback } {
             let shell = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/"))?
             assert shell.status == 200
             assert shell.header("content-type") == .Some("text/html; charset=utf-8")
@@ -22,12 +22,20 @@ test "Web UI shell is offline and no data or secret leaks before authorization" 
             assert shell.header("x-content-type-options") == .Some("nosniff")
             assert shell.header("cache-control") == .Some("no-store")
             let html = shell.text()?
+            assert shell.header("content-security-policy") is .Some(csp) && csp.contains("script-src 'nonce-") && !csp.contains("script-src 'unsafe-inline'")
+            let scripts = html.split("<script nonce=\"")
+            assert scripts.len() == 2
+            let nonce = scripts[1].split("\"")[0]
+            assert nonce.len() == 32
+            assert shell.header("content-security-policy") is .Some(policy) && policy.contains("script-src 'nonce-$nonce'")
+            let second = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/"))?
+            assert !second.text()?.contains("<script nonce=\"$nonce\"")
             assert !html.contains("https://") && !html.contains(secret) && !html.contains(fx.commit1_oid)
             assert !html.contains("Minimal local fixture") && !html.contains("innerHTML")
             assert html.contains("sessionStorage") && html.contains("textContent")
             assert html.contains("Card Details") && html.contains("Code &amp; Diff") && html.contains("History Search")
             assert !html.contains("Chaos Sim") && !html.contains("data-view=\"chaos\"") && !html.contains("renderChaos")
-            assert html.contains("Reported usage") && html.contains("No agent usage reported yet") && !html.contains("Room budget")
+            assert html.contains("Token &amp; Cost Usage") && html.contains("No agent usage reported yet") && !html.contains("Room budget")
             assert html.contains("function newCard(){if(!S.data)")
             assert html.contains("new-card-scope-filter") && html.contains(" / 32 selected")
             assert html.contains("Side-by-Side Blind Plan Comparison") && html.contains("plan-compare")
@@ -35,6 +43,9 @@ test "Web UI shell is offline and no data or secret leaks before authorization" 
             assert html.contains("submitted (hidden until Plan B arrives)")
             assert html.contains("resubmit an updated revision via solve_submit to recover")
             assert html.contains("function renderView(force=false){if(!S.data)return;")
+            assert html.contains("function autoRunModal(c)") && html.contains("solve_auto_run") && html.contains("Auto-Generate Plans")
+            assert html.contains("if(!run.isConnected)return") && html.contains("'blind_planning','approved'].includes(c.status)")
+            assert html.contains("auto-badge") && html.contains("Per-agent auth")
             assert html.contains("function wipeWorkspace()") && html.contains("['board','view','feed','budget','leases','dialog']") && html.contains("const seq=++codeSeq,mode=S.codeMode,isDiff=mode!=='file'")
             assert html.contains("const diffCls=isDiff?")
             let evil_host = http.Call.execute(http.ClientRequest.get("http://evil.com/"))?
@@ -56,7 +67,7 @@ test "Web JSON routes fail closed before body or SQLite and sanitize hostile FTS
         {
             let state = open_mcp_http_state(db_path, fx.repo_dir)?
             let cfg = McpHttpConfig { bearer_token: .Some(std.Redacted.new<str>(secret.clone())) }
-            provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+            provide { LiveAgentRunnerExec, McpHttpApp(move state, cfg), http.Call.Loopback } {
                 for route in ["/api/overview", "/api/history", "/api/check-stale"] {
                     let url = "http://127.0.0.1:8300$route"
                     let no_auth = if route == "/api/overview" { http.ClientRequest.get(url) }
@@ -118,7 +129,7 @@ test "Web history scopes FTS5 query to active room in SQL and overview handles I
         }
         let state = open_mcp_http_state(db_path, fx.repo_dir)?
         let cfg = McpHttpConfig {}
-        provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+        provide { LiveAgentRunnerExec, McpHttpApp(move state, cfg), http.Call.Loopback } {
             let created = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("1", "solve_create", r#"{"card_id":"active-1","goal":"SharedTokenAlpha","mode":"normal","scope":["src/budget.txt"]}"#), "")?)?
             assert created.status == 200
             let h = http.Call.execute(web_test_post("http://127.0.0.1:8300/api/history", r#"{"query":"SharedTokenAlpha","limit":1}"#, "")?)?
@@ -152,7 +163,7 @@ test "Web blind plan workflow persists stale snapshot, synchronizes hub and wake
         defer std.sync.Sink.release(move sink)
         let secret = "web-stale-test-token"
         let cfg = McpHttpConfig { bearer_token: .Some(std.Redacted.new<str>(secret.clone())) }
-        provide { McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
+        provide { LiveAgentRunnerExec, McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), wake.waker()), http.Call.Loopback } {
             for (name, args) in [
                 ("solve_create", r#"{"card_id":"blind-web","goal":"Guard budget","mode":"blind","scope":["src/budget.txt"]}"#),
                 ("solve_plan", r#"{"card_id":"blind-web","agent":"planner-a","hash":"hash-a","plan_text":"SECRET_PLAN_A_DESIGN","edge_cases":"zero"}"#),
@@ -225,7 +236,7 @@ test "Web UI uses neutral participants, 5 clean MCP config tabs without clients,
         let fx = create_two_commit_fixture_repo(tmp.path())?
         let state = open_mcp_http_state(std.path.join(tmp.path(), "v040.db"), fx.repo_dir)?
         let cfg = McpHttpConfig {}
-        provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+        provide { LiveAgentRunnerExec, McpHttpApp(move state, cfg), http.Call.Loopback } {
             let shell = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/"))?
             assert shell.status == 200
             let html = shell.text()?
@@ -236,6 +247,8 @@ test "Web UI uses neutral participants, 5 clean MCP config tabs without clients,
             assert html.contains("orchestrator") && html.contains("claude")
             assert html.contains("cursor") && html.contains("codex") && html.contains("reviewer")
             assert html.contains("function renderParticipants()")
+            assert html.contains("sel.value=identity||") && html.contains("authors=identity?[identity]:peers")
+            assert html.contains("epoch!==authEpoch") && html.contains("wipeWorkspace(){authEpoch++")
 
             // 5 clean Copy MCP Config tabs with zero "clients" key and conditional auth headers
             assert html.contains("Claude Code") && html.contains("Cursor / HTTP")
@@ -276,7 +289,7 @@ test "Web UI v0.4.1 ships offline SVG brand avatars, inline favicon, a11y focus 
         let fx = create_two_commit_fixture_repo(tmp.path())?
         let state = open_mcp_http_state(std.path.join(tmp.path(), "v041.db"), fx.repo_dir)?
         let cfg = McpHttpConfig {}
-        provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+        provide { LiveAgentRunnerExec, McpHttpApp(move state, cfg), http.Call.Loopback } {
             let shell = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/"))?
             assert shell.status == 200
             let html = shell.text()?
@@ -324,7 +337,7 @@ test "Web UI v0.4.1 ships offline SVG brand avatars, inline favicon, a11y focus 
     }
 }
 
-test "Web UI v0.6.0 Wave 1: 3-mode Working Tree diff, post-approval View Plans modal, and /api/overview test_cmd indicator" {
+test "Web UI v1.0.0 Wave 1: 3-mode Working Tree diff, post-approval View Plans modal, and /api/overview test_cmd indicator" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("web_v060_w1_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -335,7 +348,7 @@ test "Web UI v0.6.0 Wave 1: 3-mode Working Tree diff, post-approval View Plans m
         {
             let state = open_mcp_http_state(std.path.join(tmp.path(), "w1_off.db"), fx.repo_dir)?
             let cfg = McpHttpConfig {}
-            provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+            provide { LiveAgentRunnerExec, McpHttpApp(move state, cfg), http.Call.Loopback } {
                 let ov = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/api/overview"))?
                 assert ov.status == 200
                 let val = std.json.Value.parse(ov.text()?)?
@@ -354,7 +367,7 @@ test "Web UI v0.6.0 Wave 1: 3-mode Working Tree diff, post-approval View Plans m
             ["blood", "test", "--show-output"],
         )?
         let cfg = McpHttpConfig {}
-        provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+        provide { LiveAgentRunnerExec, McpHttpApp(move state, cfg), http.Call.Loopback } {
             let shell = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/"))?
             assert shell.status == 200
             let html = shell.text()?
@@ -430,7 +443,7 @@ test "Web UI v0.6.0 Wave 1: 3-mode Working Tree diff, post-approval View Plans m
     }
 }
 
-test "Web UI v0.6.0 /api/overview serializes worktree and latest_test_run and /api/check-stale tracks active worktree HEAD" {
+test "Web UI v1.0.0 /api/overview serializes worktree and latest_test_run and /api/check-stale tracks active worktree HEAD" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("web_v060_wt_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -445,7 +458,7 @@ test "Web UI v0.6.0 /api/overview serializes worktree and latest_test_run and /a
             ["git", "--version"],
         )?
         let cfg = McpHttpConfig {}
-        provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+        provide { LiveAgentRunnerExec, McpHttpApp(move state, cfg), http.Call.Loopback } {
             let mk = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("1", "solve_create", r#"{"card_id":"web-wt-1","goal":"Web worktree verification","mode":"normal","scope":["app.txt"]}"#), "")?)?
             assert mk.status == 200
             let wt = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("2", "worktree_create", r#"{"card_id":"web-wt-1"}"#), "")?)?
@@ -458,8 +471,8 @@ test "Web UI v0.6.0 /api/overview serializes worktree and latest_test_run and /a
 
             // Edit + commit in worktree (main repo remains at version = 1)
             std.sys.write_text(std.path.join(wt_path, "app.txt"), "module app\nlet version = 9\nlet guard = true\n")?
-            let _a = worktree_git(["-C", wt_path.clone(), "add", "app.txt"])?
-            let _c = worktree_git(["-C", wt_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v9"])?
+            let _a = worktree_git(["-C", wt_path.clone(), "add", "app.txt"], .None)?
+            let _c = worktree_git(["-C", wt_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v9"], .None)?
 
             let tr = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("3", "worktree_test", r#"{"card_id":"web-wt-1"}"#), "")?)?
             assert tr.status == 200
@@ -484,8 +497,8 @@ test "Web UI v0.6.0 /api/overview serializes worktree and latest_test_run and /a
 
             // Committing a mutation to cited line in worktree makes /api/check-stale report is_stale:true
             std.sys.write_text(std.path.join(wt_path, "app.txt"), "module app\nlet version = 10\nlet guard = true\n")?
-            let _a2 = worktree_git(["-C", wt_path.clone(), "add", "app.txt"])?
-            let _c2 = worktree_git(["-C", wt_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v10"])?
+            let _a2 = worktree_git(["-C", wt_path.clone(), "add", "app.txt"], .None)?
+            let _c2 = worktree_git(["-C", wt_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v10"], .None)?
             let stale = http.Call.execute(web_test_post("http://127.0.0.1:8300/api/check-stale", r#"{"card_id":"web-wt-1"}"#, "")?)?
             assert stale.status == 200 && stale.text()?.contains("\"is_stale\":true")
 
@@ -502,7 +515,7 @@ test "Web UI v0.6.0 /api/overview serializes worktree and latest_test_run and /a
             let .Some(wt2_sc) = wt2_val.get_view("structuredContent") else { assert false; return }
             let .Some(wp2_v) = wt2_sc.get_view("worktree_path") else { assert false; return }
             let wt2_path = wp2_v.as_str() ?? ""
-            remove_card_worktree(repo, wt2_path, "ai-room/web-wt-gone", true)?
+            remove_card_worktree(repo, wt2_path, "ai-room/web-wt-gone", true, .None)?
             let gone_stale = http.Call.execute(web_test_post("http://127.0.0.1:8300/api/check-stale", r#"{"card_id":"web-wt-gone"}"#, "")?)?
             assert gone_stale.status == 409 && gone_stale.text()?.contains("worktree_missing")
         }
@@ -518,7 +531,7 @@ test "Web UI v1.0.0 Wave 1: Review Card modal, PR Summary modal, a11y wiring, ze
         let db_path = std.path.join(tmp.path(), "web_v100.db")
         let state = open_mcp_http_state(db_path, repo, default_mcp_budget_policy(), wt_dir, ["git", "--version"])?
         let cfg = McpHttpConfig {}
-        provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+        provide { LiveAgentRunnerExec, McpHttpApp(move state, cfg), http.Call.Loopback } {
             let shell = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/"))?
             assert shell.status == 200
             let html = shell.text()?

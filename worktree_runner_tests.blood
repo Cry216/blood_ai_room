@@ -10,6 +10,8 @@ test "worktree card and test argv reject injection inputs" {
     assert try { validate_test_argv(empty)? } is .Err(.InvalidTestArgv)
     assert try { validate_test_argv([""])? } is .Err(.InvalidTestArgv)
     assert try { validate_test_argv(["git", "a\u{0}b"])? } is .Err(.InvalidTestArgv)
+    assert try { validate_test_argv(["C:\\Windows\\CMD.EXE", "/c", "echo"])? } is .Err(.InvalidTestArgv)
+    assert try { validate_test_argv(["bash", "-c", "true"])? } is .Err(.InvalidTestArgv)
     validate_test_argv(["git", "--version"])?
 }
 
@@ -51,20 +53,20 @@ test "real git worktree stays isolated and refuses dirty main merge" {
         let repo = std.path.join(tmp.path(), "main")
         let root = std.path.join(tmp.path(), "worktrees")
         std.sys.Fs.make_dir_all(repo)?
-        let _init = worktree_git(["-c", "init.defaultBranch=main", "init", repo.clone()])?
-        let _name = worktree_git(["-C", repo.clone(), "config", "user.name", "Test"])?
-        let _email = worktree_git(["-C", repo.clone(), "config", "user.email", "test@example.com"])?
+        let _init = worktree_git(["-c", "init.defaultBranch=main", "init", repo.clone()], .None)?
+        let _name = worktree_git(["-C", repo.clone(), "config", "user.name", "Test"], .None)?
+        let _email = worktree_git(["-C", repo.clone(), "config", "user.email", "test@example.com"], .None)?
         let main_file = std.path.join(repo, "tracked.txt")
         std.sys.write_text(main_file, "initial\n")?
-        let _add = worktree_git(["-C", repo.clone(), "add", "tracked.txt"])?
-        let _commit = worktree_git(["-C", repo.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "initial"])?
-        let base = worktree_git(["-C", repo.clone(), "rev-parse", "HEAD"])?
+        let _add = worktree_git(["-C", repo.clone(), "add", "tracked.txt"], .None)?
+        let _commit = worktree_git(["-C", repo.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "initial"], .None)?
+        let base = worktree_git(["-C", repo.clone(), "rev-parse", "HEAD"], .None)?
         let handle = create_card_worktree(WorktreeCreateRequest { repo_path: repo.clone(), worktree_root: root, card_id: "card-wt-1", base_rev: "HEAD" })?
         assert handle.base_commit_oid == base
-        assert inspect_worktree_status(handle.path)?.branch == "ai-room/card-wt-1"
+        assert inspect_worktree_status(handle.path, .None)?.branch == "ai-room/card-wt-1"
         let wt_file = std.path.join(handle.path, "tracked.txt")
         std.sys.write_text(wt_file, "staged in worktree\n")?
-        let _stage = worktree_git(["-C", handle.path.clone(), "add", "tracked.txt"])?
+        let _stage = worktree_git(["-C", handle.path.clone(), "add", "tracked.txt"], .None)?
         std.sys.write_text(wt_file, "unstaged in worktree\n")?
         let linked = diff_working_tree(handle.path, true, true)?
         assert linked.staged_count == 1 && linked.unstaged_count == 1
@@ -72,34 +74,47 @@ test "real git worktree stays isolated and refuses dirty main merge" {
         assert linked.files[0].section == "staged" && linked.files[0].unified_patch.contains("staged in worktree")
         assert linked.files[1].section == "unstaged" && linked.files[1].unified_patch.contains("unstaged in worktree")
         std.sys.write_text(wt_file, "changed in worktree\n")?
-        let _wtadd = worktree_git(["-C", handle.path.clone(), "add", "tracked.txt"])?
-        let _wtcommit = worktree_git(["-C", handle.path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "change"])?
-        let status = inspect_worktree_status(handle.path)?
+        let _wtadd = worktree_git(["-C", handle.path.clone(), "add", "tracked.txt"], .None)?
+        let _wtcommit = worktree_git(["-C", handle.path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "change"], .None)?
+        let status = inspect_worktree_status(handle.path, .None)?
         assert status.dirty_count == 0 && status.head_commit_oid != base
-        assert inspect_worktree_status(repo)?.dirty_count == 0
-        assert try { run_card_test_cmd(handle.path, ["git", "--version"], base)? } is .Err(.InvalidRevision)
-        let passed = run_card_test_cmd(handle.path, ["git", "--version"], status.head_commit_oid)?
+        assert inspect_worktree_status(repo, .None)?.dirty_count == 0
+        let _hide = worktree_git(["-C", handle.path.clone(), "config", "status.showUntrackedFiles", "no"], .None)?
+        std.sys.write_text(std.path.join(handle.path, "untracked.txt"), "untracked\n")?
+        assert inspect_worktree_status(handle.path, .None)?.dirty_count > 0
+        let _exclude = std.path.join(repo, ".git/info/exclude")
+        std.sys.write_text(_exclude, "untracked.txt\n")?
+        assert inspect_worktree_status(handle.path, .None)?.dirty_count == 0
+        assert try { run_card_test_cmd(handle.path, ["git", "--version"], base, 300_000_000_000, .None)? } is .Err(.InvalidRevision)
+        let passed = run_card_test_cmd(handle.path, ["git", "--version"], status.head_commit_oid, 300_000_000_000, .None)?
         assert passed.passed && passed.exit_code == 0 && !passed.output_hash.is_empty()
-        let failed = run_card_test_cmd(handle.path, ["git", "rev-parse", "--verify", "nonexistent-ref-xyz"], status.head_commit_oid)?
+        assert try { run_card_test_cmd(handle.path, ["git", "update-index", "--assume-unchanged", "tracked.txt"], status.head_commit_oid, 300_000_000_000, .None)? } is .Err(.DirtyWorktree)
+        let _ = worktree_git(["-C", handle.path.clone(), "update-index", "--no-assume-unchanged", "tracked.txt"], .None)?
+        let failed = run_card_test_cmd(handle.path, ["git", "rev-parse", "--verify", "nonexistent-ref-xyz"], status.head_commit_oid, 300_000_000_000, .None)?
         assert !failed.passed && failed.exit_code != 0
+        assert try { run_card_test_cmd(handle.path, ["git", "mv", "tracked.txt", "moved.txt"], status.head_commit_oid, 300_000_000_000, .None)? } is .Err(.DirtyWorktree)
+        assert inspect_worktree_status(handle.path, .None)?.dirty_count > 0
+        let _restore = worktree_git(["-C", handle.path.clone(), "mv", "moved.txt", "tracked.txt"], .None)?
+        assert inspect_worktree_status(handle.path, .None)?.dirty_count == 0
+        assert try { run_card_test_cmd(handle.path, ["git", "--version"], status.head_commit_oid, 1, .None)? } is .Err(.InvalidTestArgv)
         std.sys.write_text(main_file, "dirty main\n")?
-        assert try { merge_card_worktree(repo, handle.branch)? } is .Err(.DirtyMainRepo)
+        assert try { merge_card_worktree(repo, handle.branch, .None)? } is .Err(.DirtyMainRepo)
         std.sys.write_text(main_file, "initial\n")?
-        let _ref = worktree_git(["-C", repo.clone(), "branch", "MERGE_HEAD", "HEAD"])?
-        let merged = merge_card_worktree(repo, handle.branch)?
+        let _ref = worktree_git(["-C", repo.clone(), "branch", "MERGE_HEAD", "HEAD"], .None)?
+        let merged = merge_card_worktree(repo, handle.branch, .None)?
         assert merged == status.head_commit_oid || merged.len() == 40
-        let _other = worktree_git(["-C", repo.clone(), "checkout", "-b", "other"])?
-        let _empty = worktree_git(["-C", repo.clone(), "commit", "--allow-empty", "-m", "other"])?
-        let _main = worktree_git(["-C", repo.clone(), "checkout", "main"])?
-        let _pending = worktree_git(["-C", repo.clone(), "merge", "--no-ff", "--no-commit", "other"])?
-        assert worktree_git(["-C", repo.clone(), "status", "--porcelain"])?.is_empty()
-        assert try { merge_card_worktree(repo, handle.branch)? } is .Err(.DirtyMainRepo)
-        let _still_pending = worktree_git(["-C", repo.clone(), "rev-parse", "--verify", "MERGE_HEAD"])?
-        let _abort = worktree_git(["-C", repo.clone(), "merge", "--abort"])?
-        assert try { remove_card_worktree(repo, repo, handle.branch, true)? } is .Err(.InvalidBranch)
-        remove_card_worktree(repo, handle.path, handle.branch, true)?
+        let _other = worktree_git(["-C", repo.clone(), "checkout", "-b", "other"], .None)?
+        let _empty = worktree_git(["-C", repo.clone(), "commit", "--allow-empty", "-m", "other"], .None)?
+        let _main = worktree_git(["-C", repo.clone(), "checkout", "main"], .None)?
+        let _pending = worktree_git(["-C", repo.clone(), "merge", "--no-ff", "--no-commit", "other"], .None)?
+        assert worktree_git(["-C", repo.clone(), "status", "--porcelain"], .None)?.is_empty()
+        assert try { merge_card_worktree(repo, handle.branch, .None)? } is .Err(.DirtyMainRepo)
+        let _still_pending = worktree_git(["-C", repo.clone(), "rev-parse", "--verify", "MERGE_HEAD"], .None)?
+        let _abort = worktree_git(["-C", repo.clone(), "merge", "--abort"], .None)?
+        assert try { remove_card_worktree(repo, repo, handle.branch, true, .None)? } is .Err(.InvalidBranch)
+        remove_card_worktree(repo, handle.path, handle.branch, true, .None)?
         assert !std.sys.Fs.exists(handle.path)?
-        assert try { worktree_git(["-C", repo, "show-ref", "--verify", "refs/heads/ai-room/card-wt-1"])? } is .Err
+        assert try { worktree_git(["-C", repo, "show-ref", "--verify", "refs/heads/ai-room/card-wt-1"], .None)? } is .Err
     }
 }
 
@@ -122,12 +137,12 @@ test "merge_card_worktree refuses detached HEAD and remove_card_worktree recover
         let repo = std.path.join(tmp.path(), "main")
         let root = std.path.join(tmp.path(), "worktrees")
         std.sys.Fs.make_dir_all(repo)?
-        let _init = worktree_git(["-c", "init.defaultBranch=main", "init", repo.clone()])?
-        let _name = worktree_git(["-C", repo.clone(), "config", "user.name", "Test"])?
-        let _email = worktree_git(["-C", repo.clone(), "config", "user.email", "test@example.com"])?
+        let _init = worktree_git(["-c", "init.defaultBranch=main", "init", repo.clone()], .None)?
+        let _name = worktree_git(["-C", repo.clone(), "config", "user.name", "Test"], .None)?
+        let _email = worktree_git(["-C", repo.clone(), "config", "user.email", "test@example.com"], .None)?
         std.sys.write_text(std.path.join(repo, "f.txt"), "v1\n")?
-        let _add = worktree_git(["-C", repo.clone(), "add", "f.txt"])?
-        let _commit = worktree_git(["-C", repo.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init"])?
+        let _add = worktree_git(["-C", repo.clone(), "add", "f.txt"], .None)?
+        let _commit = worktree_git(["-C", repo.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init"], .None)?
 
         let handle = create_card_worktree(WorktreeCreateRequest {
             repo_path: repo.clone(),
@@ -136,21 +151,21 @@ test "merge_card_worktree refuses detached HEAD and remove_card_worktree recover
             base_rev: "HEAD",
         })?
         std.sys.write_text(std.path.join(handle.path, "f.txt"), "v2\n")?
-        let _wa = worktree_git(["-C", handle.path.clone(), "add", "f.txt"])?
-        let _wc = worktree_git(["-C", handle.path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v2"])?
+        let _wa = worktree_git(["-C", handle.path.clone(), "add", "f.txt"], .None)?
+        let _wc = worktree_git(["-C", handle.path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v2"], .None)?
 
         // Detached HEAD on main repo MUST refuse merge with InvalidBranch without mutating main
-        let _det = worktree_git(["-C", repo.clone(), "checkout", "--detach", "HEAD"])?
-        assert try { merge_card_worktree(repo, handle.branch)? } is .Err(.InvalidBranch)
-        let _reatt = worktree_git(["-C", repo.clone(), "checkout", "main"])?
+        let _det = worktree_git(["-C", repo.clone(), "checkout", "--detach", "HEAD"], .None)?
+        assert try { merge_card_worktree(repo, handle.branch, .None)? } is .Err(.InvalidBranch)
+        let _reatt = worktree_git(["-C", repo.clone(), "checkout", "main"], .None)?
 
         // Delete worktree directory externally on disk -> remove_card_worktree prunes metadata & deletes branch cleanly!
         std.sys.Fs.remove_tree(handle.path)?
         assert !std.sys.Fs.exists(handle.path)?
-        remove_card_worktree(repo, handle.path, handle.branch, true)?
-        assert try { worktree_git(["-C", repo.clone(), "show-ref", "--verify", "refs/heads/ai-room/card-detach"])? } is .Err
+        remove_card_worktree(repo, handle.path, handle.branch, true, .None)?
+        assert try { worktree_git(["-C", repo.clone(), "show-ref", "--verify", "refs/heads/ai-room/card-detach"], .None)? } is .Err
         // Second call is 100% idempotent even when both dir and branch are already gone!
-        remove_card_worktree(repo, handle.path, handle.branch, true)?
+        remove_card_worktree(repo, handle.path, handle.branch, true, .None)?
 
         // After pruned cleanup, recreating the same card_id worktree succeeds!
         let recreated = create_card_worktree(WorktreeCreateRequest {
@@ -160,6 +175,6 @@ test "merge_card_worktree refuses detached HEAD and remove_card_worktree recover
             base_rev: "HEAD",
         })?
         assert std.sys.Fs.exists(recreated.path)?
-        remove_card_worktree(repo, recreated.path, recreated.branch, true)?
+        remove_card_worktree(repo, recreated.path, recreated.branch, true, .None)?
     }
 }

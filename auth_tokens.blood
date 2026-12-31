@@ -1,0 +1,123 @@
+namespace ai_room
+
+/// A configured bearer credential bound to one agent identity.
+pub struct AgentToken {
+    pub agent: str
+    pub token: std.Redacted<str>
+}
+
+priv fn valid_agent_token_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 {
+        return false
+    }
+    let bs: [u8] = s
+    for b in bs {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse comma-separated agent=token entries without including secrets in errors.
+pub fn parse_agent_tokens(raw: str) -> Result<Vec<AgentToken>, str> {
+    if raw.is_empty() || raw.len() > 65536 {
+        return .Err("AI_ROOM_AGENT_TOKENS is empty or too long")
+    }
+    let entries: Vec<AgentToken> = []
+    let bs: [u8] = raw
+    let start: u64 = 0
+    for i in 0..(bs.len() + 1) {
+        if i == bs.len() || bs[i] == ',' {
+            let eq = start
+            while eq < i && bs[eq] != '=' {
+                eq += 1
+            }
+            if eq == start || eq >= i || eq + 1 >= i {
+                return .Err("malformed AI_ROOM_AGENT_TOKENS entry")
+            }
+            let agent: view str = raw[start..eq]
+            let token: view str = raw[(eq + 1)..i]
+            if !valid_agent_token_id(agent) || !is_valid_token_bytes(token) {
+                return .Err("invalid agent ID or token in AI_ROOM_AGENT_TOKENS")
+            }
+            for entry in entries {
+                if entry.agent == agent || std.Redacted.eq_str(entry.token, token) {
+                    return .Err("duplicate agent ID or token in AI_ROOM_AGENT_TOKENS")
+                }
+            }
+            entries.push(AgentToken { agent: agent.to_owned(), token: std.Redacted.new<str>(token.to_owned()) })
+            start = i + 1
+        }
+    }
+    .Ok(entries)
+}
+
+/// Read the opt-in per-agent credentials. Invalid UTF-8 is rejected.
+pub fn read_env_agent_tokens() -> Result<Vec<AgentToken>, str> needs { std.sys.Env } {
+    match std.sys.Env.var_bytes("AI_ROOM_AGENT_TOKENS") {
+        .None => .Ok([])
+        .Some(_) => match std.sys.Env.var("AI_ROOM_AGENT_TOKENS") {
+            .None => .Err("AI_ROOM_AGENT_TOKENS must be UTF-8")
+            .Some(raw) => parse_agent_tokens(raw)
+        }
+    }
+}
+
+/// Resolve a presented bearer without exposing or comparing plain stored secrets.
+pub fn authenticated_agent(tokens: Vec<AgentToken>, presented: str) -> Option<str> {
+    if !is_valid_token_bytes(presented) {
+        return .None
+    }
+    let result: Option<str> = .None
+    for entry in tokens {
+        if std.Redacted.eq_str(entry.token, presented) {
+            result = .Some(entry.agent.clone())
+        }
+    }
+    result
+}
+
+/// Enforce identity-bearing tools before any dispatch or state changes.
+pub fn authorize_agent_tool(agent: Option<str>, name: str, arguments: str) -> bool {
+    let .Some(id) = agent else { return true }
+    if name == "solve_create" || name == "solve_approve" || name == "solve_cancel" || name == "solve_auto_run" ||
+        name == "worktree_merge" || name == "worktree_cleanup" {
+        return id == "human" || id == "orchestrator"
+    }
+    let field = if name == "solve_submit" || name == "room_post" { "author" }
+        else if name == "solve_review" { "reviewer" }
+        else if name == "solve_arbitrate" || name == "solve_dispute" { "arbiter" }
+        else if name == "solve_plan" || name == "lease_acquire" || name == "lease_release" { "agent" }
+        else if name == "solve_debate" { "speaker" }
+        else if name == "solve_synthesize" { "moderator" }
+        else { "" }
+    if field.is_empty() {
+        return true
+    }
+    let parsed = try std.json.decode<std.json.Value>(arguments)
+    let .Ok(value) = parsed else { return false }
+    let .Object { keys, values } = value else { return false }
+    let count: u64 = 0
+    let matched = false
+    for i in 0..keys.len() {
+        if keys[i] == field {
+            count += 1
+            if values[i] is .Str { value: candidate } && candidate == id {
+                matched = true
+            }
+        }
+    }
+    count == 1 && matched
+}
+
+/// Snapshot the environment for child processes without exposing room credentials.
+pub fn room_child_environment() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if !key.eq_ignore_ascii_case("AI_ROOM_TOKEN") && !key.eq_ignore_ascii_case("AI_ROOM_AGENT_TOKENS") {
+            env.push("$key=$value")
+        }
+    }
+    env
+}

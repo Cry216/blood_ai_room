@@ -74,6 +74,7 @@ pub struct OrchestratorState {
     pub snapshot: RoomUiSnapshot
     pub repo_path: str
     pub mode_label: str
+    pub auto_label: str = ""
     pub tab: u64 = 0
     pub selected: u64 = 0
     pub history_selected: u64 = 0
@@ -453,21 +454,27 @@ priv fn draw_header(
     }
     v.box(header_box) { mut v =>
         v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 1, background: th.raised }) { mut v =>
-            v.badge("AI Room", tui.Style { foreground: th.sunken, background: th.accent.foreground, bold: true })
+            let brand = if width >= 100u16 { "AI Room v1.0.0" } else { "AI Room" }
+            v.badge(brand, tui.Style { foreground: th.sunken, background: th.accent.foreground, bold: true })
             v.text_untrusted(
                 "${s.screen.repo_name} (${s.screen.branch}@${s.screen.short_commit})",
                 .{ width: .Fill, foreground: th.text.foreground, background: th.raised, bold: true },
             )
-            if web_url is .Some(url_lbl) {
+            if (s.auto_label.is_empty() || width >= 160u16) && web_url is .Some(url_lbl) {
                 v.text_untrusted(
                     url_lbl,
                     .{ foreground: th.link.foreground, background: th.raised, attributes: th.link.attributes, bold: true },
                 )
             }
-            v.text_untrusted(
-                s.mode_label,
-                .{ foreground: status_pen.foreground, background: th.raised, attributes: status_pen.attributes, bold: true },
-            )
+            if s.auto_label.is_empty() || width >= 160u16 {
+                v.text_untrusted(
+                    s.mode_label,
+                    .{ foreground: status_pen.foreground, background: th.raised, attributes: status_pen.attributes, bold: true },
+                )
+            }
+            if !s.auto_label.is_empty() {
+                v.text_untrusted(s.auto_label, .{ foreground: th.accent.foreground, background: th.raised, bold: true })
+            }
             if width >= 100u16 {
                 if is_hub {
                     if s.mode_label.contains("auth=bearer") {
@@ -2647,6 +2654,12 @@ priv fn update_live_orchestrator(
 ) -> tui.Action needs { std.sys.Fs, std.sys.Clock } {
     s.last_mutated_card = .None
     let target_card = selected_card(s)
+    if target_card is .Some(id) && hub.auto_cards.contains(id)
+        && (msg is .ApproveConfirm || msg is .CheckStale || msg is .CancelConfirm) {
+        s.confirming_cancel = false
+        s.toast = "Auto-solve is running on this card"
+        return .Redraw
+    }
     let action = update_orchestrator(mut s, msg, mut hub.store)
     let sync_id: Option<str> = if msg is .CreateCardSubmit {
         s.last_mutated_card.clone()
@@ -2735,6 +2748,7 @@ pub fn run_hub_tui(
     port: u16,
     worktrees_dir: str = "",
     test_cmd: Vec<str> = [],
+    runtime: McpHubRuntimeConfig = McpHubRuntimeConfig {},
 ) -> u8 needs {
     std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Net,
     std.sys.Poll, std.sys.Process, std.os.Libc, std.os.ExitCleanup, terminal.HostSys,
@@ -2744,14 +2758,18 @@ pub fn run_hub_tui(
         .Ok(t) => t
         .Err(_) => { std.sys.Stdio.eprintln("hub-tui invalid AI_ROOM_TOKEN"); return 2 }
     }
+    let agent_tokens = match read_env_agent_tokens() {
+        .Ok(t) => t
+        .Err(msg) => { std.sys.Stdio.eprintln(safe_cli_output(msg)); return 2 }
+    }
     let policy = match read_env_budget_policy() {
         .Ok(p) => p
         .Err(msg) => { std.sys.Stdio.eprintln(safe_cli_output("hub-tui config error: $msg")); return 2 }
     }
     let effective_wt = resolve_effective_worktrees_dir(repo_path, worktrees_dir)
-    log_runtime_config(McpHubRuntimeConfig { worktrees_dir: effective_wt.clone(), test_cmd: test_cmd.clone() })
-    let has_auth = token is .Some(_)
-    let server_mutex = try { open_mcp_http_state(db_path, repo_path, policy, effective_wt, test_cmd)? }
+    log_runtime_config(runtime)
+    let has_auth = token is .Some(_) || !agent_tokens.is_empty()
+    let server_mutex = try { open_mcp_http_state(db_path, repo_path, policy, effective_wt, test_cmd, runtime.clone())? }
     catch { e => { std.sys.Stdio.eprintln(safe_cli_output("hub-tui open failed: $e")); return 1 } }
     let state = std.sync.Shared.new_mutex<McpHttpState>(std.sync.Mutex.into_inner<McpHttpState>(move server_mutex))
     defer close_live_state(move state)
@@ -2769,7 +2787,10 @@ pub fn run_hub_tui(
         return 1
     }
     ui_state.budget_policy = policy
-    let cfg = McpHttpConfig { bearer_token: token, max_body_bytes: MAX_MCP_MESSAGE_BYTES, max_sessions: MAX_HTTP_SESSIONS }
+    if hub_auto_enabled(runtime) {
+        ui_state.auto_label = "Auto: ${hub_auto_display(runtime.auto_worker)} -> ${hub_auto_display(runtime.auto_reviewer)}"
+    }
+    let cfg = McpHttpConfig { bearer_token: token, agent_tokens, max_body_bytes: MAX_MCP_MESSAGE_BYTES, max_sessions: MAX_HTTP_SESSIONS }
     let config = tui.RunConfig { title: "AI Room - ${sanitize_terminal_label(ui_state.screen.repo_name)}" }
     let rt = tui.Runtime.new<OrchestratorMsg>(100, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let wake = terminal.WakeChannel.open()
@@ -2794,7 +2815,7 @@ pub fn run_hub_tui(
             let server = fork {
                 match listener_ch.try_recv() {
                     .Ok(srv_listener) => {
-                        provide { McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), waker) } {
+                        provide { LiveAgentRunnerExec, McpHttpLiveApp(std.sync.Shared.share<std.sync.Mutex<McpHttpState>>(state), cfg, std.sync.Sink.share<OrchestratorMsg>(sink), waker) } {
                             serve_live_mcp_on(move srv_listener, stop)
                         }
                     }

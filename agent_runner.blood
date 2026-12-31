@@ -2,6 +2,8 @@ namespace ai_room
 
 @derive(Copy, Eq, Hash, Show)
 priv enum AgentVendor { Claude, Codex, Antigravity, OpenCode, Ollama }
+@derive(Copy, Eq, Hash, Show)
+priv enum AgentRole { Plan, Work, Review }
 
 priv fn parse_agent_vendor(raw: str) -> Option<AgentVendor> {
     match std.text.ascii_lower_str(raw) {
@@ -20,9 +22,10 @@ priv struct AgentPreset {
     program: str
     model: str = ""
     extra_args: Vec<str> = []
+    explicit_binary: bool = false
     timeout_ns: u64 = 300_000_000_000
 }
-priv struct AgentRunRequest { preset: AgentPreset, worktree_path: str, prompt: str }
+priv struct AgentRunRequest { preset: AgentPreset, worktree_path: str, prompt: str, role: AgentRole = .Work, env: Option<Vec<str>> = .None }
 priv struct AgentRunResult {
     vendor: AgentVendor
     model: str
@@ -35,6 +38,7 @@ priv struct AgentRunResult {
     cost_micro_usd: u64
     usage_reported: bool
     raw_tail: str
+    stderr_tail: str = ""
 }
 @derive(Eq, Show)
 priv enum AgentRunnerError {
@@ -42,9 +46,88 @@ priv enum AgentRunnerError {
     SelfReviewForbidden, TestGateRequired, Io { detail: str }, CommandFailed { detail: str }
 }
 
+priv fn parse_agent_preset_spec_impl(spec: str, bin_override: Option<str>) -> AgentPreset fails { AgentRunnerError } {
+    let pieces = spec.split(":")
+    if pieces.is_empty() { fail AgentRunnerError.InvalidPreset }
+    let vendor = parse_agent_vendor(pieces[0]) ?? fail AgentRunnerError.InvalidPreset
+    let colon = (try spec.find(":")).ok()
+    let model = if colon is .Some(idx) { spec[idx + 1..].clone() } else { "" }
+    if colon is .Some(_) && model.is_empty() { fail AgentRunnerError.InvalidPreset }
+    let program = (bin_override ?? match vendor {
+        .Claude => "claude", .Codex => "codex", .Antigravity => "agy", .OpenCode => "opencode", .Ollama => "ollama",
+    }).clone()
+    let preset = AgentPreset { vendor, program, model, explicit_binary: bin_override is .Some(_) }
+    validate_agent_preset(preset)?
+    preset
+}
+priv fn parse_agent_preset_spec(spec: str, bin_override: Option<str>) -> Result<AgentPreset, AgentRunnerError> {
+    try { parse_agent_preset_spec_impl(spec, bin_override)? }
+}
+priv fn format_agent_preset_display(preset: AgentPreset) -> str {
+    let vendor = agent_vendor_name(preset.vendor)
+    if preset.model.is_empty() { vendor } else { "$vendor:${preset.model}" }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AutoReviewJson {
+    accept: bool
+    edge_cases_checked: bool
+    feedback: str
+}
+priv struct AutoReviewVerdict {
+    accept: bool = false
+    edge_cases_checked: bool = false
+    feedback: str = ""
+}
+priv fn parse_auto_review_verdict(reply_text: str) -> AutoReviewVerdict {
+    let text = reply_text.trim()
+    let rejected = AutoReviewVerdict { feedback: "Missing or ambiguous review verdict" }
+    if text.is_empty() || text.len() > 32768 { return rejected }
+    if text.starts_with("{") {
+        let value = (try std.json.Value.parse(text)).ok() ?? return rejected
+        if !(value is .Object { keys, .. } && keys.len() == 3) { return rejected }
+        let obj_keys = match value { .Object { keys, .. } => keys, _ => return rejected }
+        let seen_accept: u64 = 0
+        let seen_edges: u64 = 0
+        let seen_feedback: u64 = 0
+        for i in 0..obj_keys.len() {
+            let key = obj_keys[i]
+            if key == "accept" { seen_accept += 1 }
+            else if key == "edge_cases_checked" { seen_edges += 1 }
+            else if key == "feedback" { seen_feedback += 1 }
+            else { return rejected }
+        }
+        if seen_accept != 1 || seen_edges != 1 || seen_feedback != 1 { return rejected }
+        let parsed = (try std.json.decode<AutoReviewJson>(text)).ok() ?? return rejected
+        return AutoReviewVerdict {
+            accept: parsed.accept && parsed.edge_cases_checked,
+            edge_cases_checked: parsed.edge_cases_checked, feedback: agent_clean_text(parsed.feedback, 4096),
+        }
+    }
+    let verdict: Option<bool> = .None
+    let edges: Option<bool> = .None
+    for line in text.lines() {
+        let line = line.trim()
+        if line.starts_with("VERDICT:") {
+            if verdict is .Some(_) { return rejected }
+            verdict = match line { "VERDICT: ACCEPT" => .Some(true), "VERDICT: REWORK" => .Some(false), _ => return rejected }
+        } else if line.starts_with("EDGE_CASES_CHECKED:") {
+            if edges is .Some(_) { return rejected }
+            edges = match line { "EDGE_CASES_CHECKED: true" => .Some(true), "EDGE_CASES_CHECKED: false" => .Some(false), _ => return rejected }
+        } else if !line.is_empty() {
+            return rejected
+        }
+    }
+    let accepted = verdict ?? return rejected
+    let checked = edges ?? return rejected
+    AutoReviewVerdict { accept: accepted && checked, edge_cases_checked: checked, feedback: agent_clean_text(text, 4096) }
+}
+
 priv fn validate_agent_preset(preset: AgentPreset) fails { AgentRunnerError } {
     let program = preset.program.trim()
-    if program.is_empty() || program != preset.program || preset.extra_args.len() > 16
+    if program.is_empty() || program != preset.program || program.starts_with("-")
+        || preset.model.starts_with("-") || preset.model != preset.model.trim() || preset.extra_args.len() > 16
         || preset.timeout_ns == 0 || preset.timeout_ns > 1_800_000_000_000 {
         fail AgentRunnerError.InvalidPreset
     }
@@ -52,8 +135,12 @@ priv fn validate_agent_preset(preset: AgentPreset) fails { AgentRunnerError } {
     let basename = std.text.ascii_lower_str(parts[parts.len() - 1])
     let forbidden: [str; 9] = ["sh", "bash", "zsh", "dash", "fish", "cmd", "cmd.exe", "powershell", "powershell.exe"]
     let blocked = basename == "pwsh" || basename == "pwsh.exe"
+        || basename == "sh.exe" || basename == "bash.exe" || basename == "zsh.exe"
+        || basename == "dash.exe" || basename == "fish.exe" || basename == "wsl"
+        || basename == "wsl.exe" || basename == "wscript.exe" || basename == "cscript.exe"
+        || basename == "wscript" || basename == "cscript"
     for name in forbidden { if basename == name { blocked = true } }
-    if blocked {
+    if blocked || basename.is_empty() || basename.ends_with(".cmd") || basename.ends_with(".bat") {
         fail AgentRunnerError.InvalidPreset
     }
     for i in 0..program.len() {
@@ -73,8 +160,15 @@ priv fn validate_agent_preset(preset: AgentPreset) fails { AgentRunnerError } {
     if preset.vendor == .Ollama && preset.model.trim().is_empty() { fail AgentRunnerError.InvalidPreset }
 }
 
-priv fn build_agent_argv(preset: AgentPreset, prompt: str) -> Vec<str> fails { AgentRunnerError } {
+// The default print/JSON flags for these two vendors do not select a read-only
+// role. Operators must supply an adapter enforcing it before automated use.
+priv fn agent_advisory_enabled(preset: AgentPreset) -> bool {
+    (preset.vendor != .Antigravity && preset.vendor != .OpenCode) || preset.explicit_binary
+}
+
+priv fn build_agent_argv(preset: AgentPreset, role: AgentRole, prompt: str) -> Vec<str> fails { AgentRunnerError } {
     validate_agent_preset(preset)?
+    if preset.vendor == .Ollama && role == .Work { fail AgentRunnerError.InvalidPreset }
     if prompt.trim().is_empty() || prompt.len() > 65_536 { fail AgentRunnerError.InvalidPrompt }
     for i in 0..prompt.len() { if prompt.byte(i) == 0 { fail AgentRunnerError.InvalidPrompt } }
     let args: Vec<str> = match preset.vendor {
@@ -83,6 +177,14 @@ priv fn build_agent_argv(preset: AgentPreset, prompt: str) -> Vec<str> fails { A
         .Antigravity => ["--print"],
         .OpenCode => ["run", "--format", "json"],
         .Ollama => ["run", preset.model.clone(), prompt.clone()],
+    }
+    if preset.vendor == .Claude {
+        args.push("--permission-mode")
+        args.push(if role == .Work { "acceptEdits" } else { "plan" })
+    }
+    if preset.vendor == .Codex {
+        args.push("-s")
+        args.push(if role == .Work { "workspace-write" } else { "read-only" })
     }
     if !preset.model.is_empty() && preset.vendor != .Ollama {
         args.push(if preset.vendor == .Claude || preset.vendor == .Antigravity { "--model" } else { "-m" })
@@ -100,15 +202,34 @@ priv struct ParsedAgentUsage {
     output_tokens: u64 = 0
     cost_micro_usd: u64 = 0
     usage_reported: bool = false
+    incomplete_reply: bool = false
 }
 
 priv fn agent_clean_text(raw: str, limit: u64) -> str {
     let out = ""
     for c in raw.chars() {
-        if out.len() + 4 > limit { break }
+        let ch = ""
         if (c < 32 && c != 9 && c != 10 && c != 13) || c == 127
-            || (c >= 0x80 && c <= 0x9F) { out.push("?") }
-        else { std.text.push_char(mut out, c) }
+            || (c >= 0x80 && c <= 0x9F) { ch.push("?") }
+        else { std.text.push_char(mut ch, c) }
+        if out.len() + ch.len() > limit { break }
+        out.push(ch)
+    }
+    out
+}
+priv fn agent_collapse_text(raw: str, limit: u64) -> str {
+    let start = if raw.len() > limit { raw.len() - limit } else { 0 }
+    while !raw.is_char_boundary(start) { start += 1 }
+    let clean = agent_clean_text(raw[start..].clone(), limit)
+    let out = ""
+    let space = false
+    for c in clean.chars() {
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            space = !out.is_empty()
+        } else {
+            if space { out.push(" "); space = false }
+            std.text.push_char(mut out, c)
+        }
     }
     out
 }
@@ -120,10 +241,10 @@ priv fn agent_json_u64(value: std.json.Value, key: str) -> Option<u64> {
 }
 priv fn agent_json_usd_cost(value: std.json.Value, key: str) -> Option<u64> {
     let usd = (value.get_view(key) ?? return .None).as_f64() ?? return .None
-    if usd <= 0.0 { return .Some(0) }
+    if !(usd > 0.0) { return .Some(0) }
     let micros = usd * 1_000_000.0
     if micros >= 18_446_744_073_709_551_615.0 { return .Some(std.u64.MAX) }
-    .Some(micros.to_u64())
+    .Some((micros + 0.5).to_u64())
 }
 priv fn agent_json_cost(value: std.json.Value) -> Option<u64> {
     agent_json_usd_cost(value, "total_cost_usd")
@@ -133,13 +254,25 @@ priv fn agent_saturating_add(a: u64, b: u64) -> u64 {
 }
 priv fn agent_read_usage(mut parsed: ParsedAgentUsage, value: std.json.Value) {
     let usage = value.get_view("usage") ?? value.get_view("token_usage") ?? return
-    if (usage.get_view("input_tokens") ?? return).as_u64() is .Some(n) {
-        parsed.input_tokens = n; parsed.usage_reported = true
+    if agent_json_u64(usage, "input_tokens") is .Some(n) {
+        parsed.input_tokens = agent_saturating_add(parsed.input_tokens, n); parsed.usage_reported = true
     }
-    if (usage.get_view("output_tokens") ?? return).as_u64() is .Some(n) {
-        parsed.output_tokens = n; parsed.usage_reported = true
+    if agent_json_u64(usage, "output_tokens") is .Some(n) {
+        parsed.output_tokens = agent_saturating_add(parsed.output_tokens, n); parsed.usage_reported = true
     }
 }
+priv fn agent_collect_reply(mut parsed: ParsedAgentUsage, text: str, append: bool) {
+    if text.is_empty() { return }
+    if !append && !parsed.reply_text.is_empty() {
+        // Keep separate JSONL messages distinct. A later ACCEPT must never
+        // overwrite a previous conflicting verdict.
+        if parsed.reply_text.len() < 32_768 { parsed.reply_text.push("\n") }
+    }
+    let room = 32_768 - parsed.reply_text.len()
+    if text.len() > room { parsed.incomplete_reply = true }
+    parsed.reply_text.push(agent_clean_text(text, room))
+}
+
 priv fn agent_apply_json(mut parsed: ParsedAgentUsage, vendor: AgentVendor, value: std.json.Value) {
     let model = agent_json_str(value, "model")
     if !model.is_empty() { parsed.model = agent_clean_text(model, 4096) }
@@ -157,18 +290,17 @@ priv fn agent_apply_json(mut parsed: ParsedAgentUsage, vendor: AgentVendor, valu
     let reply = if reply.is_empty() { agent_json_str(value, "content") } else { reply }
     let reply = if reply.is_empty() { agent_json_str(value, "text") } else { reply }
     let reply = if reply.is_empty() { agent_json_str(value, "message") } else { reply }
-    if !reply.is_empty() { parsed.reply_text = agent_clean_text(reply, 32_768) }
+    agent_collect_reply(mut parsed, reply, false)
     if value.get_view("item") is .Some(item) {
         let item_text = agent_json_str(item, "text")
-        if !item_text.is_empty() { parsed.reply_text = agent_clean_text(item_text, 32_768) }
+        let kind = agent_json_str(item, "type")
+        if kind == "agent_message" || kind.is_empty() { agent_collect_reply(mut parsed, item_text, false) }
     }
     agent_read_usage(mut parsed, value)
     if vendor == .OpenCode && value.get_view("part") is .Some(part) {
         if agent_json_str(part, "type") == "text" {
             let text = agent_json_str(part, "text")
-            if !text.is_empty() && parsed.reply_text.len() < 32_768 {
-                parsed.reply_text.push(agent_clean_text(text, 32_768 - parsed.reply_text.len()))
-            }
+            agent_collect_reply(mut parsed, text, true)
         }
         if part.get_view("tokens") is .Some(tokens) {
             if agent_json_u64(tokens, "input") is .Some(n) {
@@ -214,51 +346,71 @@ priv fn parse_agent_output(vendor: AgentVendor, stdout_raw: str) -> ParsedAgentU
     if (try std.json.Value.parse(stdout_raw)) is .Ok(value) {
         agent_apply_json(mut parsed, vendor, value)
         if !parsed.reply_text.is_empty() || parsed.usage_reported {
-            parsed.reply_text = parsed.reply_text.trim().clone()
+            parsed.reply_text = if parsed.incomplete_reply { "" } else { parsed.reply_text.trim().clone() }
             return parsed
         }
     }
     let found = false
+    let non_json = false
     for line in stdout_raw.lines() {
         if (try std.json.Value.parse(line)) is .Ok(value) {
             found = true
             agent_apply_json(mut parsed, vendor, value)
-        }
+        } else if !line.trim().is_empty() { non_json = true }
     }
-    if !found || parsed.reply_text.is_empty() { parsed.reply_text = agent_clean_text(stdout_raw, 32_768) }
-    parsed.reply_text = parsed.reply_text.trim().clone()
+    if non_json && found { parsed.incomplete_reply = true }
+    if !found || parsed.reply_text.is_empty() { agent_collect_reply(mut parsed, stdout_raw, false) }
+    parsed.reply_text = if parsed.incomplete_reply { "" } else { parsed.reply_text.trim().clone() }
     parsed
 }
 
 priv fn run_agent_in_worktree(req: AgentRunRequest) -> AgentRunResult
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { AgentRunnerError } {
-    let args = build_agent_argv(req.preset, req.prompt)?
+    let args = build_agent_argv(req.preset, req.role, req.prompt)?
     let stat = try { std.sys.Fs.stat(req.worktree_path)? } catch {
         std.sys.IoError { .. } => fail AgentRunnerError.InvalidWorktree
     }
     if stat.kind != .Dir { fail AgentRunnerError.InvalidWorktree }
     let start = std.sys.Clock.now()
     let cmd = std.sys.command(req.preset.program)
+    cmd.env = req.env.clone()
     cmd.args = args
     cmd.cwd = req.worktree_path.clone()
     cmd.timeout_ns = req.preset.timeout_ns
     let out = try { std.sys.run_bytes(cmd, 1_048_576)? } catch {
         std.sys.IoError { path, kind } => fail AgentRunnerError.Io { detail: "$path: $kind" }
     }
-    if out.timed_out || out.spawn is .Some(_) {
+    if out.spawn is .Some(_) && !out.timed_out {
         fail AgentRunnerError.CommandFailed { detail: "agent timeout or spawn error" }
     }
-    let exit_code: i32 = match out.status {
+    let exit_code: i32 = if out.timed_out { -1 } else { match out.status {
         .Code { code } => code.to_i32(), .Signal { .. } | .Unknown => -1,
-    }
+    } }
     let raw = std.text.from_utf8_lossy(out.stdout.view_of())
-    let usage = parse_agent_output(req.preset.vendor, raw)
+    let stderr = agent_collapse_text(std.text.from_utf8_lossy(out.stderr.view_of()), 4096)
+    agent_finish_capture(req.preset, raw, stderr, exit_code, (std.sys.Clock.now() - start) / 1_000_000, out.timed_out, out.truncated)
+}
+
+priv fn agent_finish_capture(preset: AgentPreset, raw: str, stderr: str, exit_code: i32, duration_ms: u64,
+    timed_out: bool, truncated: bool) -> AgentRunResult {
+    let usage = parse_agent_output(preset.vendor, raw)
     AgentRunResult {
-        vendor: req.preset.vendor, model: if usage.model.is_empty() { req.preset.model.clone() } else { usage.model },
-        exit_code, passed: exit_code == 0, duration_ms: (std.sys.Clock.now() - start) / 1_000_000,
-        reply_text: usage.reply_text, input_tokens: usage.input_tokens, output_tokens: usage.output_tokens,
+        vendor: preset.vendor, model: if usage.model.is_empty() { preset.model.clone() } else { usage.model },
+        exit_code, passed: !timed_out && exit_code == 0, duration_ms,
+        reply_text: if truncated || timed_out { "" } else { usage.reply_text }, input_tokens: usage.input_tokens, output_tokens: usage.output_tokens,
         cost_micro_usd: usage.cost_micro_usd, usage_reported: usage.usage_reported,
-        raw_tail: agent_clean_text(raw, 4096).replace("\t", " ").replace("\n", " ").replace("\r", " ").trim().clone(),
+        stderr_tail: stderr.clone(),
+        raw_tail: if timed_out && stderr.is_empty() { "agent timed out" }
+            else if raw.is_empty() || exit_code != 0 { stderr } else { agent_collapse_text(raw, 4096) },
+    }
+}
+
+pub shareable service AgentRunnerExec default LiveAgentRunnerExec {
+    fn run(req: AgentRunRequest) -> AgentRunResult fails { AgentRunnerError }
+}
+priv layer LiveAgentRunnerExec: AgentRunnerExec needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    fn run(req: AgentRunRequest) -> AgentRunResult fails { AgentRunnerError } {
+        run_agent_in_worktree(req)?
     }
 }
 

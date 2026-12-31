@@ -36,23 +36,73 @@ priv fn auto_verify_event(cfg: AutoRunConfig, action: AutoVerifyAction) -> AutoR
         .Cancel | .Idle => .Cancel,
     }
 }
+// Independent specification. The production transition is exercised only by the SUT.
 priv fn auto_verify_next(m: AutoVerifyModel, s: AutoRunState, action: AutoVerifyAction) -> Option<AutoRunState> {
     if auto_verify_terminal(s) { return if action == .Idle { .Some(s) } else { .None } }
-    if action == .Idle || (action == .PlanB && s.plan_b_done) { return .None }
+    let n = s
     let cfg = m.cfg
-    if m.self_review_mutant { cfg.require_cross_vendor = false; cfg.reviewer_vendor = cfg.worker_vendor }
-    let event = auto_verify_event(cfg, action)
-    if event is .TestDone { .. } { event = .TestDone { rev: s.head_rev, passed: action == .TestPass } }
-    let state = s
-    let result = try { auto_orchestrator_step(cfg, mut state, event)? }
-    let next = result.ok() ?? return .None
-    if m.skip_blind_plan_mutant && action == .Start && cfg.blind_mode { next.stage = .Implementing }
-    if m.stale_test_mutant && (action == .Work2 || action == .Work3) && s.test_passed {
-        next.test_passed = true
-        next.tested_rev = s.tested_rev
-        next.stage = .Reviewing
+    match action {
+        .Idle => return .None,
+        .Cancel => { n.stage = .Halted }
+        .Start => {
+            if s.stage != .Idle || (cfg.require_cross_vendor && cfg.worker_vendor == cfg.reviewer_vendor && !m.self_review_mutant) { return .None }
+            n.stage = if cfg.blind_mode && !m.skip_blind_plan_mutant { .PlanningA } else { .Implementing }
+        }
+        .PlanA => {
+            if s.stage != .PlanningA { return .None }
+            n.plan_a_done = true
+            n.stage = .PlanningB
+        }
+        .PlanB => {
+            if s.stage != .PlanningB || s.plan_b_done
+                || (cfg.require_cross_vendor && cfg.planner_b_vendor == cfg.worker_vendor) { return .None }
+            n.plan_b_done = true
+        }
+        .Approve => {
+            if s.stage != .PlanningB || !s.plan_a_done || !s.plan_b_done { return .None }
+            n.plan_approved = true
+            n.stage = .Implementing
+        }
+        .Work1 | .Work2 | .Work3 => {
+            let rev: u8 = if action == .Work1 { 1 } else if action == .Work2 { 2 } else { 3 }
+            if s.stage != .Implementing && s.stage != .Reworking && s.stage != .Reviewing { return .None }
+            if s.stage == .Reviewing && rev <= s.head_rev { return .None }
+            n.head_rev = rev
+            n.last_worker = .Some(cfg.worker_vendor)
+            n.tested_rev = 0
+            n.test_passed = false
+            n.stage = if cfg.test_cmd_enabled { .Testing } else { .Reviewing }
+            if m.stale_test_mutant && s.test_passed && rev > s.head_rev {
+                n.tested_rev = s.tested_rev
+                n.test_passed = true
+                n.stage = .Reviewing
+            }
+        }
+        .TestPass | .TestFail => {
+            if s.stage != .Testing { return .None }
+            if action == .TestPass {
+                n.tested_rev = s.head_rev
+                n.test_passed = true
+                n.stage = .Reviewing
+            } else {
+                n.tested_rev = 0
+                n.test_passed = false
+                if s.reworks >= cfg.max_reworks { n.stage = .Escalated }
+                else { n.reworks += 1; n.stage = .Reworking }
+            }
+        }
+        .ReviewYes | .ReviewNo => {
+            if s.stage != .Reviewing { return .None }
+            let reviewer = if m.self_review_mutant { cfg.worker_vendor } else { cfg.reviewer_vendor }
+            if cfg.require_cross_vendor && s.last_worker == .Some(reviewer) && !m.self_review_mutant { return .None }
+            if cfg.test_cmd_enabled && (!s.test_passed || s.tested_rev != s.head_rev) { return .None }
+            n.last_reviewer = .Some(reviewer)
+            if action == .ReviewYes { n.stage = .ReadyToMerge }
+            else if s.reworks >= cfg.max_reworks { n.stage = .Escalated }
+            else { n.reworks += 1; n.stage = .Reworking }
+        }
     }
-    .Some(next)
+    .Some(n)
 }
 impl verify.Model<AutoRunState, AutoVerifyAction> for AutoVerifyModel {
     fn init(_m: Self, mut out: Vec<AutoRunState>) { out.push(AutoRunState {}) }

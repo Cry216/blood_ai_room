@@ -1,0 +1,160 @@
+namespace ai_room
+
+test "per-agent credentials reject malformed and duplicate entries" {
+    for raw in ["", "a=", "=x", "a=x,", ",a=x", "a=x,,b=y", "a=x,b=x", "a=x,a=y", "a b=x", "a= x", "a=x\u{0}y", "a=x\ny"] {
+        assert parse_agent_tokens(raw) is .Err(_)
+    }
+    let tokens = match parse_agent_tokens("claude=abc,codex=def,human=xyz") {
+        .Ok(t) => t
+        .Err(_) => { assert false
+            return
+        }
+    }
+    assert authenticated_agent(tokens, "abc") == .Some("claude")
+    assert authenticated_agent(tokens, "def") == .Some("codex")
+    assert authenticated_agent(tokens, "wrong") is .None
+    assert authenticated_agent(tokens, "") is .None
+}
+
+test "per-agent tools require matching identities and human approval" {
+    assert authorize_agent_tool(.Some("claude"), "solve_submit", r#"{"author":"claude"}"#)
+    assert !authorize_agent_tool(.Some("claude"), "solve_submit", r#"{"author":"cursor"}"#)
+    assert !authorize_agent_tool(.Some("claude"), "solve_review", r#"{"reviewer":"cursor"}"#)
+    assert authorize_agent_tool(.Some("cursor"), "solve_review", r#"{"reviewer":"cursor"}"#)
+    assert !authorize_agent_tool(.Some("claude"), "solve_dispute", r#"{"arbiter":"cursor"}"#)
+    assert !authorize_agent_tool(.Some("claude"), "room_post", r#"{"author":"claude","author":"cursor"}"#)
+    assert !authorize_agent_tool(.Some("claude"), "solve_plan", "{}")
+    for tool in ["solve_plan", "lease_acquire", "lease_release"] {
+        assert !authorize_agent_tool(.Some("claude"), tool, r#"{"agent":"cursor"}"#)
+        assert authorize_agent_tool(.Some("claude"), tool, r#"{"agent":"claude"}"#)
+    }
+    assert !authorize_agent_tool(.Some("claude"), "solve_arbitrate", r#"{"arbiter":"cursor"}"#)
+    assert !authorize_agent_tool(.Some("claude"), "solve_debate", r#"{"speaker":"cursor"}"#)
+    assert !authorize_agent_tool(.Some("claude"), "solve_synthesize", r#"{"moderator":"cursor"}"#)
+    for tool in ["solve_create", "solve_approve", "solve_cancel", "solve_auto_run", "worktree_merge", "worktree_cleanup"] {
+        assert !authorize_agent_tool(.Some("claude"), tool, "{}")
+        assert authorize_agent_tool(.Some("orchestrator"), tool, "{}")
+    }
+    assert !authorize_agent_tool(.Some("claude"), "solve_approve", "{}")
+    assert !authorize_agent_tool(.Some("claude"), "solve_auto_run", "{}")
+    assert authorize_agent_tool(.Some("human"), "solve_approve", "{}")
+    assert authorize_agent_tool(.None, "solve_submit", r#"{"author":"any"}"#)
+}
+test "auto CLI rejects unsafe or incomplete configurations" {
+    assert parse_start_cli_args(["--auto-worker", "sh", "--auto-reviewer", "codex"], 0) is .Err(_)
+    assert parse_start_cli_args(["--auto-worker", "ollama:qwen2.5-coder:3b", "--auto-reviewer", "codex"], 0) is .Err(_)
+    assert parse_start_cli_args(["--auto-worker", "claude", "--auto-reviewer", "claude"], 0) is .Err(_)
+    assert parse_start_cli_args(["--auto-worker-bin", "git"], 0) is .Err(_)
+    assert parse_start_cli_args(["--auto-reviewer-bin", "git"], 0) is .Err(_)
+    assert parse_start_cli_args(["--auto-worker", "--auto-reviewer", "codex"], 0) is .Err(_)
+    assert parse_start_cli_args(["--test-timeout", "5"], 0) is .Err(_)
+    assert parse_start_cli_args(["--test-timeout", "1801"], 0) is .Err(_)
+    assert parse_start_cli_args(["--test-timeout", "-10"], 0) is .Err(_)
+    let parsed = parse_start_cli_args(["--auto-worker", "claude", "--auto-reviewer", "ollama:qwen2.5-coder:3b", "--test-timeout", "1800"], 0)
+    let .Ok(cfg) = parsed else { assert false
+        return }
+    assert cfg.runtime.test_timeout_secs == 1800
+    assert hub_auto_cross_vendor(cfg.runtime)
+    assert parse_start_cli_args(["--auto-worker", "claude", "--auto-reviewer", "claude", "--auto-allow-same-vendor"], 0) is .Ok(_)
+}
+priv fn auth_test_call(url: str, token: str, tool: str, args: str) -> Result<std.json.Value, str> needs { http.Client } {
+    let req = try { http_test_post_mcp(url, mcp_test_modern_tool_call("1", tool, args), token)? } catch { e => return .Err("$e") }
+    let resp = try { http.Client.execute(req)? } catch { e => return .Err("$e") }
+    if resp.status != 200 { return .Err("HTTP ${resp.status}") }
+    let rpc = try { jsonrpc.parse_response_bytes(resp.bytes())? } catch { e => return .Err("$e") }
+    try { .Ok(mcp_test_result_val(rpc)?) } catch { e => .Err("$e") }
+}
+
+priv fn auth_test_client(port: u16) -> Result<(), str> needs { http.Client } {
+    let url = "http://127.0.0.1:$port/mcp"
+    let create = auth_test_call(url, "human-secret", "solve_create", r#"{"card_id":"identity-card","goal":"Verify identity","mode":"normal","scope":["src/budget.txt"]}"#)?
+    if mcp_test_is_tool_error(create) { return .Err("create: ${mcp_test_first_text(create)}") }
+    let spoof = auth_test_call(url, "claude-secret", "solve_submit", r#"{"card_id":"identity-card","author":"cursor","summary":"Spoof"}"#)?
+    if !mcp_test_is_tool_error(spoof) || !mcp_test_first_text(spoof).contains("IdentityMismatch") {
+        return .Err("spoofed submit was not rejected")
+    }
+    let submit = auth_test_call(url, "claude-secret", "solve_submit", r#"{"card_id":"identity-card","author":"claude","summary":"Implementation","citations":[{"path":"src/budget.txt","start_line":9,"end_line":12,"quote":"if calls_used >= max_calls:"}]}"#)?
+    if mcp_test_is_tool_error(submit) { return .Err("submit: ${mcp_test_first_text(submit)}") }
+    let self_review = auth_test_call(url, "claude-secret", "solve_review", r#"{"card_id":"identity-card","reviewer":"cursor","action":"begin"}"#)?
+    if !mcp_test_is_tool_error(self_review) || !mcp_test_first_text(self_review).contains("IdentityMismatch") {
+        return .Err("spoofed review was not rejected")
+    }
+    let review = auth_test_call(url, "cursor-secret", "solve_review", r#"{"card_id":"identity-card","reviewer":"cursor","action":"begin"}"#)?
+    if mcp_test_is_tool_error(review) { return .Err("review: ${mcp_test_first_text(review)}") }
+    let accepted = auth_test_call(url, "cursor-secret", "solve_review", r#"{"card_id":"identity-card","reviewer":"cursor","accept":true}"#)?
+    if mcp_test_is_tool_error(accepted) || !std.json.encode(accepted).contains("accepted") {
+        return .Err("authentic reviewer could not accept the revision")
+    }
+    .Ok(())
+}
+
+test "per-agent HTTP tokens cannot impersonate a worker or reviewer" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_identity_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = create_sample_fixture_repo(tmp.path())?
+        let db = std.path.join(tmp.path(), "identity.db")
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic<bool>(move stop)
+        let port_ch = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release<u16>(move port_ch)
+        let (client_res, server_ok) = scope {
+            let server = fork {
+                let srv_stop = stop.share()
+                defer std.sync.Shared.release_atomic<bool>(move srv_stop)
+                let ok = false
+                match try http.listen(0) {
+                    .Ok(listener) => {
+                        defer std.sys.Net.close_quiet(move listener)
+                        match try std.sys.Net.local_port(listener) {
+                            .Ok(port) => {
+                                match try open_mcp_http_state(db, repo) {
+                                    .Ok(state) => {
+                                        let tokens = match parse_agent_tokens("claude=claude-secret,cursor=cursor-secret,human=human-secret") {
+                                            .Ok(t) => t
+                                            .Err(_) => []
+                                        }
+                                        let cfg = McpHttpConfig { agent_tokens: tokens }
+                                        let _ = port_ch.try_send(port)
+                                        ok = provide { LiveAgentRunnerExec, McpHttpApp(move state, cfg) } {
+                                            serve_concurrent_until_flag(listener, srv_stop, MAX_MCP_MESSAGE_BYTES).is_ok()
+                                        }
+                                    }
+                                    .Err(_) => { let _ = port_ch.try_send(0u16) }
+                                }
+                            }
+                            .Err(_) => { let _ = port_ch.try_send(0u16) }
+                        }
+                    }
+                    .Err(_) => { let _ = port_ch.try_send(0u16) }
+                }
+                ok
+            }
+            let port = (try port_ch.recv()).ok() ?? 0u16
+            let result: Result<(), str> = if port == 0 { .Err("server failed") } else { auth_test_client(port) }
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |a: std.sync.Atomic<bool>| {
+                a.store(true, std.sync.Ordering.Release)
+            })
+            let ok = server.join_ok()
+            (result, ok)
+        }
+        assert client_res is .Ok(())
+        assert server_ok
+    }
+}
+
+test "subprocess snapshot excludes room bearer credentials including Windows key casing" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("AI_ROOM_TOKEN", "private-one")
+        std.sys.Env.Test.set("ai_room_agent_tokens", "human=private-two")
+        std.sys.Env.Test.set("SAFE_CHILD_SETTING", "present")
+        let env = room_child_environment()
+        assert env.contains("SAFE_CHILD_SETTING=present")
+        for entry in env { assert !entry.contains("private-") }
+    }
+}

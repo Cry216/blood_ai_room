@@ -1,6 +1,7 @@
 #!/bin/sh
-# Blood AI Room v0.6.0 live demo — run while ai_room owns the room database for a local Git repository.
+# Blood AI Room v1.0.0 live demo — run while ai_room owns the room database for a local Git repository.
 set -eu
+printf '%s\n' 'Blood AI Room v1.0.0 demo (simulated agents and usage)'
 
 fast=0
 if [ "${1-}" = --fast ]; then fast=1; shift; fi
@@ -100,6 +101,7 @@ step 'Claude acquired file lease' lease_acquire "{\"card_id\":\"$fix\",\"path\":
 step 'Verified revision submitted (budget charged)' solve_submit "{\"card_id\":\"$fix\",\"author\":\"claude\",\"summary\":\"Read the tracked source at HEAD and documented its first line for review; no repository files were changed.\",\"citations\":$cites_json,\"model\":\"demo-claude\",\"input_tokens\":1200,\"output_tokens\":350,\"cost_micro_usd\":4200}"
 step 'Handoff posted' room_post "{\"author\":\"claude\",\"to_agent\":\"cursor\",\"kind\":\"handoff\",\"card_id\":\"$fix\",\"body\":\"@cursor Please independently review the HEAD-verified citation.\"}"
 step 'Cursor accepted revision' solve_review "{\"card_id\":\"$fix\",\"reviewer\":\"cursor\",\"accept\":true,\"edge_cases_checked\":true}"
+step 'Handoff summary generated' solve_handoff_summary "{\"card_id\":\"$fix\"}"
 step 'Claude released file lease' lease_release "{\"path\":$path_json,\"agent\":\"claude\"}"
 step 'Blind card opened' solve_create "{\"card_id\":\"$blind\",\"goal\":\"Compare independent approaches to the tracked file\",\"mode\":\"blind\",\"scope\":[$path_json]}"
 step 'Claude proposed a blind plan' solve_plan "{\"card_id\":\"$blind\",\"agent\":\"claude\",\"hash\":\"claude-$id\",\"plan_text\":\"1. Validate HEAD line bounds before reading.\\n2. Verify non-empty verbatim quotes against the tracked blob.\\n3. Add regression tests for empty and single-line files.\",\"edge_cases\":\"Empty and short files; validate HEAD line bounds\"}"

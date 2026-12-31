@@ -1,10 +1,11 @@
-# Blood AI Room v0.6.0 live demo — run while ai_room owns the room database for a local Git repository.
+# Blood AI Room v1.0.0 live demo — run while ai_room owns the room database for a local Git repository.
 param(
     [string]$BinaryPath,
     [string]$Url,
     [switch]$Fast
 )
 $ErrorActionPreference = 'Stop'
+Write-Host 'Blood AI Room v1.0.0 demo (simulated agents and usage)'
 if (-not $BinaryPath) { $BinaryPath = if ($env:AI_ROOM_BIN) { $env:AI_ROOM_BIN } else { '.\ai_room.exe' } }
 if (-not $Url) { $Url = if ($env:AI_ROOM_URL) { $env:AI_ROOM_URL } else { 'http://127.0.0.1:8300/mcp' } }
 if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf) -and -not (Get-Command $BinaryPath -ErrorAction SilentlyContinue)) {
@@ -58,6 +59,7 @@ Step 'Verified revision submitted (budget charged)' solve_submit @{
 }
 Step 'Handoff posted' room_post @{ author = 'claude'; to_agent = 'cursor'; kind = 'handoff'; card_id = $fix; body = '@cursor Please independently review the HEAD-verified citation.' }
 Step 'Cursor accepted revision' solve_review @{ card_id = $fix; reviewer = 'cursor'; accept = $true; edge_cases_checked = $true }
+Step 'Handoff summary generated' solve_handoff_summary @{ card_id = $fix }
 Step 'Claude released file lease' lease_release @{ path = $path; agent = 'claude' }
 Step 'Blind card opened' solve_create @{ card_id = $blind; goal = 'Compare independent approaches to the tracked file'; mode = 'blind'; scope = @($path) }
 Step 'Claude proposed a blind plan' solve_plan @{

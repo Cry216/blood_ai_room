@@ -8,6 +8,7 @@ priv enum WorktreeError {
     InvalidTestArgv
     AlreadyExists
     DirtyMainRepo
+    DirtyWorktree
     InvalidTransition
     Io { detail: str }
     CommandFailed { detail: str }
@@ -57,6 +58,14 @@ priv fn validate_worktree_card_id(card_id: str) -> str fails { WorktreeError } {
 
 priv fn validate_test_argv(argv: [str]) fails { WorktreeError } {
     if argv.is_empty() || argv.len() > 32 || argv[0].is_empty() { fail WorktreeError.InvalidTestArgv }
+    let parts = argv[0].replace("\\", "/").split("/")
+    let name = std.text.ascii_lower_str(parts[parts.len() - 1])
+    if name.is_empty() || name.ends_with(".cmd") || name.ends_with(".bat") { fail WorktreeError.InvalidTestArgv }
+    for shell in ["sh", "sh.exe", "bash", "bash.exe", "zsh", "zsh.exe", "dash", "dash.exe",
+        "fish", "fish.exe", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+        "wsl", "wsl.exe", "wscript", "wscript.exe", "cscript", "cscript.exe"] {
+        if name == shell { fail WorktreeError.InvalidTestArgv }
+    }
     for arg in argv {
         if arg.len() > 4096 { fail WorktreeError.InvalidTestArgv }
         for i in 0..arg.len() { if arg.byte(i) == 0u8 { fail WorktreeError.InvalidTestArgv } }
@@ -79,13 +88,14 @@ priv fn worktree_validate_branch(branch: str) fails { WorktreeError } {
     let _validated = validate_worktree_card_id(card_id) catch { _ => fail WorktreeError.InvalidBranch }
 }
 
-priv fn worktree_run_raw(program: str, args: Vec<str>, cwd: str) -> std.sys.BytesOutput
+priv fn worktree_run_raw(program: str, args: Vec<str>, cwd: str, env: Option<Vec<str>>, limit: u64 = 65_536) -> std.sys.BytesOutput
     needs { std.sys.Process } fails { WorktreeError } {
     let cmd = std.sys.command(program)
+    cmd.env = env.clone()
     cmd.args = args.clone()
     cmd.cwd = cwd.clone()
     cmd.timeout_ns = 120_000_000_000
-    let out = try { std.sys.run_bytes(cmd, 65_536)? } catch {
+    let out = try { std.sys.run_bytes(cmd, limit)? } catch {
         std.sys.IoError { path, kind } => fail WorktreeError.Io { detail: "$path: $kind" }
     }
     if out.timed_out || out.spawn is .Some(_) {
@@ -94,17 +104,17 @@ priv fn worktree_run_raw(program: str, args: Vec<str>, cwd: str) -> std.sys.Byte
     out
 }
 
-priv fn worktree_run(program: str, args: Vec<str>, cwd: str) -> std.sys.BytesOutput
+priv fn worktree_run(program: str, args: Vec<str>, cwd: str, env: Option<Vec<str>>) -> std.sys.BytesOutput
     needs { std.sys.Process } fails { WorktreeError } {
-    let out = worktree_run_raw(program, args, cwd)?
+    let out = worktree_run_raw(program, args, cwd, env)?
     if out.truncated {
         fail WorktreeError.CommandFailed { detail: "subprocess output limit exceeded" }
     }
     out
 }
 
-priv fn worktree_git(args: Vec<str>) -> str needs { std.sys.Process } fails { WorktreeError } {
-    let out = worktree_run("git", args, "")?
+priv fn worktree_git(args: Vec<str>, env: Option<Vec<str>>) -> str needs { std.sys.Process } fails { WorktreeError } {
+    let out = worktree_run("git", args, "", env)?
     if !(out.status is .Code { code: 0 }) {
         fail WorktreeError.CommandFailed { detail: std.text.from_utf8_lossy(out.stderr.view_of()) }
     }
@@ -116,10 +126,12 @@ priv struct WorktreeCreateRequest {
     worktree_root: str
     card_id: str
     base_rev: str
+    env: Option<Vec<str>> = .None
 }
 
 priv fn create_card_worktree(request: WorktreeCreateRequest)
     -> WorktreeHandle needs { std.sys.Fs, std.sys.Process } fails { WorktreeError } {
+    let env = request.env.clone()
     let id = validate_worktree_card_id(request.card_id)?
     worktree_validate_rev(request.base_rev)?
     let root = try {
@@ -132,37 +144,58 @@ priv fn create_card_worktree(request: WorktreeCreateRequest)
     }
     if exists { fail WorktreeError.AlreadyExists }
     let branch = "ai-room/$id"
-    let base = worktree_git(["-C", request.repo_path.clone(), "rev-parse", "--verify", "${request.base_rev}^{commit}"])?
-    let _added = worktree_git(["-C", request.repo_path.clone(), "worktree", "add", "-b", branch.clone(), path.clone(), base.clone()])?
+    let base = worktree_git(["-C", request.repo_path.clone(), "rev-parse", "--verify", "${request.base_rev}^{commit}"], env)?
+    let _added = worktree_git(["-C", request.repo_path.clone(), "worktree", "add", "-b", branch.clone(), path.clone(), base.clone()], env)?
     WorktreeHandle { card_id: id, branch, path, base_commit_oid: base }
 }
 
-priv fn inspect_worktree_status(worktree_path: str) -> WorktreeStatus
+priv fn inspect_worktree_status(worktree_path: str, env: Option<Vec<str>>) -> WorktreeStatus
     needs { std.sys.Process } fails { WorktreeError } {
-    let branch = worktree_git(["-C", worktree_path.clone(), "rev-parse", "--abbrev-ref", "HEAD"])?
-    let head = worktree_git(["-C", worktree_path.clone(), "rev-parse", "HEAD"])?
-    let st_out = worktree_run_raw("git", ["-C", worktree_path.clone(), "status", "--porcelain"], "")?
-    if !(st_out.status is .Code { code: 0 }) {
-        fail WorktreeError.CommandFailed { detail: std.text.from_utf8_lossy(st_out.stderr.view_of()) }
+    // Read branch, commit and status from one Git snapshot. Force untracked
+    // checks even if the repository has hidden them in its local config.
+    let st = worktree_run_raw("git", ["-C", worktree_path.clone(), "-c", "core.fsmonitor=false", "status",
+        "--porcelain=v2", "--branch", "--no-ahead-behind", "--untracked-files=all", "--ignore-submodules=none"], "", env)?
+    if !(st.status is .Code { code: 0 }) {
+        fail WorktreeError.CommandFailed { detail: std.text.from_utf8_lossy(st.stderr.view_of()) }
     }
-    let status = std.text.from_utf8_lossy(st_out.stdout.view_of()).trim().clone()
-    let lines_count: u64 = if status.is_empty() { 0 } else { status.lines().len() }
-    let count: u64 = if st_out.truncated && lines_count == 0 { 1 } else { lines_count }
+    let branch = ""
+    let head = ""
+    let count: u64 = if st.truncated { 1 } else { 0 }
+    for line in std.text.from_utf8_lossy(st.stdout.view_of()).lines() {
+        if line.starts_with("# branch.oid ") { head = line[13..].trim().clone() }
+        else if line.starts_with("# branch.head ") { branch = line[14..].trim().clone() }
+        else if !line.starts_with("# ") && !line.is_empty() { count += 1 }
+    }
+    if branch == "(detached)" { branch = "HEAD" }
+    if branch.is_empty() || head.is_empty() || head == "(initial)" { fail WorktreeError.InvalidRevision }
+    // Porcelain can hide modified tracked files. Treat skip-worktree and
+    // assume-unchanged entries as unverifiable, including clean-looking ones.
+    if count == 0 {
+        let flags = worktree_run_raw("git", ["-C", worktree_path.clone(), "ls-files", "-v", "-z"], "", env, 16_777_216)?
+        if !(flags.status is .Code { code: 0 }) || flags.truncated {
+            fail WorktreeError.CommandFailed { detail: "cannot verify Git index flags" }
+        }
+        let start = true
+        for b in flags.stdout.view_of() {
+            if start && (b == 'S' || (b >= 'a' && b <= 'z')) { count += 1 }
+            start = b == 0
+        }
+    }
     WorktreeStatus { branch, head_commit_oid: head, dirty_count: count }
 }
 
-priv fn merge_card_worktree(repo_path: str, branch: str) -> str
+priv fn merge_card_worktree(repo_path: str, branch: str, env: Option<Vec<str>>) -> str
     needs { std.sys.Process } fails { WorktreeError } {
     worktree_validate_branch(branch)?
-    let sym = worktree_run("git", ["-C", repo_path.clone(), "symbolic-ref", "--quiet", "HEAD"], "")?
+    let sym = worktree_run("git", ["-C", repo_path.clone(), "symbolic-ref", "--quiet", "HEAD"], "", env)?
     if !(sym.status is .Code { code: 0 }) { fail WorktreeError.InvalidBranch }
     let state_heads: [str; 4] = ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
     for state_head in state_heads {
-        let state_path = worktree_git(["-C", repo_path.clone(), "rev-parse", "--path-format=absolute", "--git-path", state_head.clone()])?
-        let pending = worktree_run("git", ["hash-object", "--", state_path], "")?
+        let state_path = worktree_git(["-C", repo_path.clone(), "rev-parse", "--path-format=absolute", "--git-path", state_head.clone()], env)?
+        let pending = worktree_run("git", ["hash-object", "--", state_path], "", env)?
         if pending.status is .Code { code: 0 } { fail WorktreeError.DirtyMainRepo }
     }
-    let st_out = worktree_run_raw("git", ["-C", repo_path.clone(), "status", "--porcelain"], "")?
+    let st_out = worktree_run_raw("git", ["-C", repo_path.clone(), "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], "", env)?
     if !(st_out.status is .Code { code: 0 }) {
         fail WorktreeError.CommandFailed { detail: std.text.from_utf8_lossy(st_out.stderr.view_of()) }
     }
@@ -170,18 +203,18 @@ priv fn merge_card_worktree(repo_path: str, branch: str) -> str
         fail WorktreeError.DirtyMainRepo
     }
     let _merged = try {
-        worktree_git(["-C", repo_path.clone(), "merge", "--no-ff", "--no-edit", "-q", "--no-stat", branch.clone()])?
+        worktree_git(["-C", repo_path.clone(), "merge", "--no-ff", "--no-edit", "-q", "--no-stat", branch.clone()], env)?
     } catch { e => {
-        let abort_note = match try worktree_git(["-C", repo_path.clone(), "merge", "--abort"]) {
+        let abort_note = match try worktree_git(["-C", repo_path.clone(), "merge", "--abort"], env) {
             .Ok(_) => ""
             .Err(ae) => " (merge --abort failed: $ae)"
         }
         fail WorktreeError.CommandFailed { detail: "$e$abort_note" }
     } }
-    worktree_git(["-C", repo_path.clone(), "rev-parse", "HEAD"])?
+    worktree_git(["-C", repo_path.clone(), "rev-parse", "HEAD"], env)?
 }
 
-priv fn remove_card_worktree(repo_path: str, worktree_path: str, branch: str, delete_branch: bool)
+priv fn remove_card_worktree(repo_path: str, worktree_path: str, branch: str, delete_branch: bool, env: Option<Vec<str>>)
     needs { std.sys.Fs, std.sys.Process } fails { WorktreeError } {
     worktree_validate_branch(branch)?
     let wt_exists = try {
@@ -190,15 +223,15 @@ priv fn remove_card_worktree(repo_path: str, worktree_path: str, branch: str, de
         std.sys.IoError { path, kind } => fail WorktreeError.Io { detail: "$path: $kind" }
     }
     if wt_exists {
-        if inspect_worktree_status(worktree_path)?.branch != branch { fail WorktreeError.InvalidBranch }
-        let _removed = worktree_git(["-C", repo_path.clone(), "worktree", "remove", "--force", worktree_path.clone()])?
+        if inspect_worktree_status(worktree_path, env)?.branch != branch { fail WorktreeError.InvalidBranch }
+        let _removed = worktree_git(["-C", repo_path.clone(), "worktree", "remove", "--force", worktree_path.clone()], env)?
     } else {
-        let _pruned = worktree_git(["-C", repo_path.clone(), "worktree", "prune"])?
+        let _pruned = worktree_git(["-C", repo_path.clone(), "worktree", "prune"], env)?
     }
     if delete_branch {
-        let has_ref = worktree_run("git", ["-C", repo_path.clone(), "show-ref", "--verify", "--quiet", "refs/heads/$branch"], "")?
+        let has_ref = worktree_run("git", ["-C", repo_path.clone(), "show-ref", "--verify", "--quiet", "refs/heads/$branch"], "", env)?
         if has_ref.status is .Code { code: 0 } {
-            let _deleted = worktree_git(["-C", repo_path.clone(), "branch", "-D", branch.clone()])?
+            let _deleted = worktree_git(["-C", repo_path.clone(), "branch", "-D", branch.clone()], env)?
         }
     }
 }
@@ -220,10 +253,13 @@ priv fn worktree_safe_tail(raw: [u8]) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-priv fn run_card_test_cmd(worktree_path: str, argv: [str], head_commit_oid: str)
+priv fn run_card_test_cmd(worktree_path: str, argv: [str], head_commit_oid: str, timeout_ns: u64, env: Option<Vec<str>> = .None)
     -> TestRunResult needs { std.sys.Clock, std.sys.Process } fails { WorktreeError } {
     validate_test_argv(argv)?
-    if worktree_git(["-C", worktree_path.clone(), "rev-parse", "HEAD"])? != head_commit_oid {
+    if timeout_ns < 10_000_000_000 || timeout_ns > 1_800_000_000_000 { fail WorktreeError.InvalidTestArgv }
+    let before = inspect_worktree_status(worktree_path, env)?
+    if before.dirty_count > 0 { fail WorktreeError.DirtyWorktree }
+    if before.head_commit_oid != head_commit_oid {
         fail WorktreeError.InvalidRevision
     }
     let args: Vec<str> = []
@@ -232,14 +268,19 @@ priv fn run_card_test_cmd(worktree_path: str, argv: [str], head_commit_oid: str)
     let cmd = std.sys.command(argv[0])
     cmd.args = args
     cmd.cwd = worktree_path.clone()
-    cmd.timeout_ns = 120_000_000_000
+    cmd.timeout_ns = timeout_ns
+    cmd.env = env.clone()
     let out = try { std.sys.run_bytes(cmd, 524_288)? } catch {
         std.sys.IoError { path, kind } => fail WorktreeError.Io { detail: "$path: $kind" }
+    }
+    let elapsed = (std.sys.Clock.now() - start) / 1_000_000
+    let after = inspect_worktree_status(worktree_path, env)?
+    if after.dirty_count > 0 || after.head_commit_oid != head_commit_oid || after.branch != before.branch {
+        fail WorktreeError.DirtyWorktree
     }
     if out.timed_out || out.spawn is .Some(_) {
         fail WorktreeError.CommandFailed { detail: "test timeout or spawn error" }
     }
-    let elapsed = (std.sys.Clock.now() - start) / 1_000_000
     let hash_input = std.bytes.Bytes.new()
     hash_input.push_bytes(out.stdout.view_of())
     hash_input.push_byte(0u8)

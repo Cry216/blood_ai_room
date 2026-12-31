@@ -69,7 +69,7 @@ test "HTTP-MCP loopback security fence: health, 401 auth, 403 Host/Origin, 413 b
                 max_body_bytes: 4_096,
                 max_sessions: 2,
             }
-            provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+            provide { LiveAgentRunnerExec, McpHttpApp(move state, cfg), http.Call.Loopback } {
                 // GET /health -> 200
                 let health = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/health"))?
                 assert health.status == 200
@@ -143,7 +143,7 @@ test "HTTP-MCP loopback security fence: health, 401 auth, 403 Host/Origin, 413 b
                 let tl1 = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_rpc_req("11", "tools/list", "{}"), secret, sid1, "")?)?
                 assert tl1.status == 200
                 let tl1_val = mcp_test_result_val(jsonrpc.parse_response_bytes(tl1.bytes())?)?
-                assert tl1_val.get_view("tools") is .Some(ts) && ts.len() == 29
+                assert tl1_val.get_view("tools") is .Some(ts) && ts.len() == 30
 
                 let mk_card = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_legacy_tool_call("12", "solve_create", r#"{"card_id":"c-shared","goal":"Shared lease test","mode":"normal","scope":["src/budget.txt"]}"#), secret, sid1, "")?)?
                 assert mk_card.status == 200
@@ -270,7 +270,7 @@ test "HTTP-MCP real 127.0.0.1:0 TCP socket multi-agent test and clean RoomStore 
                                                     max_body_bytes: MAX_MCP_MESSAGE_BYTES,
                                                     max_sessions: MAX_HTTP_SESSIONS,
                                                 }
-                                                ok = provide { McpHttpApp(move state, cfg) } {
+                                                ok = provide { LiveAgentRunnerExec, McpHttpApp(move state, cfg) } {
                                                     serve_concurrent_until_flag(listener, srv_stop, MAX_MCP_MESSAGE_BYTES).is_ok()
                                                 }
                                             }
@@ -619,7 +619,7 @@ test "mcp-proxy forwards 2025-11-25 initialize, Mcp-Session-Id, 202 notification
                                                     max_body_bytes: MAX_MCP_MESSAGE_BYTES,
                                                     max_sessions: MAX_HTTP_SESSIONS,
                                                 }
-                                                ok = provide { McpHttpApp(move state, cfg) } {
+                                                ok = provide { LiveAgentRunnerExec, McpHttpApp(move state, cfg) } {
                                                     serve_concurrent_until_flag(listener, srv_stop, MAX_MCP_MESSAGE_BYTES).is_ok()
                                                 }
                                             }
@@ -790,7 +790,7 @@ test "mcp-call real 127.0.0.1:0 test: Bearer room_post + room_messages, 401 refu
                                                     max_body_bytes: MAX_MCP_MESSAGE_BYTES,
                                                     max_sessions: MAX_HTTP_SESSIONS,
                                                 }
-                                                ok = provide { McpHttpApp(move state, cfg) } {
+                                                ok = provide { LiveAgentRunnerExec, McpHttpApp(move state, cfg) } {
                                                     serve_concurrent_until_flag(listener, srv_stop, MAX_MCP_MESSAGE_BYTES).is_ok()
                                                 }
                                             }
@@ -1048,7 +1048,7 @@ test "HTTP-MCP enforces auth and serves prompts/resources in 2026-07-28 stateles
 
         let state = open_mcp_http_state(db_path, repo_dir)?
         let cfg = McpHttpConfig { bearer_token: .Some(std.Redacted.new<str>(secret.clone())) }
-        provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+        provide { LiveAgentRunnerExec, McpHttpApp(move state, cfg), http.Call.Loopback } {
             // Unauthenticated prompts/list and resources/read must fail 401
             let unauth_p = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_modern_req("1", "prompts/list", ""), "", "", "")?)?
             assert unauth_p.status == 401
@@ -1160,10 +1160,10 @@ test "CLI --working-diff parser, runner, and opt-in --test-cmd / --worktrees-dir
     assert parse_mcp_http_cli_args("--hub-tui", ["--hub-tui", "a.db", ".", "--worktrees-dir", "/bad\0wt"]) is .Err(_)
     assert parse_mcp_http_cli_args("--hub-tui", ["--hub-tui", "a.db", ".", "--worktrees-dir", "--port", "8300"]) is .Err(_)
 
-    // 5. Stderr runtime config logger sanitizes escapes and stays silent when disabled
+    // 5. Stderr runtime config logger sanitizes escapes and reports the default timeout
     provide { std.sys.Stdio.Capture } {
         log_runtime_config(McpHubRuntimeConfig {})
-        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.trim() == "Test timeout: 300s"
 
         log_runtime_config(McpHubRuntimeConfig {
             worktrees_dir: "/tmp/wt\x1b[31m",
@@ -1239,7 +1239,7 @@ test "HTTP-MCP 3-phase worktree dispatch unlocks Mutex<McpHttpState> during subp
 
             // Mutex is UNLOCKED right now: concurrent /api/overview and room_post MUST acquire Mutex without blocking!
             let ov_resp = std.sync.Mutex.with<McpHttpState, http.Response>(state) { mut st =>
-                web_overview(mut st, "127.0.0.1:8300", false)
+                web_overview(mut st, "127.0.0.1:8300", false, .None)
             }
             assert ov_resp.status == 200
             let post_body = std.bytes.of_str(mcp_test_modern_tool_call("3", "room_post", r#"{"author":"claude","body":"Peer call while worktree subprocess runs"}"#))
@@ -1257,7 +1257,7 @@ test "HTTP-MCP 3-phase worktree dispatch unlocks Mutex<McpHttpState> during subp
 
         // 2. End-to-end HTTP loopback transport (stateful 2025-11-25 session + stateless 2026-07-28):
         //    worktree_status, worktree_test, and worktree_cleanup all succeed cleanly over McpHttpApp!
-        provide { McpHttpApp(move state, cfg), http.Call.Loopback } {
+        provide { LiveAgentRunnerExec, McpHttpApp(move state, cfg), http.Call.Loopback } {
             let init = http.Call.execute(http_test_post_mcp("http://127.0.0.1:8300/mcp", mcp_test_init_msg("10", "2025-11-25"), "", "", "")?)?
             assert init.status == 200
             let .Some(sid) = init.header("mcp-session-id") else { assert false; return }
@@ -1578,7 +1578,7 @@ test "HTTP-MCP concurrent WorkerPool room_wait over real 127.0.0.1:0 TCP: non-bl
                                                     max_sessions: MAX_HTTP_SESSIONS,
                                                     max_waiters: 1,
                                                 }
-                                                ok = provide { McpHttpApp(move state, cfg) } {
+                                                ok = provide { LiveAgentRunnerExec, McpHttpApp(move state, cfg) } {
                                                     serve_concurrent_until_flag(listener, srv_stop, MAX_MCP_MESSAGE_BYTES).is_ok()
                                                 }
                                             }
@@ -1620,4 +1620,140 @@ test "HTTP-MCP concurrent WorkerPool room_wait over real 127.0.0.1:0 TCP: non-bl
         defer RoomStore.close(move store)
         assert store.get_card("wait-status-card")? is .Some(_)
     }
+}
+
+priv fn auto_tcp_peer(port: u16, app: str) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let timer = std.time.Timer.start()
+    let pause = std.sync.WaitFlag.new()
+    defer close_wait_flag(move pause)
+    // Observe the worker inside AgentRunnerExec before and after both probes.
+    while (std.sys.Fs.read_text(app) ?? "") != "busy" {
+        if timer.elapsed_ms() > 10_000 { return .Err("worker never entered the test barrier") }
+        let _ = std.sync.WaitFlag.wait_cancel(pause, .Some(10_000_000))
+    }
+    let root = "http://127.0.0.1:$port"
+    let start = std.time.Timer.start()
+    let health = try { http.Client.execute(http.ClientRequest.get("$root/health"))? } catch { e => return .Err("$e") }
+    if health.status != 200 || start.elapsed_ms() >= 500 { return .Err("health blocked or unavailable") }
+    let conflict = auth_test_call("$root/mcp", "", "solve_auto_run", r#"{"card_id":"slow-case"}"#)?
+    if !mcp_test_is_tool_error(conflict) || !mcp_test_first_text(conflict).contains("Conflict") {
+        return .Err("duplicate run was not refused")
+    }
+    if (std.sys.Fs.read_text(app) ?? "") != "busy" { return .Err("peer operations blocked on runner") }
+    .Ok(())
+}
+
+priv fn auto_tcp_client(port: u16, app: str) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks } {
+    let url = "http://127.0.0.1:$port/mcp"
+    let card = auth_test_call(url, "", "solve_create", r#"{"card_id":"slow-case","goal":"slow-case","mode":"normal","scope":["app.txt"]}"#)?
+    if mcp_test_is_tool_error(card) { return .Err(mcp_test_first_text(card)) }
+    let (peer, result) = scope {
+        let worker = fork {
+            auth_test_call(url, "", "solve_auto_run", r#"{"card_id":"slow-case"}"#)
+        }
+        let check = auto_tcp_peer(port, app)
+        (check, worker.join_ok())
+    }
+    peer?
+    let value = result?
+    if mcp_test_is_tool_error(value) || !std.json.encode(value).contains("ready_to_merge") {
+        return .Err(mcp_test_first_text(value))
+    }
+    .Ok(())
+}
+
+test "auto-solve WorkerPool real TCP keeps health below 500ms and refuses concurrent runs" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_auto_tcp_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo_dir, _) = init_real_git_test_repo(tmp.path(), "repo")?
+        let wt = std.path.join(tmp.path(), "wt")
+        let db_path = std.path.join(tmp.path(), "http_wait_tcp.db")
+
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic<bool>(move stop)
+        let port_ch = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release<u16>(move port_ch)
+        let cfg_ch = std.sync.Channel.new<(str, str)>(1)
+        defer std.sync.Channel.release<(str, str)>(move cfg_ch)
+        assert cfg_ch.try_send((db_path.clone(), repo_dir.clone())) is .Ok(())
+
+        let (suite_res, srv_ok) = scope {
+            let srv = fork {
+                let srv_stop = stop.share()
+                defer std.sync.Shared.release_atomic<bool>(move srv_stop)
+                let ok = false
+                match cfg_ch.try_recv() {
+                    .Ok((srv_db, srv_repo)) => {
+                        match try http.listen(0) {
+                            .Ok(listener) => {
+                                defer std.sys.Net.close_quiet(move listener)
+                                match try std.sys.Net.local_port(listener) {
+                                    .Ok(bound_port) => {
+                                        match try open_mcp_http_state(srv_db, srv_repo, default_mcp_budget_policy(), wt, ["git", "diff", "--check", "HEAD^", "HEAD"], auto_test_runtime()) {
+                                            .Ok(state) => {
+                                                let _ = port_ch.try_send(bound_port)
+                                                let cfg = McpHttpConfig {
+                                                    bearer_token: .None,
+                                                    max_body_bytes: MAX_MCP_MESSAGE_BYTES,
+                                                    max_sessions: MAX_HTTP_SESSIONS,
+                                                    max_waiters: 1,
+                                                }
+                                                ok = provide { AutoTestExec, McpHttpApp(move state, cfg) } {
+                                                    serve_concurrent_until_flag(listener, srv_stop, MAX_MCP_MESSAGE_BYTES).is_ok()
+                                                }
+                                            }
+                                            .Err(_) => { let _ = port_ch.try_send(0u16) }
+                                        }
+                                    }
+                                    .Err(_) => { let _ = port_ch.try_send(0u16) }
+                                }
+                            }
+                            .Err(_) => { let _ = port_ch.try_send(0u16) }
+                        }
+                    }
+                    .Err(_) => { let _ = port_ch.try_send(0u16) }
+                }
+                ok
+            }
+
+            let port = (try port_ch.recv()).ok() ?? 0u16
+            let cres: Result<(), str> = if port == 0 {
+                .Err("server failed to bind ephemeral port")
+            } else {
+                auto_tcp_client(port, std.path.join(std.path.join(wt, "slow-case"), "app.txt"))
+            }
+
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |a: std.sync.Atomic<bool>| {
+                a.store(true, std.sync.Ordering.Release)
+            })
+            let ok = srv.join_ok()
+            (cres, ok)
+        }
+        if suite_res is .Err(msg) {
+            std.sys.Stdio.eprintln("SUITE_ERR: $msg")
+        }
+        assert suite_res is .Ok(())
+        assert srv_ok
+
+        // Verify Windows LockFileEx released cleanly by immediately reopening RoomStore
+        let store = RoomStore.open(db_path)?
+        defer RoomStore.close(move store)
+        assert store.get_card("slow-case")? is .Some(c) && c.status == "accepted"
+    }
+}
+
+test "MCP proxy and call timeouts cover auto-solve and test gates" {
+    let body = r#"{"method":"tools/call","params":{"name":"solve_auto_run"}}"#
+    assert mcp_tool_timeout(proxy_tool_name(body)).headers_ms >= 36_000_000
+    assert mcp_tool_timeout("worktree_test").idle_ms > 1_800_000
+    assert mcp_tool_timeout("room_status").total_ms == 130_000
+    assert proxy_tool_name("invalid").is_empty()
 }

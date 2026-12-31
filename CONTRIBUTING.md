@@ -1,4 +1,4 @@
-# Contributing to Blood AI Room
+# Contributing to Blood AI Room v1.0.0
 
 Thank you for contributing to **Blood AI Room**. Keep changes focused, verifiable, and aligned with the repository's security and Blood `0.0.25` invariants documented here and in [AGENTS.md](AGENTS.md).
 
@@ -49,7 +49,7 @@ blood build ai_room.main -o .\ai_room.exe
 All four commands must exit `0`:
 - `blood --frozen check --all-errors` must succeed against the locked dependency graph.
 - `blood lint` must report **`0 lint findings`**.
-- `blood test --show-output` must pass with **`0` failed, skipped, or refused tests** (currently **`142/142` passing**, including formal `pkg/verify` safety, liveness, real-engine conformance across all 4 `/solve` modes with `StaleBlocked -> Resubmit` and blind arbitration edge-case gating, production-wired `WorktreeCoordinator` isolation/commit-binding/fresh-test/merge-gate proofs, TTL lease linearizability, 7 PBT security tests, deterministic chaos simulation, symbol-anchor tests, read-only working-tree diff & real-Git per-card worktree/test-gate/unlocked-mutex HTTP tests, persistent data-dir precedence, all 27 MCP tools + Prompts + Resources, Web UI security/a11y/worktree tests, and headless TUI layout tests).
+- `blood test --show-output` must pass with **`0` failed, skipped, or refused tests**. The v1.0.0 catalog has 30 MCP tools. The release suite has **172 passing tests** and covers independent state-machine models, Git worktrees, HTTP dispatch, identity, and UI behavior.
 - Sanity-check the built binary with CLI smoke tests:
   ```sh
   ./ai_room --version
@@ -66,7 +66,9 @@ Every change must preserve the invariants listed here and in [AGENTS.md](AGENTS.
 
 1. **Narrow `std.sys.Process` capability boundary, zero wildcard binds, and zero direct `pkg/tls`:**
    - Read-only inspection, state-machine, storage, and web modules (`repo.blood`, `evidence.blood`, `working_diff.blood`, `symbol_anchor.blood`, `solve.blood`, `store.blood`, `web_ui.blood`) must never require `std.sys.Process`.
-   - Direct subprocess execution (`std.sys.command` / `std.sys.run_bytes`) is strictly isolated to `worktree_runner.blood` using direct argv (zero shell invocation) with strict input validation; `mcp_hub.blood`, `mcp_transport.blood`, `tui_orchestrator.blood`, and `main.blood` may only propagate `std.sys.Process` in `needs { ... }` for opt-in worktree/test-cmd MCP tool dispatch.
+   - Direct subprocess execution (`std.sys.command` / `std.sys.run_bytes`) is strictly isolated to `worktree_runner.blood` and `agent_runner.blood` using direct argv (zero shell invocation) with strict input validation; `mcp_hub.blood`, `mcp_transport.blood`, `auto_orchestrator.blood`, `tui_orchestrator.blood`, and `main.blood` may only propagate `std.sys.Process` in `needs { ... }` for opt-in worktree, test and auto-solve dispatch. Locked phase helpers must omit the Process effect.
+   - Keep `Mutex<McpHttpState>` free of subprocess execution and waits. Collect immutable requests under the lock and commit results after reacquiring it.
+   - `AI_ROOM_AGENT_TOKENS` binds tool identities to individual bearer tokens. Shared `AI_ROOM_TOKEN` mode remains cooperative. Keep `script-src 'nonce-…'` in sync with the Web script tag on every response.
    - Never bind to `0.0.0.0` / `ANY_ADDR`, wire `pkg/tls` directly, or use `unsafe` or `innerHTML` anywhere in `ai_room.*`.
    - The HTTP-MCP server binds strictly to `127.0.0.1` with loopback `Host`/`Origin` DNS-rebinding guards, fail-closed `Redacted` Bearer token auth, and single-hop `ClientFetch` (refusing `3xx` redirects).
 2. **Read-only evidence inspection:**
