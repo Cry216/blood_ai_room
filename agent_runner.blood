@@ -204,7 +204,7 @@ priv fn build_agent_argv(preset: AgentPreset, role: AgentRole, prompt: str) -> V
     let args: Vec<str> = match preset.vendor {
         .Claude => ["-p", prompt.clone(), "--output-format", "json"],
         .Codex => ["exec", "--json"],
-        .Antigravity => ["--print"],
+        .Antigravity => [],
         .OpenCode => ["run", "--format", "json"],
         .Ollama => ["run", preset.model.clone(), prompt.clone()],
     }
@@ -221,7 +221,17 @@ priv fn build_agent_argv(preset: AgentPreset, role: AgentRole, prompt: str) -> V
         args.push(preset.model.clone())
     }
     for arg in preset.extra_args { args.push(arg.clone()) }
-    if preset.vendor != .Claude && preset.vendor != .Ollama { args.push(prompt.clone()) }
+    // AGY's --print consumes its prompt immediately. All startup options,
+    // including --model, must precede it. Attach option-like prompt text
+    // to the flag so it cannot be interpreted as another startup option.
+    if preset.vendor == .Antigravity {
+        if prompt.starts_with("-") {
+            args.push("--print=$prompt")
+        } else {
+            args.push("--print")
+            args.push(prompt.clone())
+        }
+    } else if preset.vendor != .Claude && preset.vendor != .Ollama { args.push(prompt.clone()) }
     args
 }
 

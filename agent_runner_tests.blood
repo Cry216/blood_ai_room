@@ -37,7 +37,7 @@ test "agent argv is exact for five vendor CLIs" {
     assert build_agent_argv(AgentPreset { vendor: .Codex, program: "codex", model: "o3" }, .Work, "task")?
         == ["exec", "--json", "-s", "workspace-write", "-m", "o3", "task"]
     assert build_agent_argv(AgentPreset { vendor: .Antigravity, program: "agy", model: "gemini" }, .Work, "task")?
-        == ["--print", "--model", "gemini", "task"]
+        == ["--model", "gemini", "--print", "task"]
     assert build_agent_argv(AgentPreset { vendor: .OpenCode, program: "opencode", extra_args: ["--quiet"] }, .Work, "task")?
         == ["run", "--format", "json", "--quiet", "task"]
     assert build_agent_argv(agent_test_preset(.Ollama), .Plan, "task")? == ["run", "llama3", "task"]
@@ -47,6 +47,30 @@ test "agent argv is exact for five vendor CLIs" {
     let long = ""
     for _ in 0..65_537 { long.push("x") }
     assert try { build_agent_argv(preset, .Work, long)? } is .Err(.InvalidPrompt)
+}
+
+test "agy consumes exactly one final prompt after all startup options" {
+    // Native AGY 1.6.2 treats the token after --print as the prompt. The
+    // previous order consumed "--model" and left the intended goal unused.
+    let preset = AgentPreset { vendor: .Antigravity, program: "agy", model: "claude-sonnet-5-5-low" }
+    assert build_agent_argv(preset, .Work, "/model")? == ["--model", "claude-sonnet-5-5-low", "--print", "/model"]
+    assert build_agent_argv(agent_test_preset(.Antigravity), .Work, "ordinary prompt")? == ["--print", "ordinary prompt"]
+    let goal = "Preserve \"quoted text\" exactly\nsecond line: é"
+    let configured = AgentPreset { vendor: .Antigravity, program: "agy", model: "claude-sonnet-5-5-low",
+        extra_args: ["--output-format", "text"] }
+    let roles: [AgentRole; 3] = [.Work, .Plan, .Review]
+    for role in roles {
+        assert build_agent_argv(configured, role, goal)? ==
+            ["--model", "claude-sonnet-5-5-low", "--output-format", "text", "--print", goal.clone()]
+    }
+    // A leading option-like goal must be attached to --print, not parsed as
+    // a startup flag. Preserve its exact bytes (including quotes/newlines).
+    let leading = "--model is literal \"text\"\n--help"
+    assert build_agent_argv(preset, .Work, leading)? == ["--model", "claude-sonnet-5-5-low", "--print=$leading"]
+    assert build_agent_argv(agent_test_preset(.Antigravity), .Work, leading)? == ["--print=$leading"]
+    assert !agent_advisory_enabled(preset)
+    assert parse_agent_preset_spec("agy:claude-sonnet-5-5-low", .Some("trusted-adapter")) is .Ok(adapter)
+        && agent_advisory_enabled(adapter)
 }
 
 test "agent usage is parsed from JSON and malformed output stays safe" {
