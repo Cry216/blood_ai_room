@@ -1784,6 +1784,15 @@ test "MCP v1.0.0 real-Git per-card worktree lifecycle, worktree-aware diff/citat
     }
 }
 
+test "worktree containment compares known Windows envelopes and not unrelated Mac Unicode directories" {
+    assert worktree_text_may_be_in_repo("C:\\Users\\Repo\\newdir", "\\\\?\\C:\\Users\\Repo", .Windows)
+    assert worktree_text_may_be_in_repo("\\\\?\\C:\\Users\\Repo", "C:/users/repo", .Windows)
+    assert worktree_text_may_be_in_repo("\\\\?\\UNC\\srv\\share\\repo\\newdir", "\\\\srv\\share\\Repo", .Windows)
+    assert !worktree_text_may_be_in_repo("C:/users/repo-other/new", "\\\\?\\C:\\Users\\Repo", .Windows)
+    assert !worktree_text_may_be_in_repo("/private/var/T/room data/worktrees", "/private/var/T/test repo ü", .MacOs)
+    assert worktree_text_may_be_in_repo("/private/var/T/REPO/new", "/private/var/T/repo", .MacOs)
+}
+
 test "worktree root rejects an alias into a repo and a derived nested default" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ai_room_root_guard_")?
@@ -1801,10 +1810,23 @@ test "worktree root rejects an alias into a repo and a derived nested default" {
             let alias = std.path.join(tmp.path(), "real-link")
             std.sys.Fs.symlink(repo, alias)?
             assert worktree_path_may_be_in_repo(std.path.join(alias, "not-created-yet"), repo)
+            let sub = std.path.join(repo, "subdir")
+            std.sys.Fs.make_dir_all(sub)?
+            let alias_sub = std.path.join(tmp.path(), "link-to-subdir")
+            std.sys.Fs.symlink(sub, alias_sub)?
+            assert worktree_path_may_be_in_repo(std.path.join(alias_sub, "../not-created-yet"), repo)
+            let dangling = std.path.join(tmp.path(), "dangling")
+            std.sys.Fs.symlink(std.path.join(tmp.path(), "absent"), dangling)?
+            assert worktree_path_may_be_in_repo(std.path.join(dangling, "new"), repo)
         }
         if std.os.target() == .MacOs {
             assert worktree_path_may_be_in_repo(std.path.join(tmp.path(), "WORKTREES/child"), repo)
         }
+        let (unicode_repo, _) = init_real_git_test_repo(tmp.path(), "test repo ü")?
+        let sibling = std.path.join(tmp.path(), "room data/worktrees/new")
+        assert !worktree_path_may_be_in_repo(sibling, unicode_repo)
+        assert worktree_path_may_be_in_repo(std.path.join(unicode_repo, "new"), unicode_repo)
+
     }
 }
 

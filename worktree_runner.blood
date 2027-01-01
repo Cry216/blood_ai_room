@@ -165,10 +165,29 @@ priv fn create_card_worktree(request: WorktreeCreateRequest)
     let env = request.env.clone()
     let id = validate_worktree_card_id(request.card_id)?
     worktree_validate_rev(request.base_rev)?
-    let root = try {
+    // Recheck at the execution boundary against the native Git checkout,
+    // not just the earlier room snapshot. Do not create a directory inside it.
+    let repo_root = worktree_git(["-C", request.repo_path.clone(), "rev-parse", "--show-toplevel"], env)?
+    if worktree_path_may_be_in_repo(request.worktree_root, repo_root) {
+        fail WorktreeError.CommandFailed { detail: "worktrees_dir must be verifiably outside the repository root" }
+    }
+    try {
         std.sys.Fs.make_dir_all(request.worktree_root)?
-        std.sys.Fs.resolve(request.worktree_root)?
     } catch { std.sys.IoError { path, kind } => fail WorktreeError.Io { detail: "$path: $kind" } }
+    // Match the guard and actual native directory creation. On Windows a
+    // reparse print-name is not authoritative; use its opened directory.
+    let root = if std.os.windows() {
+        try { room_root_spelling(request.worktree_root)? } catch {
+            e => fail WorktreeError.Io { detail: "cannot verify the created worktree root: $e" }
+        }
+    } else {
+        try { std.sys.Fs.resolve(request.worktree_root)? } catch {
+            std.sys.IoError { path, kind } => fail WorktreeError.Io { detail: "$path: $kind" }
+        }
+    }
+    if worktree_path_may_be_in_repo(root, repo_root) {
+        fail WorktreeError.CommandFailed { detail: "resolved worktrees_dir must be verifiably outside the repository root; preserved for inspection" }
+    }
     let path = std.path.join(root, id)
     let exists = try { std.sys.Fs.exists(path)? } catch {
         std.sys.IoError { path, kind } => fail WorktreeError.Io { detail: "$path: $kind" }

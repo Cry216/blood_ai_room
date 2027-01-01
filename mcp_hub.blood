@@ -1307,7 +1307,7 @@ priv fn open_mcp_hub_with_policy(
         e => fail McpHubError.Repo(e)
     }
     if !validated_runtime.worktrees_dir.is_empty() && worktree_path_may_be_in_repo(validated_runtime.worktrees_dir, snap.root) {
-        fail McpHubError.InvalidConfig { detail: "worktrees_dir must be outside the repository root" }
+        fail McpHubError.InvalidConfig { detail: "worktrees_dir must be outside the repository root and its location must be verifiable" }
     }
     let sip_key = try {
         std.crypto.SipKey.random()?
@@ -1609,27 +1609,97 @@ priv fn resolve_path_best_effort(path: str) -> str needs { std.sys.Fs } {
     abs_norm
 }
 
-priv fn path_is_inside_or_equal(candidate: str, repo_root: str) -> bool needs { std.sys.Fs } {
-    let flavor = std.path.host_flavor()
-    let rc = resolve_path_best_effort(candidate)
-    let rr = resolve_path_best_effort(repo_root)
-    let (c_cmp, r_cmp) = if flavor == .Windows {
-        (ascii_lower_path(rc), ascii_lower_path(rr))
-    } else {
-        (rc, rr)
-    }
+// This is only an early conservative refusal, never authority that a path
+// is outside. Ordinary and extended DOS/UNC forms may name the same place.
+// Case-sensitive volumes still refuse those textual aliases for safety.
+priv fn worktree_text_may_be_in_repo(candidate: str, repo_root: str, os: std.os.Os) -> bool {
+    let flavor = if os == .Windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    let c = std.path.normalize_in(flavor, if os == .Windows { windows_dos_spelling(candidate) } else { candidate.clone() })
+    let r = std.path.normalize_in(flavor, if os == .Windows { windows_dos_spelling(repo_root) } else { repo_root.clone() })
+    let (c_cmp, r_cmp) = if os == .Windows || os == .MacOs {
+        (ascii_lower_path(c), ascii_lower_path(r))
+    } else { (c, r) }
     c_cmp == r_cmp || std.path.is_under_in(flavor, c_cmp, r_cmp)
 }
 
-// Conservative refusal only. Never use this to identify a stored room or to
-// grant access: a case-sensitive APFS volume may contain both spellings.
+// Peel only a demonstrably absent suffix from the uncollapsed input. Looking
+// at the resolved text alone would hide an existing dangling symlink. In
+// particular never fold "link/../" before this filesystem walk.
+priv fn existing_worktree_ancestor(candidate: str) -> Option<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    if flavor == .Windows {
+        // Win32 folds ordinary parent segments differently from the Blood
+        // symlink walk. Refuse those ambiguous input paths, rather than
+        // validate one directory and later create a worktree in another.
+        let ordinary = windows_dos_spelling(candidate)
+        let wp = std.path.parse_win_prefix(ordinary)
+        if std.path.win_has_parent_segment(ordinary, wp) ||
+            wp.kind is .DriveRel || wp.kind is .Rooted || wp.kind is .Device || wp.kind is .Verbatim { return .None }
+    }
+    // Windows uses the existing ancestor's actual native handle spelling;
+    // resolving a nonexistent full tail is unnecessary there.
+    if flavor != .Windows && (try std.sys.Fs.resolve(candidate)) is .Err(_) { return .None }
+    let cur = if std.path.is_abs_in(flavor, candidate) {
+        candidate.clone()
+    } else {
+        if flavor == .Windows && !(std.path.parse_win_prefix(candidate).kind is .Relative) { return .None }
+        let .Ok(cwd) = try std.sys.Fs.resolve(".") else { return .None }
+        std.path.join_in(flavor, cwd, candidate)
+    }
+    while !cur.is_empty() {
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if !(st.kind is .Dir) && !(st.kind is .Symlink) { return .None }
+                let canon = if flavor == .Windows {
+                    let .Ok(actual) = try room_root_spelling(cur) else { return .None }
+                    actual
+                } else {
+                    let .Ok(actual) = try std.sys.Fs.resolve(cur) else { return .None }
+                    actual
+                }
+                let .Ok(dir_stat) = try std.sys.Fs.stat(canon) else { return .None }
+                if !(dir_stat.kind is .Dir) { return .None }
+                return .Some(canon)
+            }
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
+            .Err(_) => return .None
+        }
+        let .Some(parent) = std.path.parent_view_in(flavor, cur) else { return .None }
+        let parent_path = parent.to_owned()
+        if parent_path == cur { return .None }
+        cur = move parent_path
+    }
+    .None
+}
+
+// Directory containment is a filesystem property. Windows short names and
+// junctions, and APFS Unicode aliases, need not share the same path text.
+// Compare each physical ancestor to the repository's complete file identity.
+// Unknown directory identity or resolution errors never authorize a worktree.
 priv fn worktree_path_may_be_in_repo(candidate: str, repo_root: str) -> bool needs { std.sys.Fs } {
-    if std.os.target() != .MacOs { return path_is_inside_or_equal(candidate, repo_root) }
-    let c = resolve_path_best_effort(candidate)
-    let r = resolve_path_best_effort(repo_root)
-    if r == "/" { return true }
-    if c.split("/").len() < r.split("/").len() { return false }
-    auto_mac_scope_overlaps(c, r)
+    let os = std.os.target()
+    let flavor = std.path.host_flavor()
+    if worktree_text_may_be_in_repo(candidate, repo_root, os) { return true }
+    if (try std.sys.Fs.lstat(repo_root)) is .Err(_) { return true }
+    let .Some(repo_dir) = existing_worktree_ancestor(repo_root) else { return true }
+    let .Ok(repo_stat) = try std.sys.Fs.stat(repo_dir) else { return true }
+    let .Some(repo_id) = repo_stat.file_id() else { return true }
+    if !(repo_stat.kind is .Dir) { return true }
+    let .Some(ancestor) = existing_worktree_ancestor(candidate) else { return true }
+    let cur = ancestor
+    if !std.path.is_abs_in(flavor, cur) { return true }
+    while !cur.is_empty() {
+        let .Ok(st) = try std.sys.Fs.stat(cur) else { return true }
+        let .Some(id) = st.file_id() else { return true }
+        if !(st.kind is .Dir) || id == repo_id || worktree_text_may_be_in_repo(cur, repo_dir, os) { return true }
+        let .Some(parent) = std.path.parent_view_in(flavor, cur) else {
+            return !std.path.is_root_in(flavor, cur)
+        }
+        let parent_path = parent.to_owned()
+        if parent_path == cur { return true }
+        cur = move parent_path
+    }
+    true
 }
 
 priv fn card_effective_repo_path(
@@ -4091,7 +4161,7 @@ priv fn resolve_hub_worktree_root(hub: McpHub) -> Result<str, mcp.Tool.Result> n
     }
     if !hub.runtime.worktrees_dir.is_empty() {
         if worktree_path_may_be_in_repo(hub.runtime.worktrees_dir, snap.root) {
-            return .Err(tool_domain_error("WorktreesDirNotConfigured", "worktrees_dir must be outside the repository root"))
+            return .Err(tool_domain_error("WorktreesDirNotConfigured", "worktrees_dir must be outside the repository root and its location must be verifiable"))
         }
         return .Ok(hub.runtime.worktrees_dir.clone())
     }

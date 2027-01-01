@@ -278,6 +278,7 @@ def native_regressions(target, report_dir):
     gates = [
         ('native_merge_preview.py', ['--timeout-case']),
         ('native_card_identity.py', []),
+        ('native_worktree_paths.py', []),
         ('native_test_dirty_diagnostics.py', []),
     ]
     # The PTY script uses fcntl/termios, and the simulated vendor CLI is a

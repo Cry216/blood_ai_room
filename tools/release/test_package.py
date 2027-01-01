@@ -13,7 +13,7 @@ import package as pkg
 
 class ReleaseAudit(unittest.TestCase):
     def test_native_regression_matrix_is_not_linux_x64_only(self):
-        common = {'native_card_identity.py', 'native_test_dirty_diagnostics.py', 'native_merge_preview.py'}
+        common = {'native_card_identity.py', 'native_test_dirty_diagnostics.py', 'native_merge_preview.py', 'native_worktree_paths.py'}
         posix = {'first_run_tui.py', 'native_reviewer_contract.py'}
         for target in pkg.TARGETS:
             with self.subTest(target=target):

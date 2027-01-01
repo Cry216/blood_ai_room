@@ -194,8 +194,15 @@ priv fn windows_dos_spelling(path: str) -> str {
 pub fn open_repo_bundle(
     repo_path: str,
 ) -> (RepoSnapshot, git.object.Store, git.Oid) needs { std.sys.Fs } fails { RepoError } {
+    // Native Git opens the actual Win32 directory, not a reparse point's
+    // advisory print-name target. Use the same native locator for discovery.
+    // Missing directories retain the established NotARepo handling below.
+    let repo_input = if std.os.windows() && std.sys.allows_native_watch() &&
+        !((try std.sys.Fs.exists(repo_path)) is .Ok(false)) {
+        room_root_spelling(repo_path)?
+    } else { repo_path.clone() }
     let repo = try {
-        git.open(repo_path)?
+        git.open(repo_input)?
     } catch {
         git.Error.NotARepo => fail RepoError.NotARepo
         std.sys.IoError { path, kind } => fail RepoError.IoFailure { detail: "$path: $kind" }
