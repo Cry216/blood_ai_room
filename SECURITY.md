@@ -1,10 +1,10 @@
-# Blood AI Room v1.0.0 security policy
+# Blood AI Room security policy
 
 ## Supported versions
 
 | Version | Security updates |
 | --- | --- |
-| 1.0.x / latest release | Supported |
+| Latest published release | Supported |
 | Earlier versions | Unsupported; upgrade to the latest release |
 
 ## Report a vulnerability privately
@@ -21,10 +21,14 @@ The compiler checks the effect signatures of locked preparation and commit helpe
 
 ## Agent identity and execution
 
-Set `AI_ROOM_AGENT_TOKENS` to comma-separated `agent=token` pairs to bind HTTP requests to individual identities. Use independently generated high-entropy secrets. Invalid entries, duplicate names and duplicate secrets fail startup. The server stores credentials in `std.Redacted` and uses `eq_str` for constant-time comparisons. Supplying a shared token does not enable a fallback when a per-agent map is present. Give each client just its own secret via a Bearer header or the client's `AI_ROOM_TOKEN`. Use `--mcp-proxy` for stdio clients in this mode. Reserve `human` and `orchestrator` credentials for trusted operators. Shared `AI_ROOM_TOKEN` authentication and unauthenticated loopback access do not establish individual agent identity.
+Set `AI_ROOM_AGENT_TOKENS` to comma-separated `agent=token` pairs to bind HTTP requests to individual identities. Use independently generated high-entropy secrets. Invalid entries, duplicate names and duplicate secrets fail startup. The server stores credentials in `std.Redacted` and uses `eq_str` for constant-time comparisons. Supplying a shared token does not enable a fallback when a per-agent map is present. Give each client just its own secret via a Bearer header or the client's `AI_ROOM_TOKEN`. Use `--mcp-proxy` for stdio clients in this mode. Reserve `human` and `orchestrator` credentials for trusted operators. Shared `AI_ROOM_TOKEN` authentication and unauthenticated loopback access do not establish individual agent identity. In per-agent mode dispute escalation requires an authenticated authorized participant of the specific card or an operator; the nominated arbiter must be independent of both reviewer and author.
 
-Auto-solve is opt-in. Configure separate worker and reviewer vendors with `--auto-worker` and `--auto-reviewer`. The worker cannot override its submission scope. Claude uses plan permissions for planning and review, Codex uses a read-only sandbox, and Ollama is advisory only. OpenCode and Antigravity have no dedicated read-only switch in these presets. Automated advisory roles require an explicitly configured adapter that enforces read-only execution. The server checks for an explicit binary and trusts the operator to enforce the restriction. These controls and Git worktrees do not provide OS isolation. Test commands, Git hooks, and configured agent executables run with the server user's privileges. Review their configuration and use an OS sandbox for untrusted repositories or agents.
+Auto-solve is opt-in. Configure separate worker and reviewer vendors with `--auto-worker` and `--auto-reviewer` for independent implementation and review. Explicit `exact_solo` can use a worker alone, with machine-checkable criteria and a configured test command; it is not independent review. The worker cannot override its submission scope. Claude uses plan permissions for planning and review, Codex uses a read-only sandbox, and Ollama is advisory only. OpenCode and Antigravity have no dedicated read-only switch in these presets. Automated advisory roles require an explicitly configured adapter that enforces read-only execution. The server checks for an explicit binary and trusts the operator to enforce the restriction. These controls and Git worktrees do not provide OS isolation. Test commands, Git hooks, and configured agent executables run with the server user's privileges. Review their configuration and use an OS sandbox for untrusted repositories or agents.
 
 Test and agent worktrees must permit Git to check every tracked file. The room rejects assume-unchanged and skip-worktree entries, including sparse checkouts using those flags. A post-run Git inspection catches changes to the branch, commit, tracked files and untracked files visible to Git. It cannot detect transient writes, ignored files, or writes outside the worktree.
 
-Usage figures depend on provider output and may be incomplete. The server records dispatched calls and parses reported usage for automated runs. Manual submissions can still report usage cooperatively. Keep tokens and the room database private.
+A test receipt binds the observed exit/output to the tested commit and configured argument vector. A successful receipt under a different command, or a historical receipt without a matching command hash, is not evidence for the current configured gate. The receipt is not a guarantee of test quality, an immutable environment, or OS isolation; keep raw test output free of secrets.
+
+Asynchronous dispatch uses a durable attempt fence and checks lease ownership before accepting the returned work. Expired leases alone do not prove an interrupted child has stopped. Do not clear a fence or issue overlapping operations until a trusted operator has inspected the worktree and established that previous subprocesses are no longer active. Follow the [offline recovery procedure](docs/operations.md#interruptions-cancellation-and-operator-recovery).
+
+Usage figures depend on provider output and may be incomplete. The server records dispatched calls and separately tracks token/cost reporting; missing reports are unknown, not a zero charge. Manual submissions can still report usage cooperatively. Keep tokens and the room database private.

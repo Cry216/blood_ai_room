@@ -15,12 +15,20 @@ pub struct LoadedFile {
     pub error: str = ""
 }
 
+/// One object store bound to the same immutable tree as the path list.
+priv struct ScreenTree {
+    store: git.object.Store
+    tree_oid: git.Oid
+}
+
 pub struct ScreenState {
     pub repo_name: str
     pub branch: str
     pub commit_oid: str
     pub short_commit: str
+    // On a Git-backed screen only the selected slot owns lines or an error.
     pub files: Vec<LoadedFile>
+    priv backing: Option<ScreenTree> = .None
     pub selected_index: u64 = 0
     pub scroll_offset: u64 = 0
 }
@@ -50,40 +58,55 @@ priv fn list_visible_window(total: u64, selected: u64, max_visible: u64) -> (u64
     (final_start, final_start + max_visible)
 }
 
-/// Builds a pure in-memory ScreenState from a single atomic HEAD snapshot (one store open).
+/// Resolve HEAD once. Enumerate paths but only decode the file being displayed.
 pub fn load_screen_state(repo_path: str) -> ScreenState needs { std.sys.Fs } fails { RepoError } {
     let (snap, store, tree_oid) = open_repo_bundle(repo_path)?
+    screen_from_snapshot(move snap, move store, tree_oid, "")
+}
+
+priv fn screen_from_snapshot(
+    move snap: RepoSnapshot,
+    move store: git.object.Store,
+    tree_oid: git.Oid,
+    preferred_path: str,
+) -> ScreenState needs { std.sys.Fs } {
     let files: Vec<LoadedFile> = []
+    let selected: u64 = 0
+    for path in move snap.tracked_files {
+        if path == preferred_path { selected = files.len() }
+        files.push(LoadedFile { path, blob_oid: "", lines: [] })
+    }
+    let state = ScreenState {
+        repo_name: snap.name, branch: snap.branch,
+        commit_oid: snap.commit_oid, short_commit: snap.short_commit,
+        files, backing: .Some(ScreenTree { store, tree_oid }),
+    }
+    select_screen_file(mut state, selected)
+    state
+}
 
-    for rel_path in snap.tracked_files {
-        let loaded = try {
-            let rf = read_file_from_tree(mut store, snap.commit_oid, tree_oid, rel_path)?
-            LoadedFile {
-                path: rf.path,
-                blob_oid: rf.blob_oid,
-                lines: rf.lines,
-                error: "",
-            }
+/// Keep exactly one decoded Git blob, not one per path the user has browsed.
+/// Switching files never reopens HEAD: path list, OIDs and lines stay in the same snapshot.
+priv fn select_screen_file(mut s: ScreenState, idx: u64) needs { std.sys.Fs } {
+    if idx >= s.files.len() { return }
+    s.scroll_offset = 0
+    if idx == s.selected_index && (!s.files[idx].blob_oid.is_empty() || !s.files[idx].error.is_empty()) { return }
+    let backing = std.mem.replace(mut s.backing, .None)
+    if move backing is .Some(tree) {
+        let prev = s.selected_index
+        s.files[prev].lines = []
+        s.files[prev].error = ""
+        s.files[prev].blob_oid = ""
+        let path = s.files[idx].path.clone()
+        s.files[idx] = try {
+            let rf = read_file_from_tree(mut tree.store, s.commit_oid, tree.tree_oid, path)?
+            LoadedFile { path: rf.path, blob_oid: rf.blob_oid, lines: rf.lines }
         } catch {
-            e => LoadedFile {
-                path: rel_path.clone(),
-                blob_oid: "",
-                lines: [],
-                error: "unavailable: $e",
-            }
+            e => LoadedFile { path, blob_oid: "", lines: [], error: "unavailable: $e" }
         }
-        files.push(move loaded)
+        s.backing = .Some(move tree)
     }
-
-    ScreenState {
-        repo_name: snap.name,
-        branch: snap.branch,
-        commit_oid: snap.commit_oid,
-        short_commit: snap.short_commit,
-        files,
-        selected_index: 0,
-        scroll_offset: 0,
-    }
+    s.selected_index = idx
 }
 
 pub fn ScreenState.active_path(s: ScreenState) -> str {
@@ -203,12 +226,11 @@ pub fn draw_screen(s: ScreenState, mut v: tui.View<UiMsg>) {
 }
 
 /// Applies a UI message to ScreenState.
-pub fn update_screen(mut s: ScreenState, msg: UiMsg) -> tui.Action {
+pub fn update_screen(mut s: ScreenState, msg: UiMsg) -> tui.Action needs { std.sys.Fs } {
     match msg {
         .SelectFile(idx) => {
             if idx < s.files.len() {
-                s.selected_index = idx
-                s.scroll_offset = 0
+                select_screen_file(mut s, idx)
                 .Redraw
             } else {
                 .None
@@ -244,22 +266,22 @@ priv fn scroll_viewer_up(mut s: ScreenState) {
 }
 
 /// Handles keyboard navigation and quit events not consumed by a focused widget.
-pub fn handle_key(mut s: ScreenState, ev: terminal.Event) -> tui.Action {
+pub fn handle_key(mut s: ScreenState, ev: terminal.Event) -> tui.Action needs { std.sys.Fs } {
     if tui.matches_chord(tui.chord('q', 0), ev) || tui.matches_chord(tui.chord('Q', 0), ev) {
         return .Quit
     }
     if tui.matches_chord(tui.chord('j', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) {
         if s.files.len() > 0 && s.selected_index + 1 < s.files.len() {
-            s.selected_index += 1
-            s.scroll_offset = 0
+            let next = s.selected_index + 1
+            select_screen_file(mut s, next)
             return .Redraw
         }
         return .None
     }
     if tui.matches_chord(tui.chord('k', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) {
         if s.selected_index > 0 {
-            s.selected_index -= 1
-            s.scroll_offset = 0
+            let prev = s.selected_index - 1
+            select_screen_file(mut s, prev)
             return .Redraw
         }
         return .None

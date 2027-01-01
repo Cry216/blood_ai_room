@@ -14,7 +14,7 @@ namespace ai_room
 //   - Protocol / JSON schema errors return standard JSON-RPC errors (`-32602`, `-32700`, etc.).
 
 pub const MCP_SERVER_NAME: str = "blood-ai-room"
-pub const MCP_SERVER_VERSION: str = "1.0.0"
+pub const MCP_SERVER_VERSION: str = "1.1.0"
 pub const MAX_MCP_MESSAGE_BYTES: u64 = 1_048_576
 pub const MAX_EVIDENCE_READ_BYTES: u64 = 65_536
 pub const MAX_EVIDENCE_READ_LINES: u64 = 2_000
@@ -36,9 +36,9 @@ priv const MAX_WAIT_STATUSES: u64 = 16
 priv const MAX_CANCEL_REASON_BYTES: u64 = 4_096
 priv const MAX_DEBATE_TEXT_BYTES: u64 = MAX_ROOM_MESSAGE_BYTES - 256
 
-priv const MCP_SERVER_INSTRUCTIONS: str = "Blood AI Room — evidence-first multi-agent Git coordination hub with isolated per-card worktrees, mechanical scope enforcement, lock-free room_wait wakeups, and optional machine-verified --test-cmd gating.\nWorkflow: room_status -> worktree_create (optional isolated branch ai-room/<card_id>) -> lease_acquire -> edit within declared 1-32 file scope & inspect uncommitted changes with evidence_working_diff -> git commit -> worktree_test (required before acceptance when --test-cmd is configured) -> solve_submit (enforces declared file scope and verifies citations against active worktree HEAD or main repo HEAD; worker overrides are forbidden) -> solve_review -> solve_handoff_summary -> worktree_merge -> lease_release -> room_post -> room_wait.\nUse room_wait to long-poll for new @mentions or card status transitions without busy loops, and solve_handoff_summary to generate copy-ready PR/handoff Markdown with changed files, scope check, SHA-256 test receipt, and citations.\nAny attached citation must include a non-empty verbatim quote matching local Git HEAD; always commit changes locally before calling solve_submit.\nUse evidence_working_diff (with optional card_id for active worktrees) for read-only uncommitted staged/unstaged diffs and evidence_diff for commit-to-commit diffs.\nStale cards recover directly via a fresh solve_submit against updated HEAD without cancelling.\nNo self-review: reviewer must differ from author, and arbiter must differ from both author and reviewer.\nSupported /solve modes: normal, blind (2x solve_plan with plan_text -> solve_approve -> submit -> edge_cases_checked on review/arbitrate), exact_solo, debate (2x solve_debate -> solve_synthesize).\nBuilt-in MCP prompts: solve-worker, solve-reviewer, solve-blind-planner, solve-arbiter. Resources: airoom://room/status, airoom://room/workflow."
+priv const MCP_SERVER_INSTRUCTIONS: str = "Blood AI Room — evidence-first multi-agent Git coordination hub with isolated per-card worktrees, mechanical scope enforcement, lock-free room_wait wakeups, and optional machine-verified --test-cmd gating.\nWorker workflow: room_status -> worktree_create (optional isolated branch ai-room/<card_id>) -> lease_acquire -> edit within declared 1-32 file scope & inspect uncommitted changes with evidence_working_diff -> git commit -> worktree_test (required before acceptance when --test-cmd is configured) -> solve_submit (enforces declared file scope and verifies citations against active worktree HEAD or main repo HEAD; worker overrides are forbidden) -> lease_release -> room_post -> room_wait. Independent reviewer: inspect evidence and complete solve_review. After acceptance, generate solve_handoff_summary and hand it to the operator. The operator separately decides whether to merge with worktree_merge or clean up with worktree_cleanup; workers and reviewers leave the worktree intact.\nUse room_wait to long-poll for new @mentions or card status transitions without busy loops, and solve_handoff_summary to generate copy-ready PR/handoff Markdown with changed files, scope check, SHA-256 test receipt, and citations.\nAny attached citation must include a non-empty verbatim quote matching local Git HEAD; always commit changes locally before calling solve_submit.\nUse evidence_working_diff (with optional card_id for active worktrees) for read-only uncommitted staged/unstaged diffs and evidence_diff for commit-to-commit diffs.\nStale cards recover directly via a fresh solve_submit against updated HEAD without cancelling.\nNo self-review: reviewer must differ from author, and arbiter must differ from both author and reviewer.\nSupported /solve modes: normal, blind (2x solve_plan with plan_text -> solve_approve -> submit -> edge_cases_checked on review/arbitrate), exact_solo, debate (2x solve_debate -> solve_synthesize).\nBuilt-in MCP prompts: solve-worker, solve-reviewer, solve-blind-planner, solve-arbiter. Resources: airoom://room/status, airoom://room/workflow."
 
-priv const WORKFLOW_CHEATSHEET_MD: str = "# Blood AI Room `/solve` Protocol\n\n## Core Execution Loop\n1. Inspect active cards, worktrees, test receipts, leases, budget, and `HEAD` via `room_status` (or `airoom://room/status`).\n2. Optionally isolate work on a dedicated branch (`ai-room/<card_id>`) outside the main repo via `worktree_create` (and inspect with `worktree_status`).\n3. Claim exclusive file leases on the card's 1-32 scoped paths with `lease_acquire` (default TTL 5 min).\n4. Make code edits strictly inside the card's declared file scope in the worktree (or main repo), inspect uncommitted staged/unstaged changes via `evidence_working_diff` (passing `card_id` for an active worktree), and **`git commit` before calling `solve_submit`**.\n5. When the server is started with `--test-cmd`, run `worktree_test` on the committed `HEAD` to record a machine-verified passing receipt (required before `exact_solo` pass or `solve_review` / `solve_arbitrate` accept).\n6. Submit via `solve_submit` (enforces declared file scope via read-only Git diff without a worker override; citations are optional when diff review suffices, and any attached citation must include a non-empty verbatim quote verified against the card's active worktree `HEAD` or main repo `HEAD`).\n7. After independent review (`solve_review`, which also enforces declared file scope unless `allow_out_of_scope: true`), generate a PR/handoff Markdown summary via `solve_handoff_summary`, merge and clean up the isolated branch via `worktree_merge` (or discard via `worktree_cleanup`), release leases via `lease_release`, and coordinate peers via `room_post` / `room_wait`.\n\n## Task Modes\n- `normal`: author calls `solve_submit` -> independent reviewer (`reviewer != author`) verifies commit changes via `evidence_diff` (and uncommitted edits via `evidence_working_diff`) and calls `solve_review` (optional `solve_dispute` + `solve_arbitrate`).\n- `blind`: two distinct agents call `solve_plan` with `hash`, `plan_text`, and `edge_cases` (Plan A stays masked until Plan B arrives) -> human/orchestrator calls `solve_approve` -> author implements with matching `plan_hash` -> reviewer or arbiter checks `edge_cases_checked: true`.\n- `exact_solo`: single-agent machine-checked submission (`exact_pass`, `output_hash`; requires passing `worktree_test` receipt for `HEAD` when `--test-cmd` is configured).\n- `debate`: two rounds of `solve_debate` (optional `HEAD`-verified citations) -> moderator calls `solve_synthesize`.\n\n## Evidence, Worktrees & Staleness Rules\n- Use `worktree_create` -> edit/commit -> `worktree_test` -> `solve_submit` -> `solve_review` -> `solve_handoff_summary` -> `worktree_merge` for zero-conflict parallel multi-agent edits.\n- Use `room_wait` to long-poll for new `@mentions` or `/solve` card status changes without polling loops.\n- Use `evidence_diff` for commit-to-commit diffs (`base_commit_oid..HEAD`) and `evidence_working_diff` for read-only uncommitted working-tree diffs (`staged` / `unstaged`, optional `card_id`).\n- Every attached citation must include a non-empty verbatim quote matching local Git `HEAD` (`start_line >= 1`, `end_line >= start_line`).\n- If a subsequent commit alters cited lines or mutates the enclosing symbol, acceptance is blocked and the card is marked `stale`. Resubmit an updated revision via `solve_submit` to recover without canceling.\n- Built-in MCP prompts: `solve-worker`, `solve-reviewer`, `solve-blind-planner`, `solve-arbiter`.\n"
+priv const WORKFLOW_CHEATSHEET_MD: str = "# Blood AI Room `/solve` Protocol\n\n## Core Execution Loop\n1. Inspect active cards, worktrees, test receipts, leases, budget, and `HEAD` via `room_status` (or `airoom://room/status`).\n2. Optionally isolate work on a dedicated branch (`ai-room/<card_id>`) outside the main repo via `worktree_create` (and inspect with `worktree_status`).\n3. Claim exclusive file leases on the card's 1-32 scoped paths with `lease_acquire` (default TTL 5 min).\n4. Make code edits strictly inside the card's declared file scope in the worktree (or main repo), inspect uncommitted staged/unstaged changes via `evidence_working_diff` (passing `card_id` for an active worktree), and **`git commit` before calling `solve_submit`**.\n5. When the server is started with `--test-cmd`, run `worktree_test` on the committed `HEAD` to record a machine-verified passing receipt (required before `exact_solo` pass or `solve_review` / `solve_arbitrate` accept).\n6. Submit via `solve_submit` (enforces declared file scope via read-only Git diff without a worker override; citations are optional when diff review suffices, and any attached citation must include a non-empty verbatim quote verified against the card's active worktree `HEAD` or main repo `HEAD`).\n7. The worker releases its leases via `lease_release` and hands off via `room_post` / `room_wait` for independent review (`solve_review`, which also enforces declared file scope unless `allow_out_of_scope: true`). After acceptance, generate a PR/handoff Markdown summary via `solve_handoff_summary` and give it to the operator. The operator separately decides whether to merge with `worktree_merge` or clean up with `worktree_cleanup`; workers and reviewers leave the worktree intact.\n\n## Task Modes\n- `normal`: author calls `solve_submit` -> independent reviewer (`reviewer != author`) verifies commit changes via `evidence_diff` (and uncommitted edits via `evidence_working_diff`) and calls `solve_review` (optional `solve_dispute` + `solve_arbitrate`).\n- `blind`: two distinct agents call `solve_plan` with `hash`, `plan_text`, and `edge_cases` (Plan A stays masked until Plan B arrives) -> human/orchestrator calls `solve_approve` -> author implements with matching `plan_hash` -> reviewer or arbiter checks `edge_cases_checked: true`.\n- `exact_solo`: single-agent machine-checked submission (`exact_pass`, `output_hash`; requires passing `worktree_test` receipt for `HEAD` when `--test-cmd` is configured).\n- `debate`: two rounds of `solve_debate` (optional `HEAD`-verified citations) -> moderator calls `solve_synthesize`.\n\n## Evidence, Worktrees & Staleness Rules\n- Use `worktree_create` -> edit/commit -> `worktree_test` -> `solve_submit` -> `solve_review` -> `solve_handoff_summary` for isolated parallel multi-agent edits. Merge or cleanup is a separate operator decision.\n- Use `room_wait` to long-poll for new `@mentions` or `/solve` card status changes without polling loops.\n- Use `evidence_diff` for commit-to-commit diffs (`base_commit_oid..HEAD`) and `evidence_working_diff` for read-only uncommitted working-tree diffs (`staged` / `unstaged`, optional `card_id`).\n- Every attached citation must include a non-empty verbatim quote matching local Git `HEAD` (`start_line >= 1`, `end_line >= start_line`).\n- If a subsequent commit alters cited lines or mutates the enclosing symbol, acceptance is blocked and the card is marked `stale`. Resubmit an updated revision via `solve_submit` to recover without canceling.\n- Built-in MCP prompts: `solve-worker`, `solve-reviewer`, `solve-blind-planner`, `solve-arbiter`.\n"
 
 @derive(Eq, Show)
 pub enum McpHubError {
@@ -127,11 +127,17 @@ priv struct McpHubRuntimeConfig {
     pub auto_worker: Option<AgentPreset> = .None
     pub auto_reviewer: Option<AgentPreset> = .None
     pub auto_allow_same_vendor: bool = false
+    pub auto_worker_missing: bool = false
+    pub auto_reviewer_missing: bool = false
+    pub auto_worker_probe: str = "not checked"
+    pub auto_reviewer_probe: str = "not checked"
     pub auth_mode: str = "local_loopback"
 }
 
 priv fn hub_auto_enabled(runtime: McpHubRuntimeConfig) -> bool {
-    runtime.auto_worker is .Some(_) && runtime.auto_reviewer is .Some(_)
+    // Public compatibility flag: configured, not proof the CLI or provider is ready.
+    // The next card stage may need only the other role; see the per-role missing flags.
+    runtime.auto_worker is .Some(_)
 }
 
 priv fn hub_auto_cross_vendor(runtime: McpHubRuntimeConfig) -> bool {
@@ -147,19 +153,7 @@ priv fn hub_auto_display(preset: Option<AgentPreset>) -> str {
     }
 }
 
-priv fn format_test_cmd_display(argv: [str]) -> str {
-    if argv.is_empty() {
-        return ""
-    }
-    let out = std.bytes.Bytes.new()
-    for i in 0..argv.len() {
-        if i > 0 {
-            out.push_byte(' ')
-        }
-        out.push_str(sanitize_terminal_label(argv[i].clone()))
-    }
-    std.bytes.Bytes.into_str_lossy(move out)
-}
+priv fn format_test_cmd_display(argv: [str]) -> str { test_cmd_display(argv) }
 
 /// Transport-agnostic MCP hub owning the single-owner `RoomStore` handle and live `/solve` cards.
 pub linear struct McpHub {
@@ -171,6 +165,11 @@ pub linear struct McpHub {
     priv cards: std.SecureMap<str, SolveCard>
     priv in_flight_worktree_cards: Vec<str> = []
     priv auto_cards: Vec<str> = []
+    priv interrupted_auto_cards: Vec<str> = []
+    priv auto_runs: Vec<AutoJobStatus> = []
+    priv auto_queue: Option<AutoPlan> = .None
+    priv auto_jobs_enabled: bool = false
+    priv auto_cancel_requests: Vec<SolveCancelArgs> = []
     priv merge_in_flight: bool = false
 }
 
@@ -296,6 +295,7 @@ priv struct WorktreeCreateArgs {
 @std.Json(deny_unknown_fields)
 priv struct WorktreeStatusArgs {
     pub card_id: str
+    pub head_only: bool = false
 }
 
 @derive(std.Json)
@@ -435,6 +435,8 @@ priv struct BudgetLedgerOut {
     pub output_tokens_used: u64
     pub total_tokens_used: u64
     pub cost_micro_usd_used: u64
+    pub tokens_reported_calls: u64 = 0
+    pub cost_reported_calls: u64 = 0
 }
 
 @derive(Copy, std.Json)
@@ -473,6 +475,8 @@ priv struct CardTestRunOut {
     pub output_hash: str
     pub stdout_tail: str
     pub stderr_tail: str
+    pub test_cmd_hash: str = ""
+    pub test_cmd_display: str = ""
 }
 
 @derive(std.Json)
@@ -482,6 +486,7 @@ priv struct WorktreeCreateOut {
     pub worktree_path: str
     pub base_commit_oid: str
     pub status: str
+    pub target_branch: str = ""
 }
 
 @derive(std.Json)
@@ -494,6 +499,24 @@ priv struct WorktreeStatusOut {
     pub head_commit_oid: str
     pub dirty_count: u64
     pub latest_test_run: Option<CardTestRunOut>
+    pub target_branch: str = ""
+}
+
+// The opt-in ref-only observation must not look like a verified clean index.
+// Keep the ordinary WorktreeStatusOut wire shape unchanged.
+@derive(std.Json)
+priv struct WorktreeHeadStatusOut {
+    pub card_id: str
+    pub branch: str
+    pub worktree_path: str
+    pub base_commit_oid: str
+    pub status: str
+    pub head_commit_oid: str
+    pub dirty_count: Option<u64> = .None
+    pub dirty_verified: bool = false
+    pub live_head_state: str
+    pub latest_test_run: Option<CardTestRunOut>
+    pub target_branch: str = ""
 }
 
 @derive(std.Json)
@@ -507,6 +530,8 @@ priv struct WorktreeTestOut {
     pub output_hash: str
     pub stdout_tail: str
     pub stderr_tail: str
+    pub test_cmd_hash: str = ""
+    pub test_cmd_display: str = ""
 }
 
 @derive(std.Json)
@@ -515,6 +540,7 @@ priv struct WorktreeMergeOut {
     pub branch: str
     pub merged_commit_oid: str
     pub status: str
+    pub target_branch: str = ""
 }
 
 @derive(std.Json)
@@ -569,6 +595,8 @@ priv struct CardSummaryOut {
     pub citations: Vec<CardCitationOut> = []
     pub worktree: Option<CardWorktreeOut> = .None
     pub latest_test_run: Option<CardTestRunOut> = .None
+    pub target_branch: str = ""
+    pub debate_decision: Option<DebateDecisionRecord> = .None
 }
 
 priv struct MaskedBlindPlans {
@@ -614,6 +642,9 @@ priv struct LeaseOut {
 
 @derive(std.Json)
 priv struct RoomStatusOut {
+    pub interrupted_auto_cards: Vec<str> = []
+    pub active_auto_cards: Vec<str> = []
+    pub auto_runs: Vec<AutoJobStatus> = []
     pub room_id: str
     pub repo_name: str
     pub branch: str
@@ -621,11 +652,16 @@ priv struct RoomStatusOut {
     pub short_commit: str
     pub test_cmd_enabled: bool = false
     pub test_cmd_display: str = ""
+    pub test_cmd_hash: str = ""
     pub test_timeout_secs: u64 = 300
     pub auto_enabled: bool = false
     pub auto_cross_vendor: bool = false
     pub auto_worker_display: str = ""
     pub auto_reviewer_display: str = ""
+    pub auto_worker_missing: bool = false
+    pub auto_reviewer_missing: bool = false
+    pub auto_worker_probe: str = "not checked"
+    pub auto_reviewer_probe: str = "not checked"
     pub auth_mode: str = "local_loopback"
     pub cards: Vec<CardSummaryOut>
     pub active_leases: Vec<LeaseOut>
@@ -641,6 +677,7 @@ priv struct SolveCreateOut {
     pub status: str
     pub base_commit_oid: str
     pub scope: Vec<str>
+    pub target_branch: str = ""
 }
 
 @derive(std.Json)
@@ -744,6 +781,9 @@ priv struct WorkingDiffFileOut {
 
 @derive(std.Json)
 priv struct EvidenceWorkingDiffOut {
+    pub eol_only_count: u64
+    pub eol_only_paths: Vec<str>
+    pub eol_policy_notice: str
     pub base_commit_oid: str
     pub staged_count: u64
     pub unstaged_count: u64
@@ -839,9 +879,16 @@ priv struct SolveHandoffSummaryOut {
     pub out_of_scope_files: Vec<str>
     pub changed_files: Vec<HandoffFileOut>
     pub test_receipt: Option<CardTestRunOut>
+    // Legacy wire field: receipt matched the snapshot in head_commit_oid, not a live ref.
     pub test_receipt_matches_head: bool
+    pub live_head_state: str = "not_applicable"
+    pub live_head_oid: str = ""
+    pub test_receipt_matches_live_head: bool = false
+    pub test_receipt_matches_cmd: bool = false
     pub citations_count: u64
     pub markdown: str
+    pub target_branch: str = ""
+    pub debate_decision: Option<DebateDecisionRecord> = .None
 }
 
 @derive(std.Json)
@@ -869,6 +916,7 @@ priv struct SolveSynthesizeOut {
     pub status: str
     pub accepted: bool
     pub message_id: i64
+    pub debate_decision: Option<DebateDecisionRecord> = .None
 }
 
 // ---------------------------------------------------------------------------
@@ -924,7 +972,7 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
 
     let worktree_create_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"base_rev":{"type":"string","minLength":1,"maxLength":256}},"required":["card_id"],"additionalProperties":false}"#
 
-    let worktree_status_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1}},"required":["card_id"],"additionalProperties":false}"#
+    let worktree_status_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"head_only":{"type":"boolean","description":"Read only HEAD, not checkout cleanliness; dirty_count is null."}},"required":["card_id"],"additionalProperties":false}"#
 
     let worktree_test_schema = r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1}},"required":["card_id"],"additionalProperties":false}"#
 
@@ -1001,19 +1049,19 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
             .with_annotations(state_tool_annotations("Synthesize Debate")),
         mcp.Tool.new("worktree_create", "Create an isolated Git worktree and branch ai-room/<card_id> outside the main repository for a non-terminal /solve card.", mcp.Schema.parse(worktree_create_schema)?)
             .with_annotations(state_tool_annotations("Create Card Worktree")),
-        mcp.Tool.new("worktree_status", "Inspect a card's Git worktree status (live HEAD, dirty file count) and latest machine-verified test receipt.", mcp.Schema.parse(worktree_status_schema)?)
+        mcp.Tool.new("worktree_status", "Inspect a card's Git worktree status (live HEAD, dirty file count) and latest machine-verified test receipt. For a selected-card ref-only observation, use head_only=true; it does not verify checkout cleanliness.", mcp.Schema.parse(worktree_status_schema)?)
             .with_annotations(read_only_annotations("Card Worktree Status")),
         mcp.Tool.new("worktree_test", "Run the configured opt-in --test-cmd against a card's active worktree (or main repo) HEAD and persist a SHA-256 test receipt.", mcp.Schema.parse(worktree_test_schema)?)
             .with_annotations(state_tool_annotations("Run Card Test Command")),
-        mcp.Tool.new("worktree_merge", "Merge an active card worktree branch into the main repository (refusing dirty main repos) and optionally clean up.", mcp.Schema.parse(worktree_merge_schema)?)
+        mcp.Tool.new("worktree_merge", "Operator action: merge an accepted card worktree branch into its recorded target (refusing dirty main repos) and optionally clean up.", mcp.Schema.parse(worktree_merge_schema)?)
             .with_annotations(state_tool_annotations("Merge Card Worktree")),
-        mcp.Tool.new("worktree_cleanup", "Remove a card's Git worktree directory and optionally delete its ai-room/<card_id> branch.", mcp.Schema.parse(worktree_cleanup_schema)?)
+        mcp.Tool.new("worktree_cleanup", "Operator action: remove a card's Git worktree directory and optionally delete its ai-room/<card_id> branch.", mcp.Schema.parse(worktree_cleanup_schema)?)
             .with_annotations(state_tool_annotations("Cleanup Card Worktree")),
         mcp.Tool.new("room_wait", "Long-poll read-only wait for new room messages (@mentions) or /solve card status transitions (lock-free, 1..=30000 ms timeout).", mcp.Schema.parse(room_wait_schema)?)
             .with_annotations(read_only_annotations("Wait For Room Events")),
         mcp.Tool.new("solve_handoff_summary", "Generate a read-only PR and handoff Markdown summary with changed files, scope check, SHA-256 test receipt, and verified citations.", mcp.Schema.parse(solve_handoff_summary_schema)?)
             .with_annotations(read_only_annotations("Generate Solve Handoff Summary")),
-        mcp.Tool.new("solve_auto_run", "Run configured worker and reviewer in a card worktree. Stops for blind plan approval. Never merges.", mcp.Schema.parse(r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"max_reworks":{"type":"integer","minimum":0,"maximum":5}},"required":["card_id"],"additionalProperties":false}"#)?)
+        mcp.Tool.new("solve_auto_run", "Run configured worker and reviewer in a card worktree. Stops for blind plan approval. Never merges.", mcp.Schema.parse(r#"{"type":"object","properties":{"card_id":{"type":"string","minLength":1},"max_reworks":{"type":"integer","minimum":0,"maximum":5},"async_run":{"type":"boolean"}},"required":["card_id"],"additionalProperties":false}"#)?)
             .with_annotations(state_tool_annotations("Run Auto-Solve")),
     ]
 
@@ -1257,7 +1305,7 @@ priv fn open_mcp_hub_with_policy(
     } catch {
         e => fail McpHubError.Repo(e)
     }
-    if !validated_runtime.worktrees_dir.is_empty() && path_is_inside_or_equal(validated_runtime.worktrees_dir, snap.root) {
+    if !validated_runtime.worktrees_dir.is_empty() && worktree_path_may_be_in_repo(validated_runtime.worktrees_dir, snap.root) {
         fail McpHubError.InvalidConfig { detail: "worktrees_dir must be outside the repository root" }
     }
     let sip_key = try {
@@ -1272,16 +1320,16 @@ priv fn open_mcp_hub_with_policy(
     }
     let room_id = "room:${snap.name}"
     let cards: std.SecureMap<str, SolveCard> = std.SecureMap.with_key<str, SolveCard>(sip_key)
+    let interrupted: Vec<str> = []
     let setup_res = try {
-        let existing_room = store.get_room(room_id)?
-        if existing_room is .Some(room) {
-            if !path_is_inside_or_equal(room.repo_root, snap.root) || !path_is_inside_or_equal(snap.root, room.repo_root) {
-                fail StoreError.InvalidInput { detail: "room belongs to another repository root" }
-            }
+        if resolve_existing_room_id(mut store, room_id, snap.root)? is .Some(existing) {
+            room_id = existing.clone()
         } else {
             let _ = store.create_room(room_id, snap.name, resolve_path_best_effort(snap.root))?
         }
         hydrate_existing_cards(mut store, room_id, mut cards)?
+        let unknown = query_rows(mut store.db, "SELECT card_id FROM auto_attempt_fences WHERE room_id=?1 ORDER BY card_id", [bsqlite.OwnedVal.text(room_id)], "recover auto attempts")?
+        for row in unknown { interrupted.push(cell_str(row.view_of(), 0, "auto attempt")?) }
     }
     match setup_res {
         .Ok(_) => McpHub {
@@ -1289,7 +1337,7 @@ priv fn open_mcp_hub_with_policy(
             repo_path: repo_path.clone(),
             room_id,
             policy,
-            runtime: validated_runtime,
+            runtime: validated_runtime, interrupted_auto_cards: move interrupted,
             cards,
         }
         .Err(e) => {
@@ -1344,6 +1392,7 @@ priv fn ledger_to_out(l: BudgetLedger) -> BudgetLedgerOut {
         output_tokens_used: l.output_tokens_used,
         total_tokens_used: sat_add_u64(l.input_tokens_used, l.output_tokens_used),
         cost_micro_usd_used: l.cost_micro_usd_used,
+        tokens_reported_calls: l.tokens_reported_calls, cost_reported_calls: l.cost_reported_calls,
     }
 }
 
@@ -1459,7 +1508,9 @@ priv fn map_worktree_error(err: WorktreeError) -> mcp.Tool.Result {
     match err {
         .InvalidCardId => tool_domain_error("InvalidCardId", "card_id contains invalid characters for a worktree branch or path")
         .InvalidRevision => tool_domain_error("InvalidRevision", "invalid or stale git revision")
-        .InvalidBranch => tool_domain_error("InvalidBranch", "invalid worktree branch")
+        .InvalidBranch => tool_domain_error("InvalidBranch", "invalid worktree branch or detached checkout")
+        .TargetBranchUnavailable => tool_domain_error("TargetBranchUnavailable", "No recorded target branch for this card. Preserve its worktree and create a new card from the intended checked-out branch.")
+        .TargetBranchMismatch { expected, actual } => tool_domain_error("TargetBranchMismatch", "Current branch '${sanitize_terminal_label(actual)}' differs from recorded merge target '${sanitize_terminal_label(expected)}'. No automatic checkout. Return to the intended branch before merging.")
         .InvalidTestArgv => tool_domain_error("InvalidTestArgv", "invalid test command argv")
         .AlreadyExists => tool_domain_error("AlreadyExists", "worktree already exists for this card")
         .DirtyWorktree => tool_domain_error("DirtyWorktree", "test command changed the worktree or HEAD")
@@ -1489,6 +1540,7 @@ priv fn card_test_run_to_out(run: CardTestRunRecord) -> CardTestRunOut {
         output_hash: run.output_hash.clone(),
         stdout_tail: run.stdout_tail.clone(),
         stderr_tail: run.stderr_tail.clone(),
+        test_cmd_hash: run.test_cmd_hash.clone(), test_cmd_display: run.test_cmd_display.clone(),
     }
 }
 
@@ -1566,6 +1618,17 @@ priv fn path_is_inside_or_equal(candidate: str, repo_root: str) -> bool needs { 
     c_cmp == r_cmp || std.path.is_under_in(flavor, c_cmp, r_cmp)
 }
 
+// Conservative refusal only. Never use this to identify a stored room or to
+// grant access: a case-sensitive APFS volume may contain both spellings.
+priv fn worktree_path_may_be_in_repo(candidate: str, repo_root: str) -> bool needs { std.sys.Fs } {
+    if std.os.target() != .MacOs { return path_is_inside_or_equal(candidate, repo_root) }
+    let c = resolve_path_best_effort(candidate)
+    let r = resolve_path_best_effort(repo_root)
+    if r == "/" { return true }
+    if c.split("/").len() < r.split("/").len() { return false }
+    auto_mac_scope_overlaps(c, r)
+}
+
 priv fn card_effective_repo_path(
     mut store: RoomStore,
     main_repo_path: str,
@@ -1593,7 +1656,7 @@ priv fn latest_test_receipt(mut store: RoomStore, card_id: str) -> Result<TestRu
     match latest_run {
         .Some(run) => {
             if run.passed {
-                .Ok(.Passed { commit_oid: run.commit_oid })
+                .Ok(.BoundPassed { commit_oid: run.commit_oid, test_cmd_hash: run.test_cmd_hash })
             } else {
                 .Ok(.Failed { commit_oid: run.commit_oid })
             }
@@ -1607,6 +1670,7 @@ priv fn require_verified_passing_test(
     card_id: str,
     head_oid: str,
     submitted_oid: Option<str>,
+    expected_cmd_hash: str,
 ) -> Result<(), mcp.Tool.Result> needs { std.sys.Fs } {
     if submitted_oid is .Some(sub) && sub != head_oid {
         return .Err(tool_domain_error(
@@ -1618,7 +1682,8 @@ priv fn require_verified_passing_test(
         .Ok(r) => r
         .Err(e) => return .Err(map_store_error(e))
     }
-    match try wt_policy_check_accept(.Open, true, head_oid, submitted_oid, receipt) {
+    if expected_cmd_hash.is_empty() { return .Err(tool_domain_error("TestGateFailed", "test command fingerprint unavailable")) }
+    match try wt_policy_check_accept(.Open, true, head_oid, submitted_oid, receipt, expected_cmd_hash) {
         .Ok(_) => .Ok(())
         .Err(.CommitMismatch) => {
             let sub = submitted_oid ?? ""
@@ -1725,12 +1790,14 @@ priv fn enforce_accept_commit_and_test_gate(
         .Err(e) => return .Err(map_store_error(e))
     }
     let terminal = worktree_terminal_from_solve_status(card.status)
+    let expected_cmd_hash = compute_test_cmd_hash(hub.runtime.test_cmd.view_of())
+    if !hub.runtime.test_cmd.is_empty() && expected_cmd_hash.is_empty() { return .Err(tool_domain_error("TestGateFailed", "test command fingerprint unavailable")) }
     match try wt_policy_check_accept(
         terminal,
         !hub.runtime.test_cmd.is_empty(),
         head_snap.commit_oid,
         .Some(latest_rev.commit_oid.clone()),
-        receipt,
+        receipt, expected_cmd_hash,
     ) {
         .Ok(_) => enforce_commit_scope_gate(
             eff_repo,
@@ -1894,8 +1961,14 @@ priv fn build_room_status_out(mut hub: McpHub) -> Result<RoomStatusOut, mcp.Tool
             .Some(tr) => .Some(card_test_run_to_out(tr))
             .None => .None
         }
+        let debate_decision: Option<DebateDecisionRecord> = if rec.mode == "debate" {
+            match try get_debate_decision(mut hub.store, rec.id) {
+                .Ok(v) => v
+                .Err(e) => return .Err(map_store_error(e))
+            }
+        } else { .None }
         cards_out.push(CardSummaryOut {
-            id: rec.id.clone(),
+            id: rec.id.clone(), target_branch: rec.target_branch.clone(), debate_decision,
             goal: rec.goal.clone(),
             mode: rec.mode.clone(),
             status: rec.status.clone(),
@@ -1942,12 +2015,14 @@ priv fn build_room_status_out(mut hub: McpHub) -> Result<RoomStatusOut, mcp.Tool
         short_commit: snap.short_commit,
         test_cmd_enabled: !hub.runtime.test_cmd.is_empty(),
         test_cmd_display: format_test_cmd_display(hub.runtime.test_cmd.view_of()),
+        test_cmd_hash: compute_test_cmd_hash(hub.runtime.test_cmd.view_of()),
         test_timeout_secs: hub.runtime.test_timeout_secs,
         auto_enabled: hub_auto_enabled(hub.runtime),
+        auto_worker_missing: hub.runtime.auto_worker_missing, auto_reviewer_missing: hub.runtime.auto_reviewer_missing,
         auto_cross_vendor: hub_auto_cross_vendor(hub.runtime),
         auto_worker_display: hub_auto_display(hub.runtime.auto_worker),
         auto_reviewer_display: hub_auto_display(hub.runtime.auto_reviewer),
-        auth_mode: hub.runtime.auth_mode.clone(),
+        auth_mode: hub.runtime.auth_mode.clone(), auto_worker_probe: hub.runtime.auto_worker_probe.clone(), auto_reviewer_probe: hub.runtime.auto_reviewer_probe.clone(), auto_runs: hub.auto_runs.clone(), interrupted_auto_cards: hub.interrupted_auto_cards.clone(), active_auto_cards: hub.auto_cards.clone(),
         cards: move cards_out,
         active_leases: move leases_out,
         budget: ledger_to_out(ledger),
@@ -1996,6 +2071,7 @@ priv fn tool_solve_create(
                 room_id: hub.room_id.clone(),
                 goal: args.goal.clone(),
                 base_commit_oid: snap.commit_oid.clone(),
+                target_branch: snap.target_branch.clone(),
             },
             card,
         )?
@@ -2016,6 +2092,7 @@ priv fn tool_solve_create(
         mode: rec.mode,
         status: rec.status,
         base_commit_oid: rec.base_commit_oid,
+        target_branch: rec.target_branch,
         scope: move scope_out,
     }))
 }
@@ -2241,7 +2318,7 @@ priv fn tool_solve_submit(mut hub: McpHub, args: SolveSubmitArgs, prepaid_head: 
     // Machine-verified --test-cmd gate for exact_solo BEFORE charging budget or mutating card status.
     if card.mode == .ExactSolo && !hub.runtime.test_cmd.is_empty() {
         if exact_pass {
-            if require_verified_passing_test(mut hub.store, args.card_id, snap.commit_oid, .None) is .Err(gate_err) {
+            if require_verified_passing_test(mut hub.store, args.card_id, snap.commit_oid, .None, compute_test_cmd_hash(hub.runtime.test_cmd.view_of())) is .Err(gate_err) {
                 return gate_err
             }
         } else if output_hash.is_empty() {
@@ -2250,7 +2327,7 @@ priv fn tool_solve_submit(mut hub: McpHub, args: SolveSubmitArgs, prepaid_head: 
             } catch {
                 e => return map_store_error(e)
             }
-            if latest_run is .Some(run) && !run.passed && run.commit_oid == snap.commit_oid {
+            if latest_run is .Some(run) && !run.passed && run.commit_oid == snap.commit_oid && run.test_cmd_hash == compute_test_cmd_hash(hub.runtime.test_cmd.view_of()) {
                 output_hash = run.output_hash.clone()
             }
         }
@@ -2305,6 +2382,8 @@ priv fn tool_solve_submit(mut hub: McpHub, args: SolveSubmitArgs, prepaid_head: 
                 input_tokens: in_tok,
                 output_tokens: out_tok,
                 cost_micro_usd: cost,
+                tokens_reported_calls: if args.input_tokens is .Some(_) && args.output_tokens is .Some(_) { 1 } else { 0 },
+                cost_reported_calls: if args.cost_micro_usd is .Some(_) { 1 } else { 0 },
                 outcome: "invalid_citation",
             })) is .Err(se) {
                 return map_store_error(se)
@@ -2335,6 +2414,8 @@ priv fn tool_solve_submit(mut hub: McpHub, args: SolveSubmitArgs, prepaid_head: 
         input_tokens: in_tok,
         output_tokens: out_tok,
         cost_micro_usd: cost,
+        tokens_reported_calls: if args.input_tokens is .Some(_) && args.output_tokens is .Some(_) { 1 } else { 0 },
+        cost_reported_calls: if args.cost_micro_usd is .Some(_) { 1 } else { 0 },
         outcome: "ok",
     }) }
 
@@ -2755,6 +2836,36 @@ priv fn tool_evidence_list(mut hub: McpHub, args: EvidenceListArgs) -> mcp.Tool.
     })
 }
 
+/// Formats at most the requested window. The rest of the blob contributes to total_lines,
+/// but does not allocate per-line strings. The input has already passed full-blob validation.
+priv fn evidence_text_window(text: str, first: u64, last: u64, max_bytes: u64) -> Option<(u64, str)> {
+    let src: [u8] = text
+    let at: u64 = 0
+    let total: u64 = 0
+    let out = std.bytes.Bytes.new()
+    while at < src.len() && total < last {
+        let start = at
+        let end = std.bytes.next_line(src, mut at)
+        total += 1
+        if total >= first {
+            // number_lines first uses str.lines (one CR stripped), then strip_trailing_cr.
+            // Match that second strip even for a final line without LF.
+            let stop = if end > start && src[end - 1] == '\r' { end - 1 } else { end }
+            let prefix = format_line_prefix(total)
+            let needed = sat_add_u64(sat_add_u64(prefix.len(), stop - start), 1)
+            if needed > max_bytes || out.len() > max_bytes - needed { return .None }
+            out.push_str(prefix)
+            out.push_bytes(src[start..stop])
+            out.push_byte('\n')
+        }
+    }
+    if at < src.len() {
+        total += std.bytes.count_byte(src[at..src.len()], '\n')
+        if src[src.len() - 1] != '\n' { total += 1 }
+    }
+    .Some((total, std.bytes.Bytes.into_str_lossy(move out)))
+}
+
 priv fn tool_evidence_read(mut hub: McpHub, args: EvidenceReadArgs) -> mcp.Tool.Result needs { std.sys.Fs } {
     let scope_check: Vec<str> = [args.path.clone()]
     if (try validate_solve_scope(scope_check.view_of())) is .Err(e) {
@@ -2786,59 +2897,35 @@ priv fn tool_evidence_read(mut hub: McpHub, args: EvidenceReadArgs) -> mcp.Tool.
     } catch {
         e => return map_repo_error(e)
     }
-    let rf = try {
-        read_file_from_tree(mut git_store, snap.commit_oid, tree_oid, args.path)?
+    let (blob_oid, text) = try {
+        read_text_from_tree(mut git_store, tree_oid, args.path)?
     } catch {
         e => return map_repo_error(e)
     }
-
-    let total_lines = rf.lines.len()
-    if total_lines == 0 {
-        if start_line > 1 {
-            return tool_domain_error("InvalidRange", "file is empty; start_line $start_line out of range")
-        }
-        return structured_ok(EvidenceReadOut {
-            path: rf.path,
-            commit_oid: rf.commit_oid,
-            blob_oid: rf.blob_oid,
-            start_line: 1,
-            end_line: 0,
-            total_lines: 0,
-            content: "",
-        })
+    let .Some((total_lines, content)) = evidence_text_window(text, start_line, end_line, MAX_EVIDENCE_READ_BYTES) else {
+        return tool_domain_error(
+            "PayloadTooLarge",
+            "requested line range exceeds $MAX_EVIDENCE_READ_BYTES byte limit; narrow start_line/end_line",
+        )
     }
-    if start_line > total_lines {
+    if total_lines == 0 && start_line > 1 {
+        return tool_domain_error("InvalidRange", "file is empty; start_line $start_line out of range")
+    }
+    if total_lines != 0 && start_line > total_lines {
         return tool_domain_error(
             "InvalidRange",
             "start_line $start_line exceeds total file lines ($total_lines)",
         )
     }
-    let effective_end = if end_line > total_lines { total_lines } else { end_line }
-    let slice = extract_line_range(rf.lines.view_of(), start_line, effective_end)
-
-    let out = std.bytes.Bytes.new()
-    for line in slice {
-        let prefix = format_line_prefix(line.line_no)
-        let needed = sat_add_u64(sat_add_u64(prefix.len(), line.text.len()), 1)
-        if needed > MAX_EVIDENCE_READ_BYTES || out.len() > MAX_EVIDENCE_READ_BYTES - needed {
-            return tool_domain_error(
-                "PayloadTooLarge",
-                "requested line range exceeds $MAX_EVIDENCE_READ_BYTES byte limit; narrow start_line/end_line",
-            )
-        }
-        out.push_str(prefix)
-        out.push_str(line.text)
-        out.push_byte('\n')
-    }
 
     structured_ok(EvidenceReadOut {
-        path: rf.path,
-        commit_oid: rf.commit_oid,
-        blob_oid: rf.blob_oid,
+        path: args.path.clone(),
+        commit_oid: snap.commit_oid,
+        blob_oid: blob_oid.to_hex(),
         start_line,
-        end_line: effective_end,
+        end_line: std.num.min(end_line, total_lines),
         total_lines,
-        content: std.bytes.Bytes.into_str_lossy(move out),
+        content,
     })
 }
 
@@ -2918,6 +3005,9 @@ priv fn tool_evidence_working_diff(mut hub: McpHub, args: EvidenceWorkingDiffArg
         })
     }
     structured_ok(EvidenceWorkingDiffOut {
+        eol_only_count: wd.eol_only_count,
+        eol_only_paths: wd.eol_only_paths.clone(),
+        eol_policy_notice: if wd.eol_only_count > 0 { WORKING_DIFF_EOL_NOTICE.clone() } else { "" },
         base_commit_oid: wd.base_commit_oid,
         staged_count: wd.staged_count,
         unstaged_count: wd.unstaged_count,
@@ -2955,6 +3045,11 @@ priv fn tool_room_simulate(args: RoomSimulateArgs) -> mcp.Tool.Result {
 }
 
 priv fn tool_lease_acquire(mut hub: McpHub, args: LeaseAcquireArgs) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    match auto_fenced_scope(mut hub, args.path) {
+        .Ok(false) => ()
+        .Ok(true) => return auto_fence_notice()
+        .Err(err) => return err.clone()
+    }
     let scope_check: Vec<str> = [args.path.clone()]
     if (try validate_solve_scope(scope_check.view_of())) is .Err(e) {
         return map_solve_error(e)
@@ -2991,6 +3086,11 @@ priv fn tool_lease_acquire(mut hub: McpHub, args: LeaseAcquireArgs) -> mcp.Tool.
 }
 
 priv fn tool_lease_release(mut hub: McpHub, args: LeaseReleaseArgs) -> mcp.Tool.Result needs { std.sys.Fs } {
+    match auto_fenced_scope(mut hub, args.path) {
+        .Ok(false) => ()
+        .Ok(true) => return auto_fence_notice()
+        .Err(err) => return err.clone()
+    }
     let scope_check: Vec<str> = [args.path.clone()]
     if (try validate_solve_scope(scope_check.view_of())) is .Err(e) {
         return map_solve_error(e)
@@ -3393,6 +3493,25 @@ priv fn sanitize_inline_md(s: str) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
+/// A ref-only, read-only observation for a selected handoff. No Git process, worktree
+/// scan or index read. Never let Git discovery substitute a parent for a missing
+/// registered checkout; missing and unreadable must not become a passing snapshot.
+priv fn handoff_live_head(path: str, recorded_head: str, registered: bool = true) -> (str, str) needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(path) {
+        .Ok(false) => return ("missing", "")
+        .Err(_) => return ("unavailable", "")
+        .Ok(true) => ()
+    }
+    if registered && (try std.sys.Fs.exists(std.path.join(path, ".git"))).ok() != .Some(true) {
+        return ("unavailable", "")
+    }
+    let repo = (try git.open(path)).ok() ?? return ("unavailable", "")
+    let head = (try git.refs.resolve_head(repo)).ok() ?? return ("unavailable", "")
+    let .Some(oid) = head else { return ("unavailable", "") }
+    let sha = oid.to_hex()
+    (if recorded_head.is_empty() || sha == recorded_head { "current" } else { "stale" }, sha)
+}
+
 priv fn tool_solve_handoff_summary(mut hub: McpHub, args: SolveHandoffSummaryArgs) -> mcp.Tool.Result needs { std.sys.Fs } {
     if args.card_id.trim().is_empty() || args.card_id.len() > MAX_IDENTIFIER_BYTES || contains_nul(args.card_id) {
         return tool_domain_error("InvalidInput", "card_id must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes")
@@ -3408,11 +3527,38 @@ priv fn tool_solve_handoff_summary(mut hub: McpHub, args: SolveHandoffSummaryArg
     if card_rec.room_id != hub.room_id {
         return tool_domain_error("NotFound", "solve_card '${args.card_id}' not found")
     }
-    let eff_repo = match card_effective_repo_path(mut hub.store, hub.repo_path, args.card_id) {
-        .Ok(p) => p
-        .Err(err) => return map_effective_repo_error(err)
+    if card_rec.mode == "debate" {
+        let decision = match try get_debate_decision(mut hub.store, args.card_id) {
+            .Ok(v) => v
+            .Err(e) => return map_store_error(e)
+        }
+        let scope: Vec<str> = (try std.json.decode<Vec<str>>(card_rec.scope_json)).ok() ?? []
+        let md = std.bytes.Bytes.new()
+        md.push_str("## ${sanitize_inline_md(card_rec.goal)} (${sanitize_inline_md(card_rec.id)})\n\n")
+        md.push_str("- **Mode:** debate | **Status:** ${sanitize_inline_md(card_rec.status)}\n")
+        if decision is .Some(d) {
+            md.push_str("- **Moderator:** ${sanitize_inline_md(d.moderator)}\n")
+            md.push_str("- **Closure snapshot (discussion context only):** ${sanitize_inline_md(d.commit_oid)}\n")
+            md.push_str("\n### Synthesis\n")
+            md.push_str(safe_cli_output(d.summary))
+            md.push_str("\n")
+        } else {
+            md.push_str("- **Closure snapshot:** unavailable (not recorded)\n")
+            md.push_str("\n### Synthesis\n_No recorded final synthesis; historical or open discussion._\n")
+        }
+        md.push_str("\n### Code Changes\n_No code patch or machine-verified revision is attributed to this discussion._\n")
+        let head = if decision is .Some(d) { d.commit_oid.clone() } else { "" }
+        return structured_ok(SolveHandoffSummaryOut {
+            card_id: card_rec.id, goal: card_rec.goal, mode: card_rec.mode, status: card_rec.status,
+            branch: "", target_branch: card_rec.target_branch, base_commit_oid: card_rec.base_commit_oid,
+            head_commit_oid: head, author: "", reviewer: "", arbiter: "", scope,
+            scope_ok: true, out_of_scope_files: [], changed_files: [], test_receipt: .None,
+            test_receipt_matches_head: false, test_receipt_matches_cmd: false, citations_count: 0,
+            debate_decision: decision, markdown: std.bytes.Bytes.into_str_lossy(move md),
+        })
     }
-
+    // Branches and linked worktrees share the repository object store. Pin diffs
+    // to the recorded OIDs even after an active worktree disappears or closes.
     let scope: Vec<str> = (try std.json.decode<Vec<str>>(card_rec.scope_json)).ok() ?? []
     let live = hub.cards.get_view(args.card_id)
     let author = if live is .Some(c) { c.author.clone() } else { "" }
@@ -3448,37 +3594,32 @@ priv fn tool_solve_handoff_summary(mut hub: McpHub, args: SolveHandoffSummaryArg
         e => return map_store_error(e)
     }
 
-    let head_commit_oid = match rev_opt {
-        .Some(rev) => {
-            if !rev.commit_oid.is_empty() {
-                if author.is_empty() {
-                    author = rev.author_agent.clone()
-                }
-                rev.commit_oid.clone()
-            } else {
-                let (snap, _, _) = try {
-                    open_repo_bundle(eff_repo)?
-                } catch {
-                    e => return map_repo_error(e)
-                }
-                snap.commit_oid
-            }
-        }
-        .None => {
-            let (snap, _, _) = try {
-                open_repo_bundle(eff_repo)?
-            } catch {
-                e => return map_repo_error(e)
-            }
-            snap.commit_oid
-        }
+    let recorded_head = if rev_opt is .Some(rev) { rev.commit_oid.clone() } else { "" }
+    if author.is_empty() && rev_opt is .Some(rev) { author = rev.author_agent.clone() }
+    let (live_head_state, live_head_oid) = match wt_opt {
+        .Some(wt) => if wt.status == "active" {
+            handoff_live_head(wt.worktree_path, recorded_head)
+        } else { ("closed", "") }
+        .None => handoff_live_head(hub.repo_path, recorded_head, false)
+    }
+    // Preserve the previous open-card fallback, but never manufacture an accepted
+    // snapshot from main when an active, registered worktree is unavailable.
+    let head_commit_oid = if !recorded_head.is_empty() {
+        recorded_head.clone()
+    } else if !live_head_oid.is_empty() {
+        live_head_oid.clone()
+    } else if live_head_state == "closed" {
+        // No submitted changes to attribute to a cleaned, never-submitted card.
+        card_rec.base_commit_oid.clone()
+    } else {
+        return tool_domain_error(if live_head_state == "missing" { "WorktreeMissing" } else { "HeadUnavailable" }, "no recorded revision or readable HEAD for this card")
     }
 
     let changed_files: Vec<HandoffFileOut> = []
     let out_of_scope_files: Vec<str> = []
     if card_rec.base_commit_oid != head_commit_oid {
         let cd = try {
-            diff_commits(eff_repo, card_rec.base_commit_oid, head_commit_oid)?
+            diff_commits(hub.repo_path, card_rec.base_commit_oid, head_commit_oid)?
         } catch {
             e => return map_evidence_error(e)
         }
@@ -3507,6 +3648,7 @@ priv fn tool_solve_handoff_summary(mut hub: McpHub, args: SolveHandoffSummaryArg
         .None => false
     }
 
+    let test_receipt_matches_live_head = !live_head_oid.is_empty() && latest_test_opt is .Some(tr) && tr.commit_oid == live_head_oid
     let md = std.bytes.Bytes.new()
     md.push_str("## ")
     md.push_str(sanitize_inline_md(card_rec.goal))
@@ -3523,11 +3665,20 @@ priv fn tool_solve_handoff_summary(mut hub: McpHub, args: SolveHandoffSummaryArg
         md.push_str(sanitize_inline_md(branch))
         md.push_str("`\n")
     }
-    md.push_str("- **Commits:** `")
+    md.push_str("- **Merge target:** ${if card_rec.target_branch.is_empty() { "unavailable (historical or detached)" } else { sanitize_inline_md(card_rec.target_branch) }}\n")
+    md.push_str("- **Commits (handoff snapshot):** `")
     md.push_str(short_oid_prefix(card_rec.base_commit_oid))
     md.push_str("..")
     md.push_str(short_oid_prefix(head_commit_oid))
     md.push_str("`\n")
+    md.push_str("- **Live HEAD:** ")
+    match live_head_state {
+        "current" => md.push_str("`${live_head_oid}` (current at inspection)\n")
+        "stale" => md.push_str("`${live_head_oid}` (STALE: differs from the recorded revision; not ready to merge)\n")
+        "closed" => md.push_str("worktree closed; historical evidence only.\n")
+        "missing" => md.push_str("checkout missing; current readiness cannot be verified.\n")
+        _ => md.push_str("unavailable; current readiness cannot be verified.\n")
+    }
     md.push_str("- **Participants:** author `")
     md.push_str(if author.is_empty() { "—" } else { sanitize_inline_md(author) })
     md.push_str("` | reviewer `")
@@ -3601,7 +3752,7 @@ priv fn tool_solve_handoff_summary(mut hub: McpHub, args: SolveHandoffSummaryArg
     md.push_str("\n### Verification Receipt\n")
     match latest_test_opt {
         .Some(tr) => {
-            md.push_str("- **Status:** `")
+            md.push_str("- **Recorded result:** `")
             md.push_str(if tr.passed { "PASS" } else { "FAIL" })
             md.push_str("` (exit `")
             md.push_str("${tr.exit_code}")
@@ -3611,13 +3762,21 @@ priv fn tool_solve_handoff_summary(mut hub: McpHub, args: SolveHandoffSummaryArg
             md.push_str(sanitize_inline_md(tr.commit_oid))
             md.push_str("`")
             if test_receipt_matches_head {
-                md.push_str(" (matches HEAD)\n")
+                md.push_str(if recorded_head.is_empty() { " (matches handoff snapshot)\n" } else { " (matches recorded revision)\n" })
             } else {
-                md.push_str(" (WARNING: does not match revision HEAD)\n")
+                md.push_str(" (WARNING: does not match handoff revision)\n")
             }
             md.push_str("- **SHA-256:** `")
             md.push_str(sanitize_inline_md(tr.output_hash))
             md.push_str("`\n")
+            md.push_str("- **Test profile:** ")
+            md.push_str(if tr.test_cmd_hash.is_empty() { "Legacy (historical only)" } else { sanitize_inline_md(tr.test_cmd_display) })
+            if !hub.runtime.test_cmd.is_empty() && tr.test_cmd_hash != compute_test_cmd_hash(hub.runtime.test_cmd.view_of()) {
+                md.push_str(if live_head_state == "closed" {
+                    " (historical: recorded test profile differs from current configuration)"
+                } else { " (WARNING: different test profile; re-run tests)" })
+            }
+            md.push_str("\n")
         }
         .None => md.push_str("_No machine-verified test run recorded._\n")
     }
@@ -3656,6 +3815,7 @@ priv fn tool_solve_handoff_summary(mut hub: McpHub, args: SolveHandoffSummaryArg
         mode: card_rec.mode,
         status: card_rec.status,
         branch,
+        target_branch: card_rec.target_branch,
         base_commit_oid: card_rec.base_commit_oid,
         head_commit_oid,
         author,
@@ -3667,6 +3827,8 @@ priv fn tool_solve_handoff_summary(mut hub: McpHub, args: SolveHandoffSummaryArg
         changed_files: move changed_files,
         test_receipt,
         test_receipt_matches_head,
+        live_head_state, live_head_oid, test_receipt_matches_live_head,
+        test_receipt_matches_cmd: latest_test_opt is .Some(tr) && !tr.test_cmd_hash.is_empty() && tr.test_cmd_hash == compute_test_cmd_hash(hub.runtime.test_cmd.view_of()),
         citations_count: citations.len(),
         markdown: std.bytes.Bytes.into_str_lossy(move md),
     })
@@ -3846,99 +4008,54 @@ priv fn tool_solve_synthesize(mut hub: McpHub, args: SolveSynthesizeArgs) -> mcp
         e => return map_store_error(e)
     }
 
+    let eff_repo = match card_effective_repo_path(mut hub.store, hub.repo_path, args.card_id) {
+        .Ok(p) => p
+        .Err(err) => return map_effective_repo_error(err)
+    }
     if args.accept {
-        let latest_rev = try {
-            hub.store.get_latest_revision(args.card_id)?
-        } catch {
-            e => return map_store_error(e)
+        let latest_rev = match try hub.store.get_latest_revision(args.card_id) {
+            .Ok(v) => v
+            .Err(e) => return map_store_error(e)
         }
         if latest_rev is .Some(_) {
-            let eff_repo = match card_effective_repo_path(mut hub.store, hub.repo_path, args.card_id) {
-                .Ok(p) => p
-                .Err(err) => return map_effective_repo_error(err)
-            }
-            let acc_res = try solve_store_synthesize_accept(
-                mut hub.store,
-                eff_repo,
-                args.card_id,
-                mut card,
-                args.moderator,
-                hub.policy,
-                mut ledger,
-            )
-            if acc_res is .Err(e) {
+            let checked = try solve_store_refresh_for_accept(mut hub.store, eff_repo, args.card_id, mut card)
+            if checked is .Err(e) {
                 if card.status == .StaleBlocked {
-                    if (try persist_card_state(mut hub.store, args.card_id, card)) is .Err(se) {
-                        return map_store_error(se)
-                    }
+                    if (try sync_card_status(mut hub.store, args.card_id, card)) is .Err(se) { return map_store_error(se) }
                     hub.cards.insert(args.card_id.clone(), move card)
                 }
                 return map_solve_error(e)
             }
-            try {
-                persist_card_state(mut hub.store, args.card_id, card)?
-            } catch {
-                e => return map_store_error(e)
-            }
-        } else {
-            let acc_res = try card.apply(
-                .Synthesize { moderator: args.moderator.clone(), accept: true },
-                hub.policy,
-                mut ledger,
-            )
-            if acc_res is .Err(e) {
-                return map_solve_error(e)
-            }
-            try {
-                sync_card_status(mut hub.store, args.card_id, card)?
-            } catch {
-                e => return map_store_error(e)
-            }
-        }
-    } else {
-        let rej_res = try card.apply(
-            .Synthesize { moderator: args.moderator.clone(), accept: false },
-            hub.policy,
-            mut ledger,
-        )
-        if rej_res is .Err(e) {
-            return map_solve_error(e)
-        }
-        try {
-            sync_card_status(mut hub.store, args.card_id, card)?
-        } catch {
-            e => return map_store_error(e)
         }
     }
-
+    let (snapshot, _, _) = match try open_repo_bundle(eff_repo) {
+        .Ok(v) => v
+        .Err(e) => return map_repo_error(e)
+    }
+    let closed = try card.apply(.Synthesize { moderator: args.moderator.clone(), accept: args.accept }, hub.policy, mut ledger)
+    if closed is .Err(e) { return map_solve_error(e) }
     let status_str = card.status.as_str()
-    hub.cards.insert(args.card_id.clone(), move card)
-
     let mentions = extract_mentions(args.summary)
-    let recipient: Option<str> = if mentions.get_view(0) is .Some(first) {
-        .Some(first.to_owned())
-    } else {
-        .None
+    let recipient: Option<str> = if mentions.get_view(0) is .Some(first) { .Some(first.to_owned()) } else { .None }
+    let message_id = match try close_debate_atomic(mut hub.store, NewDebateDecision {
+        room_id: hub.room_id.clone(), card_id: args.card_id.clone(), moderator: args.moderator.clone(),
+        summary: args.summary.clone(), commit_oid: snapshot.commit_oid.clone(), accepted: args.accept,
+        state_json: std.json.encode(card_to_snapshot(card)), recipient,
+    }) {
+        .Ok(v) => v
+        .Err(e) => return map_store_error(e)
     }
-    let msg = try {
-        hub.store.post_message(NewRoomMessage {
-            room_id: hub.room_id.clone(),
-            card_id: .Some(args.card_id.clone()),
-            author_agent: args.moderator.clone(),
-            recipient_agent: recipient,
-            kind: "review",
-            body: "[Synthesis $status_str] ${args.summary}",
-        })?
-    } catch {
-        e => return map_store_error(e)
+    hub.cards.insert(args.card_id.clone(), move card)
+    let debate_decision = match try get_debate_decision(mut hub.store, args.card_id) {
+        .Ok(v) => v
+        .Err(e) => return map_store_error(e)
     }
-
     structured_ok(SolveSynthesizeOut {
         card_id: args.card_id.clone(),
         moderator: args.moderator.clone(),
         status: status_str,
         accepted: args.accept,
-        message_id: msg.id,
+        message_id, debate_decision,
     })
 }
 
@@ -3949,7 +4066,7 @@ priv fn resolve_hub_worktree_root(hub: McpHub) -> Result<str, mcp.Tool.Result> n
         e => return .Err(map_repo_error(e))
     }
     if !hub.runtime.worktrees_dir.is_empty() {
-        if path_is_inside_or_equal(hub.runtime.worktrees_dir, snap.root) {
+        if worktree_path_may_be_in_repo(hub.runtime.worktrees_dir, snap.root) {
             return .Err(tool_domain_error("WorktreesDirNotConfigured", "worktrees_dir must be outside the repository root"))
         }
         return .Ok(hub.runtime.worktrees_dir.clone())
@@ -3960,10 +4077,14 @@ priv fn resolve_hub_worktree_root(hub: McpHub) -> Result<str, mcp.Tool.Result> n
         return .Err(tool_domain_error("WorktreesDirNotConfigured", "start ai_room with --worktrees-dir <DIR> or via ai_room start / --web / --hub-tui"))
     }
     let db_parent = db_parent_view.to_owned()
-    if db_parent.is_empty() || path_is_inside_or_equal(db_parent, snap.root) {
+    if db_parent.is_empty() || worktree_path_may_be_in_repo(db_parent, snap.root) {
         return .Err(tool_domain_error("WorktreesDirNotConfigured", "start ai_room with --worktrees-dir <DIR> outside the repository"))
     }
-    .Ok(std.path.join(std.path.join(db_parent, "worktrees"), compute_repo_slug_hash(snap.name, snap.root)))
+    let derived = std.path.join(std.path.join(db_parent, "worktrees"), compute_repo_slug_hash(snap.name, snap.root))
+    if worktree_path_may_be_in_repo(derived, snap.root) {
+        return .Err(tool_domain_error("WorktreesDirNotConfigured", "derived worktree directory falls inside the repository; set --worktrees-dir to a directory outside it"))
+    }
+    .Ok(move derived)
 }
 
 priv fn is_worktree_subprocess_tool(name: str) -> bool {
@@ -4015,6 +4136,7 @@ priv enum WorktreeSubprocessPlan {
         branch: str
         worktree_path: str
         base_commit_oid: str
+        target_branch: str
         status: str
     }
     Test {
@@ -4031,9 +4153,11 @@ priv enum WorktreeSubprocessPlan {
         card_id: str
         repo_path: str
         branch: str
+        target_branch: str
         worktree_path: str
         expected_submitted_oid: str
         test_cmd_enabled: bool
+        expected_cmd_hash: str
         receipt: TestRunReceipt
         cleanup: bool
     }
@@ -4174,6 +4298,35 @@ priv fn prepare_worktree_status(mut hub: McpHub, args: WorktreeStatusArgs) -> Wo
     let .Some(wt) = wt_opt else {
         return .ImmediateTool(tool_domain_error("NotFound", "card_worktree '${args.card_id}' not found"))
     }
+    if args.head_only {
+        // Selected-card refresh: do not schedule a process or read the index.
+        // The same room ownership and registered worktree lookup above apply.
+        let (live_head_state, head_commit_oid) = if wt.status == "active" {
+            let revision = match try hub.store.get_latest_revision(args.card_id) {
+                .Ok(v) => v
+                .Err(e) => return .ImmediateTool(map_store_error(e))
+            }
+            let recorded = if revision is .Some(rev) { rev.commit_oid.clone() } else { "" }
+            handoff_live_head(wt.worktree_path, recorded)
+        } else { ("closed", "") }
+        let latest_test_run: Option<CardTestRunOut> = match (try {
+            get_latest_card_test_run(mut hub.store, args.card_id)?
+        } catch {
+            e => return .ImmediateTool(map_store_error(e))
+        }) {
+            .Some(tr) => .Some(card_test_run_to_out(tr))
+            .None => .None
+        }
+        return .ImmediateTool(structured_ok(WorktreeHeadStatusOut {
+            card_id: wt.card_id,
+            branch: wt.branch,
+            worktree_path: wt.worktree_path,
+            base_commit_oid: wt.base_commit_oid,
+            target_branch: card_rec.target_branch.clone(),
+            status: wt.status,
+            head_commit_oid, live_head_state, latest_test_run,
+        }))
+    }
     if wt.status != "active" {
         let latest_test_run: Option<CardTestRunOut> = match (try {
             get_latest_card_test_run(mut hub.store, args.card_id)?
@@ -4188,6 +4341,7 @@ priv fn prepare_worktree_status(mut hub: McpHub, args: WorktreeStatusArgs) -> Wo
             branch: wt.branch,
             worktree_path: wt.worktree_path,
             base_commit_oid: wt.base_commit_oid,
+            target_branch: card_rec.target_branch.clone(),
             status: wt.status,
             head_commit_oid: "",
             dirty_count: 0u64,
@@ -4200,6 +4354,7 @@ priv fn prepare_worktree_status(mut hub: McpHub, args: WorktreeStatusArgs) -> Wo
         branch: wt.branch,
         worktree_path: wt.worktree_path,
         base_commit_oid: wt.base_commit_oid,
+            target_branch: card_rec.target_branch.clone(),
         status: wt.status,
     })
 }
@@ -4219,7 +4374,8 @@ priv fn prepare_worktree_test(mut hub: McpHub, args: WorktreeTestArgs) -> Worktr
     if card_rec.room_id != hub.room_id {
         return .ImmediateTool(tool_domain_error("NotFound", "solve_card '${args.card_id}' not found"))
     }
-    if resolve_card_terminal_state(hub, card_rec) != .Open {
+    let terminal = resolve_card_terminal_state(hub, card_rec)
+    if terminal != .Open && terminal != .Accepted {
         return .ImmediateTool(tool_domain_error("TerminalState", "cannot run tests for terminal card '${args.card_id}'"))
     }
     if hub.runtime.test_cmd.is_empty() {
@@ -4239,6 +4395,15 @@ priv fn prepare_worktree_test(mut hub: McpHub, args: WorktreeTestArgs) -> Worktr
         open_repo_bundle(target_path)?
     } catch {
         e => return .ImmediateTool(map_repo_error(e))
+    }
+    if terminal == .Accepted {
+        if !had_active_worktree { return .ImmediateTool(tool_domain_error("TerminalState", "accepted revalidation requires its active worktree")) }
+        let rev = match try hub.store.get_latest_revision(args.card_id) {
+            .Ok(.Some(r)) => r
+            .Ok(.None) => return .ImmediateTool(tool_domain_error("RevisionStale", "accepted revision unavailable"))
+            .Err(e) => return .ImmediateTool(map_store_error(e))
+        }
+        if rev.is_stale || rev.commit_oid != snap.commit_oid { return .ImmediateTool(tool_domain_error("RevisionStale", "revalidation requires the unchanged accepted commit")) }
     }
     if !mark_in_flight_worktree_card(mut hub, args.card_id) {
         return .ImmediateTool(tool_domain_error("Conflict", "another worktree operation is already in progress for card '${args.card_id}'"))
@@ -4287,6 +4452,9 @@ priv fn prepare_worktree_merge(mut hub: McpHub, args: WorktreeMergeArgs) -> Work
     if wt.status != "active" {
         return .ImmediateTool(tool_domain_error("InvalidTransition", "worktree for card '${args.card_id}' is '${wt.status}', expected 'active'"))
     }
+    if card_rec.target_branch.is_empty() {
+        return .ImmediateTool(map_worktree_error(.TargetBranchUnavailable))
+    }
     let latest_rev_opt = try {
         hub.store.get_latest_revision(args.card_id)?
     } catch {
@@ -4299,6 +4467,8 @@ priv fn prepare_worktree_merge(mut hub: McpHub, args: WorktreeMergeArgs) -> Work
         .Ok(r) => r
         .Err(e) => return .ImmediateTool(map_store_error(e))
     }
+    let expected_cmd_hash = compute_test_cmd_hash(hub.runtime.test_cmd.view_of())
+    if !hub.runtime.test_cmd.is_empty() && expected_cmd_hash.is_empty() { return .ImmediateTool(tool_domain_error("TestGateFailed", "test command fingerprint unavailable")) }
     if hub.merge_in_flight {
         return .ImmediateTool(tool_domain_error("Conflict", "another worktree merge is already in progress"))
     }
@@ -4311,10 +4481,11 @@ priv fn prepare_worktree_merge(mut hub: McpHub, args: WorktreeMergeArgs) -> Work
         card_id: args.card_id.clone(),
         repo_path: hub.repo_path.clone(),
         branch: wt.branch,
+        target_branch: card_rec.target_branch.clone(),
         worktree_path: wt.worktree_path,
         expected_submitted_oid: latest_rev.commit_oid,
         test_cmd_enabled: !hub.runtime.test_cmd.is_empty(),
-        receipt,
+        expected_cmd_hash, receipt,
         cleanup: args.cleanup ?? true,
     })
 }
@@ -4371,6 +4542,9 @@ priv fn prepare_worktree_tool(
     mut hub: McpHub,
     call: mcp.Tool.Call,
 ) -> WorktreePrepareResult needs { std.sys.Fs } {
+    if call.name != "worktree_status" && auto_interrupted_call(hub, call) {
+        return .ImmediateTool(auto_interruption_error())
+    }
     match call.name {
         "worktree_create" => match try call.decode<WorktreeCreateArgs>() {
             .Ok(args) => prepare_worktree_create(mut hub, args)
@@ -4429,7 +4603,7 @@ priv fn execute_worktree_plan(plan: WorktreeSubprocessPlan) -> WorktreeSubproces
                 }
             }
         }
-        .Merge { child_env, repo_path, branch, worktree_path, expected_submitted_oid, test_cmd_enabled, receipt, cleanup, .. } => {
+        .Merge { child_env, repo_path, branch, target_branch, worktree_path, expected_submitted_oid, test_cmd_enabled, expected_cmd_hash, receipt, cleanup, .. } => {
             let pre = try inspect_worktree_status(worktree_path, child_env)
             match pre {
                 .Err(we) => .Merged {
@@ -4453,7 +4627,7 @@ priv fn execute_worktree_plan(plan: WorktreeSubprocessPlan) -> WorktreeSubproces
                         test_cmd_enabled,
                         wt_st.head_commit_oid,
                         .Some(expected_submitted_oid.clone()),
-                        receipt,
+                        receipt, expected_cmd_hash,
                     )) is .Err(rej) {
                         return .Merged {
                             pre_status: .Ok(wt_st),
@@ -4463,14 +4637,17 @@ priv fn execute_worktree_plan(plan: WorktreeSubprocessPlan) -> WorktreeSubproces
                             cleanup_res: .None,
                         }
                     }
-                    let m_res = try merge_card_worktree(repo_path, branch, child_env)
+                    let m_res = try merge_card_worktree(repo_path, branch, target_branch, child_env)
                     match m_res {
                         .Err(we) => .Merged {
                             pre_status: .Ok(wt_st), branch_mismatch: .None, policy_err: .None, merge_res: .Some(.Err(we)), cleanup_res: .None,
                         }
                         .Ok(oid) => {
                             let c_res: Option<Result<(), WorktreeError>> = if cleanup {
-                                .Some(try remove_card_worktree(repo_path, worktree_path, branch, true, child_env))
+                                .Some(try {
+                                    verify_merge_target(repo_path, target_branch, child_env)?
+                                    remove_card_worktree(repo_path, worktree_path, branch, true, child_env)?
+                                })
                             } else {
                                 .None
                             }
@@ -4581,6 +4758,7 @@ priv fn commit_worktree_plan(
                     branch: wt.branch,
                     worktree_path: wt.worktree_path,
                     base_commit_oid: wt.base_commit_oid,
+                    target_branch: card_rec.target_branch.clone(),
                     status: wt.status,
                 }))
                 .Err(se) => .NeedRollback {
@@ -4590,7 +4768,7 @@ priv fn commit_worktree_plan(
                 }
             }
         }
-        .Status { card_id, branch, worktree_path, base_commit_oid, status, .. } => {
+        .Status { card_id, branch, worktree_path, base_commit_oid, target_branch, status, .. } => {
             let .StatusInspected(res) = outcome else {
                 return .Done(tool_domain_error("InternalError", "mismatched worktree status outcome"))
             }
@@ -4611,6 +4789,7 @@ priv fn commit_worktree_plan(
                 branch: branch.clone(),
                 worktree_path: worktree_path.clone(),
                 base_commit_oid: base_commit_oid.clone(),
+                target_branch: target_branch.clone(),
                 status: status.clone(),
                 head_commit_oid: st.head_commit_oid,
                 dirty_count: st.dirty_count,
@@ -4666,9 +4845,18 @@ priv fn commit_worktree_plan(
             if card_rec.room_id != hub.room_id {
                 return .Done(tool_domain_error("NotFound", "solve_card '$card_id' not found"))
             }
-            if resolve_card_terminal_state(hub, card_rec) != .Open {
+            let terminal = resolve_card_terminal_state(hub, card_rec)
+            if terminal == .Accepted && had_active_worktree {
+                let rev = match try hub.store.get_latest_revision(card_id) {
+                    .Ok(.Some(r)) => r
+                    .Ok(.None) => return .Done(tool_domain_error("RevisionStale", "accepted revision unavailable"))
+                    .Err(e) => return .Done(map_store_error(e))
+                }
+                if rev.is_stale || rev.commit_oid != tr.commit_oid { return .Done(tool_domain_error("RevisionStale", "accepted commit changed")) }
+            } else if terminal != .Open {
                 return .Done(tool_domain_error("TerminalState", "card '$card_id' became terminal while running worktree_test"))
             }
+            if tr.test_cmd_hash.is_empty() || tr.test_cmd_hash != compute_test_cmd_hash(hub.runtime.test_cmd.view_of()) { return .Done(tool_domain_error("TestGateFailed", "test profile changed")) }
             if had_active_worktree {
                 let wt_now = try {
                     get_card_worktree(mut hub.store, card_id)?
@@ -4689,6 +4877,7 @@ priv fn commit_worktree_plan(
                     output_hash: tr.output_hash.clone(),
                     stdout_tail: tr.stdout_tail.clone(),
                     stderr_tail: tr.stderr_tail.clone(),
+                    test_cmd_hash: tr.test_cmd_hash.clone(), test_cmd_display: tr.test_cmd_display.clone(),
                 })?
             } catch {
                 se => return .Done(map_store_error(se))
@@ -4703,9 +4892,10 @@ priv fn commit_worktree_plan(
                 output_hash: rec.output_hash,
                 stdout_tail: rec.stdout_tail,
                 stderr_tail: rec.stderr_tail,
+                test_cmd_hash: rec.test_cmd_hash, test_cmd_display: rec.test_cmd_display,
             }))
         }
-        .Merge { card_id, branch, expected_submitted_oid, cleanup, .. } => {
+        .Merge { card_id, branch, target_branch, expected_submitted_oid, cleanup, .. } => {
             hub.merge_in_flight = false
             clear_in_flight_worktree_card(mut hub, card_id)
             let .Merged { pre_status, branch_mismatch, policy_err, merge_res, cleanup_res } = outcome else {
@@ -4739,10 +4929,7 @@ priv fn commit_worktree_plan(
                         .Ok(_) => ""
                         .Err(se) => " (status update failed: $se)"
                     }
-                    if status_note.is_empty() {
-                        return .Done(map_worktree_error(we))
-                    }
-                    return .Done(tool_domain_error("CommandFailed", "$we$status_note"))
+                    return .Done(tool_domain_error("CleanupDeferred", "Merged into recorded target '${sanitize_terminal_label(target_branch)}' at $merged_commit_oid; worktree cleanup not completed ($we$status_note)"))
                 }
                 try {
                     update_card_worktree_status(mut hub.store, card_id, "cleaned")?
@@ -4761,6 +4948,7 @@ priv fn commit_worktree_plan(
             .Done(structured_ok(WorktreeMergeOut {
                 card_id: card_id.clone(),
                 branch: branch.clone(),
+                target_branch: target_branch.clone(),
                 merged_commit_oid,
                 status: final_status,
             }))
@@ -4829,7 +5017,7 @@ priv fn build_mcp_prompts() -> Vec<mcp.Prompt> {
         mcp.Prompt {
             name: "solve-reviewer",
             title: .Some("Solve Reviewer"),
-            description: .Some("Independently review a submitted /solve card via evidence_diff / evidence_working_diff, verify HEAD citations and --test-cmd worktree_test receipt, complete solve_review, and coordinate worktree_merge."),
+            description: .Some("Independently review a submitted /solve card via evidence_diff / evidence_working_diff, verify HEAD citations and --test-cmd worktree_test receipt, complete solve_review, and hand off accepted work to the operator for a separate merge decision."),
             arguments: [card_arg.clone()],
         },
         mcp.Prompt {
@@ -4915,11 +5103,11 @@ priv fn handle_get_prompt(mut session: mcp.Session, req: mcp.Prompt.Get) {
     let (desc, text) = match req.name {
         "solve-worker" => (
             "Worker role instructions for implementing and submitting a /solve card.",
-            "You are the implementation worker in Blood AI Room. $target_clause\n1. Call `room_status` to confirm the card scope (1-32 files), mode, worktree, and `HEAD` commit.\n2. For isolated parallel edits, call `worktree_create` (branch `ai-room/<card_id>` outside the main repo) and inspect status via `worktree_status`.\n3. Call `lease_acquire` on every file you plan to edit.\n4. Implement the fix strictly within the card's declared file scope inside the worktree (or main repo), inspect uncommitted changes with `evidence_working_diff` (pass `card_id` for an active worktree), and run `git commit`.\n5. When `--test-cmd` is configured, call `worktree_test` on the committed `HEAD` to record a passing machine-verified receipt.\n6. Call `solve_submit` (enforces declared file scope and verifies optional verbatim quotes against active worktree `HEAD` or main repo `HEAD`). If a card becomes `stale`, resubmit an updated revision via `solve_submit` to recover without canceling.\n7. Call `lease_release` on your files, post a handoff note to `@reviewer` via `room_post`, and optionally wait for review feedback via `room_wait`. After acceptance, call `solve_handoff_summary` for a PR summary and `worktree_merge` to merge and clean up the worktree.",
+            "You are the implementation worker in Blood AI Room. $target_clause\n1. Call `room_status` to confirm the card scope (1-32 files), mode, worktree, and `HEAD` commit.\n2. For isolated parallel edits, call `worktree_create` (branch `ai-room/<card_id>` outside the main repo) and inspect status via `worktree_status`.\n3. Call `lease_acquire` on every file you plan to edit.\n4. Implement the fix strictly within the card's declared file scope inside the worktree (or main repo), inspect uncommitted changes with `evidence_working_diff` (pass `card_id` for an active worktree), and run `git commit`.\n5. When `--test-cmd` is configured, call `worktree_test` on the committed `HEAD` to record a passing machine-verified receipt.\n6. Call `solve_submit` (enforces declared file scope and verifies optional verbatim quotes against active worktree `HEAD` or main repo `HEAD`). If a card becomes `stale`, resubmit an updated revision via `solve_submit` to recover without canceling.\n7. Call `lease_release` on your files, post a handoff note to `@reviewer` via `room_post`, and optionally wait for review feedback via `room_wait`. After acceptance, call `solve_handoff_summary` and give the PR summary to the operator. Ask the operator to review and merge separately; leave the worktree intact.",
         )
         "solve-reviewer" => (
             "Independent reviewer role instructions for verifying a submitted /solve revision.",
-            "You are the independent reviewer in Blood AI Room (`reviewer != author`). $target_clause\n1. Call `room_status`, `worktree_status` (if the card has a worktree), and `room_messages` (or `room_wait`) to inspect the submitted card, test receipt, and handoff context.\n2. Run `evidence_diff` between `base_commit_oid` and the submitted commit (and `evidence_working_diff` with `card_id` to inspect uncommitted worktree edits), and inspect cited lines with `evidence_read` and `evidence_symbol_check`.\n3. Verify that changed files stay within declared scope, citations are accurate, edge cases are covered (for `blind` mode, pass `edge_cases_checked: true`), and when `--test-cmd` is configured confirm a passing `worktree_test` receipt exists for the current `HEAD`.\n4. Complete the review with `solve_review` (`accept: true` or `accept: false`), generate a PR/handoff summary via `solve_handoff_summary`, post concise feedback via `room_post`, and coordinate `worktree_merge` (or `worktree_cleanup`) once accepted.",
+            "You are the independent reviewer in Blood AI Room (`reviewer != author`). $target_clause\n1. Call `room_status`, `worktree_status` (if the card has a worktree), and `room_messages` (or `room_wait`) to inspect the submitted card, test receipt, and handoff context.\n2. Run `evidence_diff` between `base_commit_oid` and the submitted commit (and `evidence_working_diff` with `card_id` to inspect uncommitted worktree edits), and inspect cited lines with `evidence_read` and `evidence_symbol_check`.\n3. Verify that changed files stay within declared scope, citations are accurate, edge cases are covered (for `blind` mode, pass `edge_cases_checked: true`), and when `--test-cmd` is configured confirm a passing `worktree_test` receipt exists for the current `HEAD`.\n4. Complete the review with `solve_review` (`accept: true` or `accept: false`), generate a PR/handoff summary via `solve_handoff_summary`, post concise feedback via `room_post`, and hand off accepted work to the operator for a separate merge or cleanup decision. Leave the worktree intact.",
         )
         "solve-blind-planner" => (
             "Independent planner role instructions for blind-mode planning.",
@@ -5010,10 +5198,36 @@ priv fn dispatch_non_worktree_tool_call(
     call: mcp.Tool.Call,
 ) needs { std.sys.Fs, std.sys.Clock } {
     let id = call.id
+    if (call.name.starts_with("solve_") || call.name == "lease_acquire") && call.name != "solve_handoff_summary" && auto_interrupted_call(hub, call) {
+        let _ = session.reply_tool(id, auto_interruption_error())
+        return
+    }
     if !hub.auto_cards.is_empty() && (call.name.starts_with("solve_") || call.name == "lease_acquire")
         && call.name != "solve_handoff_summary" {
         if (try std.json.Value.parse(call.arguments_raw)) is .Ok(args)
             && hub.auto_cards.contains(agent_json_str(args, "card_id")) {
+            if call.name == "solve_cancel" {
+                for job in hub.auto_runs {
+                    if job.card_id == agent_json_str(args, "card_id") && job.state == "running" {
+                        match try call.decode<SolveCancelArgs>() {
+                            .Err(bad) => { let _ = session.reply_error(id, decode_params_error(call.name, bad)) }
+                            .Ok(req) => {
+                                if req.reason is .Some(r) && (contains_nul(r) || r.len() > MAX_CANCEL_REASON_BYTES) {
+                                    let _ = session.reply_tool(id, tool_domain_error("InvalidInput", "invalid cancellation reason"))
+                                    return
+                                }
+                                hub.auto_cancel_requests.retain { prior => prior.card_id != req.card_id }
+                                hub.auto_cancel_requests.push(req)
+                                let pending = job.clone()
+                                pending.current_stage = "cancelling"
+                                pending.next_action = "Cancellation queued; the current bounded command drains before locks are released."
+                                let _ = session.reply_tool(id, structured_ok(pending))
+                            }
+                        }
+                        return
+                    }
+                }
+            }
             let _ = session.reply_tool(id, tool_domain_error("Conflict", "auto-solve owns this card"))
             return
         }

@@ -18,8 +18,17 @@ priv fn auto_test_model(req: AgentRunRequest) -> AgentRunResult
     let reply = "Changed app.txt"
     if req.role == .Plan {
         if prompt.contains("private-alpha") { fail AgentRunnerError.InvalidPrompt }
-        reply = if req.preset.vendor == .Claude { "private-alpha: check empty inputs" } else { "independent-beta: check bounds" }
+        reply = if req.preset.vendor == .Claude { "private-alpha
+Edge cases: empty inputs" } else { "independent-beta
+Edge cases: bounds" }
     } else if req.role == .Work {
+        if prompt.contains("worker-command-error") {
+            return AgentRunResult {
+                vendor: req.preset.vendor, model: "fixture", passed: false, exit_code: 11, duration_ms: 1,
+                reply_text: "", input_tokens: 0, output_tokens: 0, cost_micro_usd: 0,
+                usage_reported: false, raw_tail: "private-worker-output",
+            }
+        }
         if prompt.contains("blind-case") && !prompt.contains("private-alpha") { fail AgentRunnerError.InvalidPrompt }
         let base = worktree_git(["-C", path.clone(), "rev-parse", "HEAD"], .None)?
         if prompt.contains("slow-case") {
@@ -27,6 +36,15 @@ priv fn auto_test_model(req: AgentRunRequest) -> AgentRunResult
             let pause = std.sync.WaitFlag.new()
             defer close_wait_flag(move pause)
             let _ = std.sync.WaitFlag.wait_cancel(pause, .Some(1_500_000_000))
+        }
+        if (prompt.contains("dirty-worker") || prompt.contains("no-commit-worker"))
+            && !prompt.contains("Worker exited 0 without a clean commit") {
+            if prompt.contains("dirty-worker") { std.sys.write_text(app, "pending")? }
+            return AgentRunResult {
+                vendor: req.preset.vendor, model: "fixture", passed: true, exit_code: 0, duration_ms: 1,
+                reply_text: "not committed", input_tokens: 1, output_tokens: 1, cost_micro_usd: 0,
+                usage_reported: true, raw_tail: "",
+            }
         }
         if prompt.contains("scope-case") {
             if prompt.contains("ScopeViolation") {
@@ -41,6 +59,18 @@ priv fn auto_test_model(req: AgentRunRequest) -> AgentRunResult
         let _ = worktree_git(["-C", path.clone(), "commit", "-m", "Auto test revision"], .None)?
     } else {
         if req.preset.vendor != .Codex { fail AgentRunnerError.SelfReviewForbidden }
+        if prompt.contains("retry-review") {
+            let marker = std.path.join(std.path.join(path, ".."), "retry-review-once")
+            if !std.sys.Fs.exists(marker)? {
+                std.sys.write_text(marker, "attempted")?
+                let command_error = prompt.contains("retry-review-command")
+                return AgentRunResult {
+                    vendor: req.preset.vendor, model: "fixture", passed: false, exit_code: if command_error { 12 } else { 1 }, duration_ms: 1,
+                    reply_text: "", input_tokens: 0, output_tokens: 0, cost_micro_usd: 0,
+                    usage_reported: false, raw_tail: "", stderr_tail: if command_error { "secret-must-not-leak" } else { "HTTP 429 retry later: secret-must-not-leak" },
+                }
+            }
+        }
         if prompt.contains("tamper-case") { std.sys.write_text(app, "tampered")? }
         let contents = std.sys.Fs.read_text(app) catch { _ => fail AgentRunnerError.InvalidWorktree }
         reply = if prompt.contains("rework-case") && !contents.contains("corrected") {
@@ -58,7 +88,7 @@ priv fn auto_test_model(req: AgentRunRequest) -> AgentRunResult
     AgentRunResult {
         vendor: req.preset.vendor, model: "test-model", exit_code: 0, passed: true, duration_ms: 1,
         reply_text: parsed.reply_text, input_tokens: parsed.input_tokens, output_tokens: parsed.output_tokens,
-        cost_micro_usd: parsed.cost_micro_usd, usage_reported: parsed.usage_reported, raw_tail: raw,
+        cost_micro_usd: parsed.cost_micro_usd, tokens_reported: parsed.tokens_reported, cost_reported: parsed.cost_reported, usage_reported: parsed.usage_reported, raw_tail: raw,
     }
 }
 
@@ -107,6 +137,7 @@ test "auto-solve real Git rework, independent review, durable usage and receipt"
             auto_test_create("rework-case", "normal")?
             let out = auto_test_ok("solve_auto_run", r#"{"card_id":"rework-case"}"#)?
             assert agent_json_str(out, "stage") == "ready_to_merge"
+            assert agent_json_str(out, "next_action").contains("Operator: inspect solve_handoff_summary before deciding whether to merge with worktree_merge.")
             assert agent_json_str(out, "card_status") == "accepted"
             assert agent_json_str(out, "head_commit_oid") != base
             assert agent_json_str(out, "test_output_hash").len() == 64
@@ -149,7 +180,8 @@ test "auto-solve blind plans remain independent and require explicit human appro
             assert mcp_test_is_tool_error(blocked) && mcp_test_first_text(blocked).contains("HumanApprovalRequired")
             let snap = std.json.encode(auto_test_ok("room_status", "{}")?)
             assert snap.contains("private-alpha") && snap.contains("independent-beta")
-            let hash = std.enc.hex_32(std.crypto.sha256("private-alpha: check empty inputs"))
+            let hash = std.enc.hex_32(std.crypto.sha256("private-alpha
+Edge cases: empty inputs"))
             let _ = auto_test_ok("solve_approve", "{\"card_id\":\"blind-case\",\"plan_hash\":\"$hash\"}")?
             let out = auto_test_ok("solve_auto_run", args)?
             assert agent_json_str(out, "card_status") == "accepted"
@@ -171,6 +203,16 @@ test "auto-solve blocks review tampering, ambiguous acceptance, unsupported mode
         provide { AutoTestExec, McpHttpApp(move state, McpHttpConfig {}), http.Call.Loopback } {
             auto_test_create("discussion", "debate")?
             assert mcp_test_first_text(auto_test_rpc("solve_auto_run", r#"{"card_id":"discussion"}"#)?).contains("UnsupportedMode")
+            auto_test_create("worker-command-error", "normal")?
+            let worker_failure = auto_test_rpc("solve_auto_run", r#"{"card_id":"worker-command-error"}"#)?
+            assert mcp_test_is_tool_error(worker_failure)
+            let worker_text = mcp_test_first_text(worker_failure)
+            assert !worker_text.contains("private-worker-output")
+            let worker_error = std.json.Value.parse(worker_text)?
+            assert agent_json_str(worker_error, "error") == "AgentFailed" && agent_json_str(worker_error, "failure_kind") == "command_error"
+            assert agent_json_u64(worker_error, "exit_code") == .Some(11) && agent_json_str(worker_error, "role") == "worker"
+            let work_stage: AutoStage = .Implementing
+            assert agent_json_str(worker_error, "stage") == "$work_stage" && agent_json_str(worker_error, "next_action").contains("partial changes")
             auto_test_create("scope-case", "normal")?
             let scope = auto_test_ok("solve_auto_run", r#"{"card_id":"scope-case"}"#)?
             assert std.json.encode(scope).contains("ScopeViolation")
@@ -190,7 +232,7 @@ test "auto-solve blocks review tampering, ambiguous acceptance, unsupported mode
             auto_test_create("exact-case", "exact_solo")?
             let exact = auto_test_ok("solve_auto_run", r#"{"card_id":"exact-case"}"#)?
             assert agent_json_str(exact, "card_status") == "accepted"
-            assert agent_json_u64(exact, "usage_reported_runs") == .Some(2)
+            assert agent_json_u64(exact, "usage_reported_runs") == .Some(1)
         }
         let store = RoomStore.open(db)?
         defer RoomStore.close(move store)
@@ -274,5 +316,328 @@ test "auto-solve respects lifetime reworks after five manual rejections" {
         let store = RoomStore.open(db)?
         defer RoomStore.close(move store)
         assert store.get_card_budget_ledger("ambiguous-case-budget")?.calls_used == 7
+    }
+}
+
+test "failed reviewer retries the submitted revision without another worker call; changed HEAD fails closed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("auto_resume_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, base) = init_real_git_test_repo(tmp.path(), "repo")?
+        let wt = std.path.join(tmp.path(), "trees")
+        let db = std.path.join(tmp.path(), "room.db")
+        let state = open_mcp_http_state(db, repo, default_mcp_budget_policy(), wt,
+            ["git", "diff", "--check", "HEAD^", "HEAD"], auto_test_runtime())?
+        provide { AutoTestExec, McpHttpApp(move state, McpHttpConfig {}), http.Call.Loopback } {
+            auto_test_create("retry-review-command", "normal")?
+            let args = r#"{"card_id":"retry-review-command"}"#
+            let response = auto_test_rpc("solve_auto_run", args)?
+            assert mcp_test_is_tool_error(response)
+            let failure = mcp_test_first_text(response)
+            assert !failure.contains("secret-must-not-leak")
+            let detail = std.json.Value.parse(failure)?
+            assert agent_json_str(detail, "error") == "AgentFailed" && agent_json_str(detail, "failure_kind") == "command_error"
+            assert agent_json_u64(detail, "exit_code") == .Some(12) && agent_json_str(detail, "role") == "reviewer"
+            let review_stage: AutoStage = .Reviewing
+            assert agent_json_str(detail, "stage") == "$review_stage"
+            let action = agent_json_str(detail, "next_action")
+            assert action.contains("room_status") && action.contains("resume at review")
+            let path = std.path.join(wt, "retry-review-command")
+            let saved = inspect_worktree_status(path, .None)?.head_commit_oid
+            assert saved != base
+            let _ = worktree_git(["-C", path.clone(), "commit", "--allow-empty", "-m", "unsubmitted change"], .None)?
+            assert mcp_test_first_text(auto_test_rpc("solve_auto_run", args)?).contains("RevisionStale")
+            let _ = worktree_git(["-C", path.clone(), "reset", "--keep", saved.clone()], .None)?
+            let resumed = auto_test_ok("solve_auto_run", args)?
+            assert agent_json_str(resumed, "card_status") == "accepted"
+            assert agent_json_str(resumed, "head_commit_oid") == saved
+            assert agent_json_u64(resumed, "usage_reported_runs") == .Some(1)
+        }
+        let store = RoomStore.open(db)?
+        defer RoomStore.close(move store)
+        assert store.get_card_budget_ledger("retry-review-command")?.calls_used == 3
+        assert store.get_card("retry-review-command")? is .Some(c) && c.status == "accepted"
+        assert inspect_worktree_status(repo, .None)?.head_commit_oid == base
+    }
+}
+
+test "worker missing or dirty commit recovers once; zero rework allowance stops without accepting" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("auto_repair_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, base) = init_real_git_test_repo(tmp.path(), "repo")?
+        let db = std.path.join(tmp.path(), "room.db")
+        let state = open_mcp_http_state(db, repo, default_mcp_budget_policy(), std.path.join(tmp.path(), "trees"),
+            ["git", "diff", "--check", "HEAD^", "HEAD"], auto_test_runtime())?
+        provide { AutoTestExec, McpHttpApp(move state, McpHttpConfig {}), http.Call.Loopback } {
+            for id in ["dirty-worker", "no-commit-worker"] {
+                auto_test_create(id, "normal")?
+                let run = auto_test_ok("solve_auto_run", "{\"card_id\":\"$id\",\"max_reworks\":1}")?
+                assert agent_json_str(run, "card_status") == "accepted"
+                assert agent_json_u64(run, "usage_reported_runs") == .Some(3)
+                assert agent_json_u64(run, "reworks_used") == .Some(1)
+            }
+            auto_test_create("dirty-worker-capped", "exact_solo")?
+            let capped = auto_test_ok("solve_auto_run", r#"{"card_id":"dirty-worker-capped","max_reworks":0}"#)?
+            assert agent_json_str(capped, "stage") == "escalated"
+            assert agent_json_str(capped, "card_status") != "accepted"
+        }
+        assert inspect_worktree_status(repo, .None)?.head_commit_oid == base
+    }
+}
+
+test "lease renewal and release cannot steal or delete a replacement owner" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("auto_fence_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, _) = init_real_git_test_repo(tmp.path(), "repo")?
+        let runtime = auto_test_runtime()
+        runtime.test_cmd = ["git", "diff", "--check"]
+        let hub = open_mcp_hub_with_policy(std.path.join(tmp.path(), "room.db"), repo, default_mcp_budget_policy(), runtime)?
+        defer McpHub.close(move hub)
+        let made = tool_solve_create(mut hub, SolveCreateArgs { card_id: "fence", mode: "normal", goal: "fence", scope: ["app.txt"] })
+        assert made is .Ok(_)
+        let .Ok(run) = prepare_auto_locked(mut hub, SolveAutoRunArgs { card_id: "fence" }) else { assert false; return }
+        let original = run.leases[0].clone()
+        assert original.expires_at_ns - original.acquired_at_ns == 900_000_000_000
+        assert auto_renew_locked(mut hub, mut run, 1_800_000_000_000) is .Ok(())
+        assert run.leases[0].expires_at_ns >= original.expires_at_ns + 900_000_000_000
+        assert tool_solve_create(mut hub, SolveCreateArgs { card_id: "other", mode: "normal", goal: "other", scope: ["app.txt"] }) is .Ok(_)
+        assert tool_solve_create(mut hub, SolveCreateArgs { card_id: "separate", mode: "normal", goal: "separate", scope: ["other.txt"] }) is .Ok(_)
+        let _ = exec_stmt(mut hub.store.db, "UPDATE file_leases SET expires_at_ns=1 WHERE card_id=?1",
+            [bsqlite.OwnedVal.text("fence")], "fixture expiry during external phase")?
+        assert tool_lease_acquire(mut hub, LeaseAcquireArgs { card_id: "other", agent: "other", path: original.path.clone() }).is_error()
+        assert tool_lease_release(mut hub, LeaseReleaseArgs { agent: original.holder_agent.clone(), path: original.path.clone() }).is_error()
+        assert prepare_auto_locked(mut hub, SolveAutoRunArgs { card_id: "other" }) is .Err(_)
+        assert !tool_lease_acquire(mut hub, LeaseAcquireArgs { card_id: "separate", agent: "separate", path: "other.txt" }).is_error()
+        // Force a replacement below MCP (simulates an adversarial storage-level
+        // takeover) to independently test the end-of-phase ownership guard.
+        let replacement = hub.store.acquire_file_lease(LeaseRequest { room_id: hub.room_id.clone(),
+            path: original.path.clone(), holder_agent: original.holder_agent.clone(), card_id: "other", ttl_ns: 400_000_000_000 })?
+        assert auto_renew_locked(mut hub, mut run, 1) is .Err(_)
+        assert auto_validate_ownership_locked(mut hub, run) is .Err(_)
+        hub.auto_cancel_requests.push(SolveCancelArgs { card_id: "fence" })
+        let next = advance_auto_locked(mut hub, mut run, .Stopped, false)
+        assert next is .Done(err) && err.is_error()
+        assert hub.interrupted_auto_cards.contains("fence")
+        assert hub.store.get_card("fence")? is .Some(card) && card.status == "open"
+        assert get_latest_card_test_run(mut hub.store, "fence")? is .None
+        assert hub.store.list_active_leases(hub.room_id)?.contains(replacement)
+        assert query_rows(mut hub.store.db, "SELECT attempt_id FROM auto_attempt_fences WHERE card_id=?1 AND attempt_id=?2",
+            [bsqlite.OwnedVal.text("fence"), bsqlite.OwnedVal.Int(run.attempt_id)], "lost owner remains fenced")?.len() == 1
+    }
+}
+
+test "unknown auto attempt survives restart and expired leases, without replay or mutation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("auto_lost_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, _) = init_real_git_test_repo(tmp.path(), "repo")?
+        let db = std.path.join(tmp.path(), "room.db")
+        let runtime = auto_test_runtime()
+        runtime.test_cmd = ["git", "diff", "--check"]
+        let first = open_mcp_hub_with_policy(db, repo, default_mcp_budget_policy(), runtime)?
+        assert tool_solve_create(mut first, SolveCreateArgs { card_id: "interrupted", mode: "normal", goal: "test", scope: ["app.txt"] }) is .Ok(_)
+        let .Ok(run) = prepare_auto_locked(mut first, SolveAutoRunArgs { card_id: "interrupted" }) else { assert false; McpHub.close(move first); return }
+        assert run.attempt_id > 0
+        // Advance just this isolated record past its expiry; do not wait 32 minutes.
+        assert (try exec_stmt(mut first.store.db, "UPDATE file_leases SET expires_at_ns=1 WHERE card_id=?1",
+            [bsqlite.OwnedVal.text("interrupted")], "expire synthetic lease")) is .Ok(_)
+        McpHub.close(move first)
+        let second = open_mcp_hub_with_policy(db, repo, default_mcp_budget_policy(), runtime)?
+        defer McpHub.close(move second)
+        assert second.interrupted_auto_cards.contains("interrupted")
+        assert second.store.list_active_leases(second.room_id)?.is_empty()
+        // The persisted scope is fenced even after all TTL leases have expired.
+        assert (auto_fenced_scope(mut second, "APP.TXT")) is .Ok(held)
+            && held == (std.os.target() == .MacOs || std.os.target() == .Windows)
+        assert (auto_fenced_scope(mut second, "APP.TXT.sibling")) is .Ok(false)
+        let .Err(blocked) = prepare_auto_locked(mut second, SolveAutoRunArgs { card_id: "interrupted" }) else { assert false; return }
+        assert blocked.is_error()
+        let .Some(.Text(detail)) = blocked.content.get_view(0) else { assert false; return }
+        assert detail.contains("RecoveryRequired") && detail.contains("Do not retry")
+        assert detail.contains("docs/operations.md#interruptions-cancellation-and-operator-recovery")
+        let _ = exec_stmt(mut second.store.db, "DELETE FROM auto_attempt_fences WHERE card_id=?1 AND attempt_id=?2",
+            [bsqlite.OwnedVal.text("interrupted"), bsqlite.OwnedVal.Int(run.attempt_id + 1)], "wrong attempt must not unlock")?
+        let all = query_rows(mut second.store.db, "SELECT attempt_id FROM auto_attempt_fences WHERE card_id=?1",
+            [bsqlite.OwnedVal.text("interrupted")], "inspect attempt")?
+        assert all.len() == 1
+        assert cell_i64(all[0].view_of(), 0, "attempt")? == run.attempt_id
+    }
+}
+
+test "scope aliases and directory overlap conservatively fence Windows paths" {
+    assert auto_scope_overlaps("APP.TXT", "app.txt", .Windows)
+    assert !auto_scope_overlaps("APP.TXT", "app.txt", .Linux)
+    assert auto_scope_overlaps("src", "src/file.txt", .Linux)
+    assert !auto_scope_overlaps("src", "src2/file.txt", .Linux)
+    assert auto_scope_overlaps("app.txt.", "app.txt", .Windows)
+    assert auto_scope_overlaps("FILE~1.TXT", "app.txt", .Windows)
+    assert auto_scope_overlaps("Журнал.txt", "журнал.txt", .Windows)
+    assert !auto_scope_overlaps("a.txt", "b.txt", .Windows)
+}
+
+test "macOS attempt fences reject case and normalization aliases without widening stored scope" {
+    assert auto_scope_overlaps("src/View", "SRC/view", .MacOs)
+    assert auto_scope_overlaps("src/View", "src/view/item", .MacOs)
+    assert !auto_scope_overlaps("src/View", "src/Viewer", .MacOs)
+    assert !auto_scope_overlaps("src/View", "src2/View", .MacOs)
+    // Composed/decomposed e-acute and the Kelvin sign (ASCII fold neighbor).
+    assert auto_scope_overlaps("café/View", "café/view", .MacOs)
+    assert auto_scope_overlaps("K.txt", "k.txt", .MacOs)
+    assert !auto_scope_overlaps("café/A", "café/B", .MacOs)
+    assert !auto_scope_overlaps("src/Журнал", "doc/Журнал", .MacOs)
+    assert !auto_scope_overlaps("x/FILE~1", "x/unrelated", .MacOs)
+    assert !auto_scope_overlaps("src/View", "SRC/view", .Linux)
+}
+
+test "worker-only exact baseline records one known cost and no second agent" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("solo_profile_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, base) = init_real_git_test_repo(tmp.path(), "repo")?
+        let db = std.path.join(tmp.path(), "room.db")
+        let runtime = auto_test_runtime()
+        runtime.auto_reviewer = .None
+        let state = open_mcp_http_state(db, repo, default_mcp_budget_policy(), std.path.join(tmp.path(), "trees"),
+            ["git","diff","--check","HEAD^","HEAD"], runtime)?
+        provide { AutoTestExec, McpHttpApp(move state, McpHttpConfig {}), http.Call.Loopback } {
+            auto_test_create("single", "exact_solo")?
+            let out = auto_test_ok("solve_auto_run", r#"{"card_id":"single"}"#)?
+            assert agent_json_str(out,"card_status")=="accepted"
+            assert agent_json_u64(out,"usage_reported_runs")==.Some(1)
+            assert agent_json_u64(out,"tokens_reported_runs")==.Some(1)
+            assert agent_json_u64(out,"cost_reported_runs")==.Some(1)
+        }
+        let store = RoomStore.open(db)?
+        defer RoomStore.close(move store)
+        let ledger = store.get_card_budget_ledger("single")?
+        assert ledger.calls_used==1 && ledger.cost_reported_calls==1 && ledger.tokens_reported_calls==1
+        assert inspect_worktree_status(repo,.None)?.head_commit_oid==base
+    }
+}
+
+test "known missing role fails before queue, worktree and local call ledger; solo ignores unused reviewer" {
+    provide { std.sys.Host } {
+        for missing_worker in [true, false] {
+            let tmp = std.r#test.TempDir.with_prefix("auto_absent_role_")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let (repo, _) = init_real_git_test_repo(tmp.path(), "repo")?
+            let db = std.path.join(tmp.path(), "room.db")
+            let runtime = auto_test_runtime()
+            runtime.auto_worker_missing = missing_worker
+            runtime.auto_reviewer_missing = !missing_worker
+            let state = open_mcp_http_state(db, repo, default_mcp_budget_policy(), std.path.join(tmp.path(), "trees"),
+                ["git","diff","--check","HEAD^","HEAD"], runtime)?
+            // Start the same async-preflight path as the native HTTP listener.
+            // Loopback has no background dispatcher; a known missing role must
+            // refuse before queueing any job or reserving budget.
+            std.sync.Mutex.with<McpHttpState, ()>(state) { mut st => st.hub.auto_jobs_enabled = true }
+            provide { AutoTestExec, McpHttpApp(move state, McpHttpConfig {}), http.Call.Loopback } {
+                auto_test_create("missing-case", "normal")?
+                let role = if missing_worker { "worker" } else { "reviewer" }
+                let status = auto_test_ok("room_status", "{}")?
+                assert status.get_view("auto_enabled") is .Some(enabled) && enabled.as_bool() == .Some(true)
+                assert status.get_view("auto_worker_missing") is .Some(v) && v.as_bool() == .Some(missing_worker)
+                assert status.get_view("auto_reviewer_missing") is .Some(r) && r.as_bool() == .Some(!missing_worker)
+                for async_run in [false, true] {
+                    let result = auto_test_rpc("solve_auto_run", "{\"card_id\":\"missing-case\",\"async_run\":$async_run}")?
+                    assert mcp_test_is_tool_error(result)
+                    assert mcp_test_first_text(result).contains("ExecutableMissing")
+                    assert mcp_test_first_text(result).contains("--auto-${role}-bin")
+                    let after = auto_test_ok("room_status", "{}")?
+                    assert after.get_view("auto_runs") is .Some(jobs) && jobs.len() == 0
+                    assert after.get_view("active_auto_cards") is .Some(cards) && cards.len() == 0
+                    assert after.get_view("active_leases") is .Some(leases) && leases.len() == 0
+                }
+                if !missing_worker {
+                    auto_test_create("available-solo", "exact_solo")?
+                    let out = auto_test_ok("solve_auto_run", r#"{"card_id":"available-solo"}"#)?
+                    assert agent_json_str(out, "card_status") == "accepted"
+                    assert agent_json_u64(out, "usage_reported_runs") == .Some(1)
+                }
+            }
+            let store = RoomStore.open(db)?
+            defer RoomStore.close(move store)
+            assert store.get_card_budget_ledger("missing-case")?.calls_used == 0
+            assert get_card_worktree(mut store, "missing-case")? is .None
+        }
+    }
+}
+
+test "resumed review needs no worker; missing worker for requested rework is not dispatched" {
+    provide { std.sys.Host } {
+        for reject in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("auto_reviewer_only_")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let (repo, base) = init_real_git_test_repo(tmp.path(), "repo")?
+            let db = std.path.join(tmp.path(), "room.db")
+            let wt = std.path.join(tmp.path(), "trees")
+            let id = if reject { "retry-review-rework-case" } else { "retry-review-done" }
+            let argv: Vec<str> = ["git","diff","--check","HEAD^","HEAD"]
+            let initial_state = open_mcp_http_state(db, repo, default_mcp_budget_policy(), wt, argv, auto_test_runtime())?
+            provide { AutoTestExec, McpHttpApp(move initial_state, McpHttpConfig {}), http.Call.Loopback } {
+                auto_test_create(id, "normal")?
+                let fail1 = auto_test_rpc("solve_auto_run", "{\"card_id\":\"$id\"}")?
+                let failure = mcp_test_first_text(fail1)
+                assert mcp_test_is_tool_error(fail1) && !failure.contains("secret-must-not-leak")
+                let detail = std.json.Value.parse(failure)?
+                assert agent_json_str(detail, "failure_kind") == "quota" && agent_json_str(detail, "next_action").contains("provider limit")
+            }
+            let path = std.path.join(wt, id)
+            let saved = inspect_worktree_status(path, .None)?.head_commit_oid
+            assert saved != base
+            let runtime = auto_test_runtime()
+            runtime.auto_worker_missing = true
+            let resumed_state = open_mcp_http_state(db, repo, default_mcp_budget_policy(), wt, argv, runtime)?
+            provide { AutoTestExec, McpHttpApp(move resumed_state, McpHttpConfig {}), http.Call.Loopback } {
+                let limit: u64 = if reject { 1 } else { 0 }
+                let result = auto_test_rpc("solve_auto_run", "{\"card_id\":\"$id\",\"max_reworks\":$limit}")?
+                if reject {
+                    assert mcp_test_is_tool_error(result) && mcp_test_first_text(result).contains("--auto-worker-bin")
+                } else {
+                    assert !mcp_test_is_tool_error(result)
+                    let out = result.get_view("structuredContent") ?? fail StoreError.Internal { detail: "missing output" }
+                    assert agent_json_str(out.to_owned(), "card_status") == "accepted"
+                }
+            }
+            // Initial worker+failed reviewer, then exactly one reviewer; no second worker.
+            let store = RoomStore.open(db)?
+            defer RoomStore.close(move store)
+            assert store.get_card_budget_ledger(id)?.calls_used == 3
+            assert inspect_worktree_status(path, .None)?.head_commit_oid == saved
+            let .Some(receipt) = get_latest_card_test_run(mut store, id)? else { assert false; return }
+            assert receipt.passed && receipt.commit_oid == saved
+            assert inspect_worktree_status(repo, .None)?.head_commit_oid == base
+        }
+    }
+}
+
+test "existing blind plan A is not replayed with an absent worker; plan B still waits for approval" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("auto_partial_plans_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, _) = init_real_git_test_repo(tmp.path(), "repo")?
+        let db = std.path.join(tmp.path(), "room.db")
+        let runtime = auto_test_runtime()
+        runtime.auto_worker_missing = true
+        let state = open_mcp_http_state(db, repo, default_mcp_budget_policy(), std.path.join(tmp.path(), "trees"),
+            ["git","diff","--check","HEAD^","HEAD"], runtime)?
+        provide { AutoTestExec, McpHttpApp(move state, McpHttpConfig {}), http.Call.Loopback } {
+            auto_test_create("persisted-plan", "blind")?
+            let _ = auto_test_ok("solve_plan", r#"{"card_id":"persisted-plan","agent":"claude","hash":"saved-a","plan_text":"private-alpha","edge_cases":"bounds"}"#)?
+            let args = r#"{"card_id":"persisted-plan"}"#
+            let out = auto_test_ok("solve_auto_run", args)?
+            assert agent_json_str(out, "stage") == "plan_ready"
+            assert agent_json_u64(out, "usage_reported_runs") == .Some(1)
+            let blocked = auto_test_rpc("solve_auto_run", args)?
+            assert mcp_test_is_tool_error(blocked) && mcp_test_first_text(blocked).contains("HumanApprovalRequired")
+            let _ = auto_test_ok("solve_approve", r#"{"card_id":"persisted-plan","plan_hash":"saved-a"}"#)?
+            let absent = auto_test_rpc("solve_auto_run", args)?
+            assert mcp_test_is_tool_error(absent) && mcp_test_first_text(absent).contains("--auto-worker-bin")
+        }
+        let store = RoomStore.open(db)?
+        defer RoomStore.close(move store)
+        assert store.get_card_budget_ledger("persisted-plan")?.calls_used == 1
     }
 }

@@ -175,3 +175,38 @@ test "agent timeout keeps partial usage but never an approval" {
     let mixed = parse_agent_output(.Claude, "VERDICT: REWORK\n$raw")
     assert !parse_auto_review_verdict(mixed.reply_text).accept && mixed.output_tokens == 13
 }
+
+test "reported usage dimensions distinguish absent token counts, cache tokens and explicit zero cost" {
+    let cache = parse_agent_output(.Claude, r#"{"usage":{"input_tokens":3,"cache_read_input_tokens":4,"cache_creation_input_tokens":5,"output_tokens":0}}"#)
+    assert cache.input_tokens == 12 && cache.tokens_reported && !cache.cost_reported && cache.usage_reported
+    let only_cost = parse_agent_output(.Claude, r#"{"total_cost_usd":0}"#)
+    assert !only_cost.tokens_reported && only_cost.cost_reported && only_cost.usage_reported && only_cost.cost_micro_usd == 0
+    let both = parse_agent_output(.OpenCode, r#"{"part":{"tokens":{"output":0},"cost":0.000002}}"#)
+    assert both.tokens_reported && both.cost_reported && both.cost_micro_usd == 2
+    for invalid in [r#"{"total_cost_usd":-1}"#, r#"{"total_cost_usd":"0"}"#, r#"{"result":"OK"}"#] {
+        let u = parse_agent_output(.Claude, invalid)
+        assert !u.tokens_reported && !u.cost_reported && !u.usage_reported
+    }
+    let other = parse_agent_output(.Codex, r#"{"usage":{"cache_read_input_tokens":99}}"#)
+    assert !other.tokens_reported
+    let saturated = parse_agent_output(.Claude, r#"{"usage":{"input_tokens":18446744073709551615,"cache_read_input_tokens":1}}"#)
+    assert saturated.input_tokens == std.u64.MAX
+}
+
+test "blind edge-case extraction stops at next section and ignores code examples" {
+    assert extract_plan_edge_cases("Plan: do this.\nNothing else.") == ""
+    assert extract_plan_edge_cases("## Edge cases\n- Empty input\n- UTF-8\n## Steps\nNo overlap") == "- Empty input\n- UTF-8"
+    assert extract_plan_edge_cases("Edge cases: empty list\nTests:\nnot this") == "empty list"
+    assert extract_plan_edge_cases("```md\n## Edge cases\nno\n```\nEdge cases:\nyes") == "yes"
+    let long = "é".repeat(3000)
+    assert extract_plan_edge_cases("Edge cases: $long").len() <= 2048
+}
+
+test "version-only readiness probe distinguishes installed and missing commands" {
+    provide { std.sys.Host } {
+        let preset = agent_test_preset(.Codex)
+        assert probe_agent_preset_cli(AgentPreset { extra_args: ["--not-used"], ..preset.clone() }) is .Ok("codex CLI available")
+        assert probe_agent_preset_cli(AgentPreset { program: "ai-room-missing-probe-test-8827", ..preset.clone() }) is .Err(.ExecutableMissing)
+        assert probe_agent_preset_cli(AgentPreset { program: "sh", ..preset }) is .Err(.InvalidPreset)
+    }
+}

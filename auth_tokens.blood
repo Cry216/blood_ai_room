@@ -79,7 +79,7 @@ pub fn authenticated_agent(tokens: Vec<AgentToken>, presented: str) -> Option<st
 }
 
 /// Enforce identity-bearing tools before any dispatch or state changes.
-pub fn authorize_agent_tool(agent: Option<str>, name: str, arguments: str) -> bool {
+pub fn authorize_agent_tool(agent: Option<str>, name: str, arguments: str, dispute_participants: [str] = []) -> bool {
     let .Some(id) = agent else { return true }
     if name == "solve_create" || name == "solve_approve" || name == "solve_cancel" || name == "solve_auto_run" ||
         name == "worktree_merge" || name == "worktree_cleanup" {
@@ -103,8 +103,15 @@ pub fn authorize_agent_tool(agent: Option<str>, name: str, arguments: str) -> bo
     for i in 0..keys.len() {
         if keys[i] == field {
             count += 1
-            if values[i] is .Str { value: candidate } && candidate == id {
-                matched = true
+            if values[i] is .Str { value: candidate } {
+                if name == "solve_dispute" {
+                    // Participants must come from the authenticated card state, never request JSON.
+                    let participant = id == "human" || id == "orchestrator"
+                    for member in dispute_participants { if member == id { participant = true } }
+                    matched = participant && candidate != id && valid_agent_token_id(candidate)
+                } else {
+                    matched = candidate == id
+                }
             }
         }
     }

@@ -12,8 +12,8 @@ test "RoomStore disk persistence and migration idempotency survive close and reo
 
             assert store.path() == db_path
             let versions = store.schema_versions()?
-            assert versions.len() == 5
-            assert versions[0] == 1 && versions[1] == 2 && versions[2] == 3 && versions[3] == 4 && versions[4] == 5
+            assert versions.len() == 8
+            assert versions[0] == 1 && versions[1] == 2 && versions[2] == 3 && versions[3] == 4 && versions[4] == 5 && versions[5] == 6 && versions[6] == 7 && versions[7] == 8
 
             let room = store.create_room("room-1", "sample_repo", "/repo/sample")?
             assert room.id == "room-1"
@@ -84,8 +84,8 @@ test "RoomStore disk persistence and migration idempotency survive close and reo
             defer RoomStore.close(move store2)
 
             let versions2 = store2.schema_versions()?
-            assert versions2.len() == 5
-            assert versions2[0] == 1 && versions2[1] == 2 && versions2[2] == 3 && versions2[3] == 4 && versions2[4] == 5
+            assert versions2.len() == 8
+            assert versions2[0] == 1 && versions2[1] == 2 && versions2[2] == 3 && versions2[3] == 4 && versions2[4] == 5 && versions2[5] == 6 && versions2[6] == 7 && versions2[7] == 8
 
             let rooms = store2.list_rooms()?
             assert rooms.len() == 1
@@ -856,12 +856,15 @@ test "v5 worktrees and test receipts persist, isolate rooms and cascade" {
             })?
             let last = record_card_test_run(mut store, NewCardTestRun {
                 card_id: "a1", commit_oid: "new", passed: true, exit_code: 0,
+                test_cmd_hash: compute_test_cmd_hash(["git","--version"]), test_cmd_display: "git (1 args)",
                 duration_ms: 13, output_hash: "hash2", stdout_tail: "ok", stderr_tail: "",
             })?
+            assert first.test_cmd_hash == "" && first.test_cmd_display == ""
+            assert last.test_cmd_hash == compute_test_cmd_hash(["git","--version"]) && last.test_cmd_display == "git (1 args)"
             assert last.id > first.id
             assert get_latest_card_test_run(mut store, "a1")? == .Some(last.clone())
             let runs = list_card_test_runs(mut store, "a1", 1)?
-            assert runs.len() == 1 && runs[0].id == last.id
+            assert runs.len() == 1 && runs[0] == last
             assert list_card_test_runs(mut store, "a1", 0)?.is_empty()
             assert list_card_test_runs(mut store, "a2", 100)?.is_empty()
         }
@@ -902,5 +905,79 @@ test "v5 rejects invalid worktree and receipt inputs without writes" {
         assert (try record_card_test_run(mut store, NewCardTestRun { stderr_tail: "x".repeat(4097), ..run.clone() })) is .Err(.InvalidInput { .. })
         assert (try record_card_test_run(mut store, NewCardTestRun { duration_ms: 9_223_372_036_854_775_808, ..run.clone() })) is .Err(.InvalidInput { .. })
         assert get_latest_card_test_run(mut store, "card")? == .None
+    }
+}
+
+test "upgrading a populated v5 database preserves its receipt as history only" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_upgrade_v5_v6_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "old.db")
+        {
+            // Build an actual on-disk v5 schema, with no v6 columns/ledger entry.
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = exec_stmt(mut db, "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at_ns INTEGER NOT NULL)", [], "fixture ledger")?
+            for migration in build_migrations() {
+                if migration.version > 5 { break }
+                for sql in migration.stmts { let _ = exec_stmt(mut db, sql, [], "fixture v5")? }
+                let _ = exec_stmt(mut db, "INSERT INTO schema_migrations VALUES (?1, ?2, ?3, 1)", [
+                    bsqlite.OwnedVal.Int(migration.version), bsqlite.OwnedVal.text(migration.name),
+                    bsqlite.OwnedVal.text(migration_checksum(migration))], "fixture receipt")?
+            }
+            let _ = exec_stmt(mut db, "INSERT INTO rooms VALUES ('r','r','repo',1)", [], "fixture room")?
+            let _ = exec_stmt(mut db, "INSERT INTO solve_cards VALUES ('c','r','g','normal','open','head','[]','',1,1)", [], "fixture card")?
+            let _ = exec_stmt(mut db, "INSERT INTO card_test_runs VALUES (1,'c','head',1,0,17,'old','ok','',1)", [], "fixture result")?
+        }
+        let st = RoomStore.open(path)?
+        defer RoomStore.close(move st)
+        let .Some(got) = get_latest_card_test_run(mut st, "c")? else { assert false; return }
+        assert got.passed && got.duration_ms == 17 && got.output_hash == "old"
+        assert got.test_cmd_hash.is_empty() && got.test_cmd_display.is_empty()
+        assert st.get_card("c")? is .Some(card) && card.target_branch.is_empty()
+        assert get_debate_decision(mut st, "c")? is .None
+        assert st.schema_versions()?.len() == 8
+    }
+}
+
+test "persist explicit free and unknown pricing independently across reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("usage_presence_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = std.path.join(tmp.path(),"room.db")
+        {
+            let store = RoomStore.open(db)?
+            defer RoomStore.close(move store)
+            let _ = store.create_room("room","room","repo")?
+            let _ = store.record_budget_event(NewBudgetEvent { room_id:"room", model:"free", calls_delta:1,
+                input_tokens:3,output_tokens:2,cost_micro_usd:0,tokens_reported_calls:1,cost_reported_calls:1 })?
+            let exact = store.get_room_budget_ledger("room")?
+            assert exact.calls_used==1 && exact.cost_reported_calls==1 && exact.cost_micro_usd_used==0
+            let _ = store.record_budget_event(NewBudgetEvent { room_id:"room", model:"unpriced",
+                calls_delta:1,input_tokens:8,output_tokens:2,cost_micro_usd:0,tokens_reported_calls:1 })?
+        }
+        let store = RoomStore.open(db)?
+        defer RoomStore.close(move store)
+        let mixed = store.get_room_budget_ledger("room")?
+        assert mixed.calls_used==2 && mixed.cost_reported_calls==1 && mixed.tokens_reported_calls==2
+        assert mixed.cost_micro_usd_used==0 && mixed.input_tokens_used==11
+    }
+}
+
+test "budget ledger streaming fold releases a bad row and never returns partial totals" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer RoomStore.close(move store)
+        let _ = store.create_room("room-fold", "room", "repo")?
+        let bad = try query_budget_ledger(mut store.db, "SELECT 1, 2, 3, -4, 0, 0 WHERE ?1 = 'room-fold'", "room-fold", "fold_negative")
+        assert bad is .Err(.Internal { detail }) && detail == "budget_events: negative integer -4 in unsigned column 3"
+        let malformed = try query_budget_ledger(mut store.db, "SELECT 1, 2, 'not an integer', 4, 0, 0 WHERE ?1 = 'room-fold'", "room-fold", "fold_type")
+        assert malformed is .Err(.Internal { detail }) && detail == "budget_events: expected INTEGER in column 2"
+        // The two statements finished even though they were parked on a bad row.
+        assert store.get_room_budget_ledger("room-fold")? == BudgetLedger {}
+        let _ = store.record_budget_event(NewBudgetEvent { room_id: "room-fold", model: "fixture",
+            calls_delta: 1, input_tokens: 5, output_tokens: 2, cost_micro_usd: 0, tokens_reported_calls: 1 })?
+        let after = store.get_room_budget_ledger("room-fold")?
+        assert after.calls_used == 1 && after.input_tokens_used == 5 && after.cost_reported_calls == 0
     }
 }

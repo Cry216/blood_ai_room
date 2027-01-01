@@ -28,7 +28,7 @@ priv fn sample_screen_state() -> ScreenState {
     }
 }
 
-priv fn test_press(mut app: tui.TestApp<UiMsg>, mut state: ScreenState, code: u32, mods: u8) -> tui.Action {
+priv fn test_press(mut app: tui.TestApp<UiMsg>, mut state: ScreenState, code: u32, mods: u8) -> tui.Action needs { std.sys.Fs } {
     if app.press(code, mods) is .Some(msg_idx) {
         update_screen(mut state, app.rt.view.msgs[msg_idx])
     } else {
@@ -58,39 +58,41 @@ test "headless TUI renders repo name, commit, tracked files, and numbered file c
 }
 
 test "headless TUI switches selected file via Tab+Enter and via j/k keys" {
-    let state = sample_screen_state()
-    let app = tui.TestApp.new<UiMsg>(120, 24)
-    let _ = app.draw { mut v => draw_screen(state, mut v) }
-    assert state.selected_index == 0
+    provide { std.sys.Host } {
+        let state = sample_screen_state()
+        let app = tui.TestApp.new<UiMsg>(120, 24)
+        let _ = app.draw { mut v => draw_screen(state, mut v) }
+        assert state.selected_index == 0
 
-    // Tab moves focus from file_0 button to file_1 button; Enter activates SelectFile(1)
-    let _ = test_press(mut app, mut state, terminal.KEY_TAB, 0)
-    let act_enter = test_press(mut app, mut state, terminal.KEY_ENTER, 0)
-    assert act_enter == .Redraw
-    assert state.selected_index == 1
-    let _ = app.draw { mut v => draw_screen(state, mut v) }
-    assert app.contains("File: src/budget.txt (8 lines)")
-    assert app.contains("1 | line1")
-    assert app.contains("6 | line6")
+        // Tab moves focus from file_0 button to file_1 button; Enter activates SelectFile(1)
+        let _ = test_press(mut app, mut state, terminal.KEY_TAB, 0)
+        let act_enter = test_press(mut app, mut state, terminal.KEY_ENTER, 0)
+        assert act_enter == .Redraw
+        assert state.selected_index == 1
+        let _ = app.draw { mut v => draw_screen(state, mut v) }
+        assert app.contains("File: src/budget.txt (8 lines)")
+        assert app.contains("1 | line1")
+        assert app.contains("6 | line6")
 
-    // Scroll down with 'd' and verify viewer shifts top line
-    let act_scroll = test_press(mut app, mut state, 'd', 0)
-    assert act_scroll == .Redraw
-    assert state.scroll_offset == 5
-    let _ = app.draw { mut v => draw_screen(state, mut v) }
-    assert app.contains("top line: 6")
-    assert app.contains("6 | line6")
+        // Scroll down with 'd' and verify viewer shifts top line
+        let act_scroll = test_press(mut app, mut state, 'd', 0)
+        assert act_scroll == .Redraw
+        assert state.scroll_offset == 5
+        let _ = app.draw { mut v => draw_screen(state, mut v) }
+        assert app.contains("top line: 6")
+        assert app.contains("6 | line6")
 
-    // Scroll back up with 'u'
-    let _ = test_press(mut app, mut state, 'u', 0)
-    assert state.scroll_offset == 0
+        // Scroll back up with 'u'
+        let _ = test_press(mut app, mut state, 'u', 0)
+        assert state.scroll_offset == 0
 
-    // Keyboard 'k' moves back to index 0; 'q' quits
-    let act_up = test_press(mut app, mut state, 'k', 0)
-    assert act_up == .Redraw
-    assert state.selected_index == 0
-    let act_quit = test_press(mut app, mut state, 'q', 0)
-    assert act_quit == .Quit
+        // Keyboard 'k' moves back to index 0; 'q' quits
+        let act_up = test_press(mut app, mut state, 'k', 0)
+        assert act_up == .Redraw
+        assert state.selected_index == 0
+        let act_quit = test_press(mut app, mut state, 'q', 0)
+        assert act_quit == .Quit
+    }
 }
 
 test "headless TUI loads real local Git repo and selects tracked file without a terminal" {
@@ -161,7 +163,9 @@ test "headless TUI sanitizes untrusted escape sequences in content, paths, and r
     }
     let _ = app.draw { mut v => draw_screen(empty_state, mut v) }
     assert app.contains("(no tracked files)")
-    assert handle_key(mut empty_state, terminal.Event.Key { code: 'j', mods: 0, kind: terminal.KEY_PRESS }) == .None
+    provide { std.sys.Host } {
+        assert handle_key(mut empty_state, terminal.Event.Key { code: 'j', mods: 0, kind: terminal.KEY_PRESS }) == .None
+    }
 }
 
 test "headless TUI windows large file lists without layout overflow and survives tiny viewports" {
@@ -188,7 +192,7 @@ test "headless TUI windows large file lists without layout overflow and survives
 
     // Navigate down 24 times to file 24 (past 16-row pane height)
     for _ in 0..24u64 {
-        let act = handle_key(mut state, terminal.Event.Key { code: 'j', mods: 0, kind: terminal.KEY_PRESS })
+        let act = provide { std.sys.Host } { handle_key(mut state, terminal.Event.Key { code: 'j', mods: 0, kind: terminal.KEY_PRESS }) }
         assert act == .Redraw
     }
     assert state.selected_index == 24
@@ -209,4 +213,62 @@ test "headless TUI windows large file lists without layout overflow and survives
     assert tiny9.contains("> src/file_24.txt")
     assert tiny9.contains("content of file 24")
     assert tui.lint_layout(tiny9.rt.view.decl, tiny9.rt.laid).is_empty()
+}
+
+test "snapshot decodes one file, preserves the old tree across HEAD switches and evicts previous contents" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room_pinned_tui_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        set_repo_head(fx.repo_dir, fx.commit1_oid)?
+        let state = load_screen_state(fx.repo_dir)?
+        assert state.active_path() == "README.md"
+        assert !state.files[0].blob_oid.is_empty()
+        for i in 1..state.files.len() {
+            assert state.files[i].blob_oid.is_empty() && state.files[i].lines.is_empty()
+        }
+        set_repo_head(fx.repo_dir, fx.commit2_oid)?
+        for i in 0..state.files.len() {
+            if state.files[i].path == "src/bin_turn.txt" {
+                select_screen_file(mut state, i)
+                assert state.files[i].blob_oid == fx.bin_turn_blob_oid_c1
+                assert state.files[i].lines.len() == 2 && state.files[i].lines[0].text == "plain utf8 line 1"
+                assert state.files[0].lines.is_empty() && state.files[0].blob_oid.is_empty()
+                assert state.commit_oid == fx.commit1_oid
+                break
+            }
+        }
+        assert state.active_path() == "src/bin_turn.txt"
+        select_screen_file(mut state, 0)
+        assert !state.files[0].lines.is_empty()
+        for i in 1..state.files.len() { assert state.files[i].lines.is_empty() }
+    }
+}
+
+test "snapshot selection distinguishes empty text, CRLF, missing Git blobs and recovery" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room_lazy_edges_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = create_unborn_head_repo(tmp.path())?
+        let git_dir = std.path.join(repo, ".git")
+        let tree = std.bytes.Bytes.new()
+        let crlf = write_loose_object(git_dir, .Blob, std.bytes.of_str("one\r\ntwo\r\n").view_of())?
+        let empty = write_loose_object(git_dir, .Blob, std.bytes.of_str("").view_of())?
+        let missing = git.Oid.hash_object(.Sha1, .Blob, std.bytes.of_str("missing").view_of())
+        push_tree_entry(mut tree, "100644", "crlf", crlf)
+        push_tree_entry(mut tree, "100644", "empty", empty)
+        push_tree_entry(mut tree, "100644", "missing", missing)
+        let root = write_loose_object(git_dir, .Tree, tree.view_of())?
+        let body = "tree ${root.to_hex()}\nauthor Test <test@example.invalid> 1 +0000\ncommitter Test <test@example.invalid> 1 +0000\n\nfixture\n"
+        let commit = write_loose_object(git_dir, .Commit, std.bytes.of_str(body).view_of())?
+        set_repo_head(repo, commit.to_hex())?
+        let state = load_screen_state(repo)?
+        assert state.files[0].lines.len() == 2 && state.files[0].lines[1].text == "two"
+        select_screen_file(mut state, 1)
+        assert state.files[1].lines.is_empty() && state.files[1].error.is_empty() && state.files[1].blob_oid == empty.to_hex()
+        select_screen_file(mut state, 2)
+        assert state.files[2].error.starts_with("unavailable:") && state.files[2].lines.is_empty()
+        select_screen_file(mut state, 0)
+        assert state.files[2].error.is_empty() && state.files[0].blob_oid == crlf.to_hex()
+    }
 }

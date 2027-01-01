@@ -134,6 +134,7 @@ test "MCP dual-era lifecycle: 2025-11-25 handshake and 2026-07-28 stateless disc
         let disc_resp = mcp_test_send_one(mut hub, mut s2026, mcp_test_modern_req("10", "server/discover", ""))?
         let disc_val = mcp_test_result_val(disc_resp)?
         assert disc_val.get_view("resultType") is .Some(rt) && rt.as_str() == .Some("complete")
+        assert disc_val.get_view("instructions") is .Some(iv) && (iv.as_str() ?? "").contains("The operator separately decides whether to merge with worktree_merge or clean up with worktree_cleanup")
         assert s2026.phase() is .Uninitialized
 
         let st_resp = mcp_test_send_one(mut hub, mut s2026, mcp_test_modern_tool_call("11", "room_status", "{}"))?
@@ -356,6 +357,31 @@ test "MCP enforces BudgetPolicy ceilings and reports budget_status headroom" {
             defer RoomStore.close(move store)
             let .Some(b2) = store.get_card("b2")? else { assert false; return }
             assert b2.status == "budget_halted"
+        }
+    }
+}
+
+test "bounded evidence windows exactly match numbered lines including final CRs and blank lines" {
+    let samples: Vec<str> = ["", "\n", "\r", "\r\r", "a\n\n", "a\r\r\nb\r\n\n\rc\r\r", "α\r\nβ\nγ", "unbroken"]
+    for sample in samples {
+        let lines = number_lines(sample)
+        for first in 1..=6u64 {
+            for last in first..=8u64 {
+                let expected = std.bytes.Bytes.new()
+                for line in extract_line_range(lines.view_of(), first, last) {
+                    expected.push_str(format_line_prefix(line.line_no))
+                    expected.push_str(line.text)
+                    expected.push_byte('\n')
+                }
+                let n = expected.len()
+                let .Some((total, content)) = evidence_text_window(sample, first, last, n) else {
+                    assert false
+                    return
+                }
+                assert total == lines.len()
+                assert content == (expected.to_str() ?? "")
+                if n > 0 { assert evidence_text_window(sample, first, last, n - 1) is .None }
+            }
         }
     }
 }
@@ -838,8 +864,14 @@ test "MCP semantic evidence and deterministic room simulation expose validated s
             if name.as_str() == .Some("worktree_create") { wt_create = true }
             if name.as_str() == .Some("worktree_status") { wt_status = true }
             if name.as_str() == .Some("worktree_test") { wt_test = true }
-            if name.as_str() == .Some("worktree_merge") { wt_merge = true }
-            if name.as_str() == .Some("worktree_cleanup") { wt_cleanup = true }
+            if name.as_str() == .Some("worktree_merge") {
+                wt_merge = true
+                assert item.get_view("description") is .Some(desc) && (desc.as_str() ?? "").contains("Operator action: merge an accepted card")
+            }
+            if name.as_str() == .Some("worktree_cleanup") {
+                wt_cleanup = true
+                assert item.get_view("description") is .Some(desc) && (desc.as_str() ?? "").contains("Operator action: remove a card")
+            }
             if name.as_str() == .Some("room_wait") { room_wait_tool = true }
             if name.as_str() == .Some("solve_handoff_summary") { handoff_tool = true }
         }
@@ -1024,7 +1056,11 @@ test "MCP initialize instructions, prompts/list + prompts/get, resources/list + 
         let .Some(instr) = init_val.get_view("instructions") else { assert false; return }
         let instr_txt = instr.as_str() ?? ""
         assert !instr_txt.is_empty() && instr_txt.contains("HEAD") && instr_txt.contains("solve_submit")
-        assert init_val.get_view("serverInfo") is .Some(si) && si.get_view("version") is .Some(ver) && ver.as_str() == .Some("1.0.0")
+        assert instr_txt.contains("solve_submit (enforces declared file scope and verifies citations against active worktree HEAD or main repo HEAD; worker overrides are forbidden) -> lease_release -> room_post -> room_wait.")
+        assert instr_txt.contains("Independent reviewer: inspect evidence and complete solve_review.") && instr_txt.contains("hand it to the operator")
+        assert instr_txt.contains("The operator separately decides whether to merge with worktree_merge or clean up with worktree_cleanup; workers and reviewers leave the worktree intact.")
+        assert !instr_txt.contains("-> worktree_merge")
+        assert init_val.get_view("serverInfo") is .Some(si) && si.get_view("version") is .Some(ver) && ver.as_str() == .Some("1.1.0")
         assert init_val.get_view("capabilities") is .Some(caps)
             && caps.get_view("prompts") is .Some(_)
             && caps.get_view("resources") is .Some(_)
@@ -1034,6 +1070,8 @@ test "MCP initialize instructions, prompts/list + prompts/get, resources/list + 
         let pl_val = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_rpc_req("2", "prompts/list", "{}"))?)?
         let .Some(prompts) = pl_val.get_view("prompts") else { assert false; return }
         assert prompts.len() == 4
+        assert std.json.encode(pl_val).contains("hand off accepted work to the operator for a separate merge decision")
+        assert !std.json.encode(pl_val).contains("coordinate worktree_merge")
 
         // 3. prompts/get for solve-worker with card_id + other 3 prompts + unknown prompt error
         let pg_val = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_rpc_req("3", "prompts/get", r#"{"name":"solve-worker","arguments":{"card_id":"fix-42"}}"#))?)?
@@ -1044,10 +1082,18 @@ test "MCP initialize instructions, prompts/list + prompts/get, resources/list + 
         let .Some(ptxt_v) = pcontent.get_view("text") else { assert false; return }
         let ptxt = ptxt_v.as_str() ?? ""
         assert ptxt.contains("fix-42") && ptxt.contains("HEAD") && ptxt.contains("solve_submit") && ptxt.contains("lease_acquire")
+        assert ptxt.contains("solve_handoff_summary") && ptxt.contains("give the PR summary to the operator")
+        assert ptxt.contains("Ask the operator to review and merge separately") && !ptxt.contains("worktree_merge") && !ptxt.contains("worktree_cleanup")
 
         for pname in ["solve-reviewer", "solve-blind-planner", "solve-arbiter"] {
             let ok_p = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_rpc_req("4", "prompts/get", "{\"name\":\"$pname\"}"))?)?
             assert ok_p.get_view("messages") is .Some(ms) && ms.len() == 1
+            if pname == "solve-reviewer" {
+                let reviewer_raw = std.json.encode(ok_p)
+                assert reviewer_raw.contains("solve_review") && reviewer_raw.contains("solve_handoff_summary")
+                assert reviewer_raw.contains("hand off accepted work to the operator for a separate merge or cleanup decision")
+                assert !reviewer_raw.contains("worktree_merge") && !reviewer_raw.contains("worktree_cleanup")
+            }
         }
 
         let unknown_p = mcp_test_send_one(mut hub, mut s, mcp_test_rpc_req("5", "prompts/get", r#"{"name":"no-such-prompt"}"#))?
@@ -1081,6 +1127,10 @@ test "MCP initialize instructions, prompts/list + prompts/get, resources/list + 
         let .Some(wf_txt_v) = rw0.get_view("text") else { assert false; return }
         let wf_text = wf_txt_v.as_str() ?? ""
         assert wf_text.contains("/solve") && wf_text.contains("HEAD") && wf_text.contains("solve_submit")
+        assert wf_text.contains("The worker releases its leases via `lease_release`")
+        assert wf_text.contains("give it to the operator. The operator separately decides whether to merge with `worktree_merge` or clean up with `worktree_cleanup`; workers and reviewers leave the worktree intact.")
+        assert wf_text.contains("Merge or cleanup is a separate operator decision.")
+        assert !wf_text.contains("-> `worktree_merge`") && !wf_text.contains("or discard via")
 
         // 6. Unknown URI returns mcp.ERROR_RESOURCE_NOT_FOUND (-32002)
         let bad_uri = mcp_test_send_one(mut hub, mut s, mcp_test_rpc_req("9", "resources/read", r#"{"uri":"airoom://room/missing"}"#))?
@@ -1422,10 +1472,10 @@ test "MCP tool #22 evidence_working_diff, read-only annotations, prompt docs, an
         let st1 = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_legacy_tool_call("10", "room_status", "{}"))?)?
         let .Some(sc1) = st1.get_view("structuredContent") else { assert false; return }
         assert sc1.get_view("test_cmd_enabled") is .Some(e1) && e1.as_bool() == .Some(true)
-        assert sc1.get_view("test_cmd_display") is .Some(d1) && d1.as_str() == .Some("blood test --show-output")
+        assert sc1.get_view("test_cmd_display") is .Some(d1) && d1.as_str() == .Some("blood (2 args)")
 
         let res_st = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_rpc_req("11", "resources/read", r#"{"uri":"airoom://room/status"}"#))?)?
-        assert std.json.encode(res_st).contains("blood test --show-output")
+        assert std.json.encode(res_st).contains("blood (2 args)")
 
         // 6. Instructions, workflow cheatsheet, solve-worker, and solve-reviewer mention evidence_working_diff & worktree tools
         assert MCP_SERVER_INSTRUCTIONS.contains("evidence_working_diff") && MCP_SERVER_INSTRUCTIONS.contains("worktree_create") && MCP_SERVER_INSTRUCTIONS.contains("worktree_test")
@@ -1532,6 +1582,16 @@ test "MCP v1.0.0 real-Git per-card worktree lifecycle, worktree-aware diff/citat
             let ws_dirty = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("14", "worktree_status", r#"{"card_id":"wt-e2e"}"#))?)?
             let .Some(wsd_sc) = ws_dirty.get_view("structuredContent") else { assert false; return }
             assert wsd_sc.get_view("dirty_count") is .Some(dc) && dc.as_u64() == .Some(1)
+            assert wsd_sc.get_view("dirty_verified") is .None
+            let full_explicit = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("140", "worktree_status", r#"{"card_id":"wt-e2e","head_only":false}"#))?)?
+            assert std.json.encode(full_explicit) == std.json.encode(ws_dirty)
+            let cheap = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("141", "worktree_status", r#"{"card_id":"wt-e2e","head_only":true}"#))?)?
+            let .Some(cheap_sc) = cheap.get_view("structuredContent") else { assert false; return }
+            assert cheap_sc.get_view("live_head_state") is .Some(v) && v.as_str() == .Some("current")
+            assert cheap_sc.get_view("dirty_verified") is .Some(v) && v.as_bool() == .Some(false)
+            assert cheap_sc.get_view("dirty_count") is .Some(v) && v.as_u64() is .None
+            assert std.json.encode(cheap).contains(r#""dirty_count":null"#)
+            assert cheap_sc.get_view("head_commit_oid") is .Some(v) && (v.as_str() ?? "") == base
 
             // Commit inside worktree (c1)
             let _a1 = worktree_git(["-C", wt_path.clone(), "add", "app.txt"], .None)?
@@ -1724,6 +1784,30 @@ test "MCP v1.0.0 real-Git per-card worktree lifecycle, worktree-aware diff/citat
     }
 }
 
+test "worktree root rejects an alias into a repo and a derived nested default" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_root_guard_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, _) = init_real_git_test_repo(tmp.path(), "worktrees")?
+        let db = std.path.join(tmp.path(), "guard.db")
+        let hub = McpHub.open(db, repo, default_mcp_budget_policy(), "", ["git", "--version"])?
+        defer McpHub.close(move hub)
+        // The DB parent is outside, but the actual derived worktree directory
+        // would be under the repository. Leave the user's tracked tree untouched.
+        assert (resolve_hub_worktree_root(hub)) is .Err(_)
+        assert !worktree_path_may_be_in_repo(std.path.join(tmp.path(), "worktrees-other"), repo)
+        assert !worktree_path_may_be_in_repo(tmp.path(), repo)
+        if std.os.target() != .Windows {
+            let alias = std.path.join(tmp.path(), "real-link")
+            std.sys.Fs.symlink(repo, alias)?
+            assert worktree_path_may_be_in_repo(std.path.join(alias, "not-created-yet"), repo)
+        }
+        if std.os.target() == .MacOs {
+            assert worktree_path_may_be_in_repo(std.path.join(tmp.path(), "WORKTREES/child"), repo)
+        }
+    }
+}
+
 test "MCP v1.0.0 adversarial security guards: dirty test/merge refusal, non-accepted merge block, missing worktree fail-closed, cross-room isolation, and nested worktrees_dir rejection" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("ai_room_wt_adv_")?
@@ -1785,6 +1869,9 @@ test "MCP v1.0.0 adversarial security guards: dirty test/merge refusal, non-acce
             let res = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("1", tname, r#"{"card_id":"foreign-card"}"#))?)?
             assert mcp_test_is_tool_error(res) && mcp_test_first_text(res).contains("NotFound")
         }
+
+        let foreign_head = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("11", "worktree_status", r#"{"card_id":"foreign-card","head_only":true}"#))?)?
+        assert mcp_test_is_tool_error(foreign_head) && mcp_test_first_text(foreign_head).contains("NotFound")
         let foreign_read = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("101", "evidence_read", r#"{"card_id":"foreign-card","path":"app.txt","start_line":1,"end_line":5}"#))?)?
         assert mcp_test_is_tool_error(foreign_read) && mcp_test_first_text(foreign_read).contains("NotFound")
         let foreign_wait_card = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("102", "room_wait", r#"{"card_id":"foreign-card","wait_for_statuses":["accepted"],"timeout_ms":50}"#))?)?
@@ -1850,6 +1937,21 @@ test "MCP v1.0.0 adversarial security guards: dirty test/merge refusal, non-acce
         let _c2 = worktree_git(["-C", wt_path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "post-accept"], .None)?
         let untest_m = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("19", "worktree_merge", r#"{"card_id":"adv-merge"}"#))?)?
         assert mcp_test_is_tool_error(untest_m) && mcp_test_first_text(untest_m).contains("RevisionStale")
+        let drifted = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("190", "solve_handoff_summary", r#"{"card_id":"adv-merge"}"#))?)?
+        let .Some(drift_sc) = drifted.get_view("structuredContent") else { assert false; return }
+        let live_sha = inspect_worktree_status(wt_path, .None)?.head_commit_oid
+        assert drift_sc.get_view("live_head_state") is .Some(v) && v.as_str() == .Some("stale")
+        assert drift_sc.get_view("live_head_oid") is .Some(v) && (v.as_str() ?? "") == live_sha
+        assert drift_sc.get_view("head_commit_oid") is .Some(v) && (v.as_str() ?? "") != live_sha
+        assert drift_sc.get_view("test_receipt_matches_head") is .Some(v) && v.as_bool() == .Some(true)
+        assert drift_sc.get_view("test_receipt_matches_live_head") is .Some(v) && v.as_bool() == .Some(false)
+        assert drift_sc.get_view("markdown") is .Some(v) && (v.as_str() ?? "").contains("differs from the recorded revision")
+        let ref_status = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("1901", "worktree_status", r#"{"card_id":"adv-merge","head_only":true}"#))?)?
+        let .Some(ref_sc) = ref_status.get_view("structuredContent") else { assert false; return }
+        assert ref_sc.get_view("live_head_state") is .Some(v) && v.as_str() == .Some("stale")
+        assert ref_sc.get_view("head_commit_oid") is .Some(v) && (v.as_str() ?? "") == live_sha
+        assert ref_sc.get_view("dirty_verified") is .Some(v) && v.as_bool() == .Some(false)
+        assert !std.sys.Fs.exists(std.path.join(repo, "sneaky.txt"))?
 
         // Detached HEAD back to tested c1 while ai-room/adv-merge still points to untested c2 MUST fail InvalidBranch (no bypass!)
         let _det = worktree_git(["-C", wt_path.clone(), "checkout", "--detach", "HEAD~1"], .None)?
@@ -2216,6 +2318,50 @@ test "MCP tool #29 solve_handoff_summary generates PR Markdown with changed file
         let acc = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("14", "solve_review", r#"{"card_id":"ho-oos","reviewer":"cursor","accept":true,"allow_out_of_scope":true}"#))?)?
         assert !mcp_test_is_tool_error(acc)
 
+        // A command-profile change and a moved/missing active checkout are independent of the immutable receipt.
+        let handoff_args = r#"{"card_id":"ho-oos"}"#
+        let before = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("140", "solve_handoff_summary", handoff_args))?)?
+        let .Some(current) = before.get_view("structuredContent") else { assert false; return }
+        assert current.get_view("live_head_state") is .Some(v) && v.as_str() == .Some("current")
+        assert current.get_view("test_receipt_matches_live_head") is .Some(v) && v.as_bool() == .Some(true)
+        assert current.get_view("test_receipt_matches_cmd") is .Some(v) && v.as_bool() == .Some(true)
+        let accepted_oid = inspect_worktree_status(wt_path, .None)?.head_commit_oid
+        assert current.get_view("live_head_oid") is .Some(v) && (v.as_str() ?? "") == accepted_oid
+        hub.runtime.test_cmd = ["git", "status"]
+        let rotated = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("141", "solve_handoff_summary", handoff_args))?)?
+        let .Some(profile) = rotated.get_view("structuredContent") else { assert false; return }
+        assert profile.get_view("test_receipt_matches_live_head") is .Some(v) && v.as_bool() == .Some(true)
+        assert profile.get_view("test_receipt_matches_cmd") is .Some(v) && v.as_bool() == .Some(false)
+        assert profile.get_view("markdown") is .Some(v) && (v.as_str() ?? "").contains("WARNING: different test profile; re-run tests")
+        hub.runtime.test_cmd = ["git", "--version"]
+        let moved = std.path.join(tmp.path(), "moved-worktree")
+        let _ = worktree_git(["-C", repo.clone(), "worktree", "move", wt_path.clone(), moved.clone()], .None)?
+        let absent = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("142", "solve_handoff_summary", handoff_args))?)?
+        let .Some(missing) = absent.get_view("structuredContent") else { assert false; return }
+        assert missing.get_view("live_head_state") is .Some(v) && v.as_str() == .Some("missing")
+        assert missing.get_view("head_commit_oid") is .Some(v) && (v.as_str() ?? "") == accepted_oid
+        assert missing.get_view("live_head_oid") is .Some(v) && v.as_str() == .Some("")
+        assert missing.get_view("test_receipt_matches_live_head") is .Some(v) && v.as_bool() == .Some(false)
+        assert missing.get_view("test_receipt_matches_head") is .Some(v) && v.as_bool() == .Some(true)
+        // An ordinary existing directory is not a substitute for the registered checkout.
+        assert handoff_live_head(tmp.path(), accepted_oid) == ("unavailable", "")
+        let cheap_args = r#"{"card_id":"ho-oos","head_only":true}"#
+        let missing_ref = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("143", "worktree_status", cheap_args))?)?
+        let .Some(missing_sc) = missing_ref.get_view("structuredContent") else { assert false; return }
+        assert missing_sc.get_view("live_head_state") is .Some(v) && v.as_str() == .Some("missing")
+        assert missing_sc.get_view("head_commit_oid") is .Some(v) && v.as_str() == .Some("")
+        assert missing_sc.get_view("dirty_verified") is .Some(v) && v.as_bool() == .Some(false)
+        assert std.json.encode(missing_ref).contains(r#""dirty_count":null"#)
+        std.sys.Fs.create_dir(wt_path)?
+        let unavailable_ref = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("144", "worktree_status", cheap_args))?)?
+        let .Some(unavailable_sc) = unavailable_ref.get_view("structuredContent") else { assert false; return }
+        assert unavailable_sc.get_view("live_head_state") is .Some(v) && v.as_str() == .Some("unavailable")
+        assert unavailable_sc.get_view("head_commit_oid") is .Some(v) && v.as_str() == .Some("")
+        assert unavailable_sc.get_view("dirty_verified") is .Some(v) && v.as_bool() == .Some(false)
+        assert std.json.encode(unavailable_ref).contains(r#""dirty_count":null"#)
+        std.sys.Fs.remove_tree(wt_path)?
+        let _ = worktree_git(["-C", repo.clone(), "worktree", "move", moved.clone(), wt_path.clone()], .None)?
+
         // Merge & cleanup worktree -> solve_handoff_summary MUST still work post-cleanup using committed OIDs!
         let mrg = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("15", "worktree_merge", r#"{"card_id":"ho-oos","cleanup":true}"#))?)?
         assert !mcp_test_is_tool_error(mrg)
@@ -2227,6 +2373,15 @@ test "MCP tool #29 solve_handoff_summary generates PR Markdown with changed file
         assert sc.get_view("out_of_scope_files") is .Some(oos) && oos.len() == 1
         assert sc.get_view("changed_files") is .Some(cfs) && cfs.len() == 2
         assert sc.get_view("test_receipt_matches_head") is .Some(tm) && tm.as_bool() == .Some(true)
+        assert sc.get_view("live_head_state") is .Some(v) && v.as_str() == .Some("closed")
+        let closed_ref = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("145", "worktree_status", cheap_args))?)?
+        let .Some(closed_sc) = closed_ref.get_view("structuredContent") else { assert false; return }
+        assert closed_sc.get_view("live_head_state") is .Some(v) && v.as_str() == .Some("closed")
+        assert closed_sc.get_view("head_commit_oid") is .Some(v) && v.as_str() == .Some("")
+        assert closed_sc.get_view("dirty_verified") is .Some(v) && v.as_bool() == .Some(false)
+        assert std.json.encode(closed_ref).contains(r#""dirty_count":null"#)
+        assert sc.get_view("live_head_oid") is .Some(v) && v.as_str() == .Some("")
+        assert sc.get_view("test_receipt_matches_live_head") is .Some(v) && v.as_bool() == .Some(false)
         assert sc.get_view("citations_count") is .Some(cc) && cc.as_u64() == .Some(1)
         let md = (sc.get_view("markdown") ?? fail StoreError.Internal { detail: "missing md" }).as_str() ?? ""
         assert md.contains("## Harden parser & add fixture (`ho-oos`)")
@@ -2235,6 +2390,25 @@ test "MCP tool #29 solve_handoff_summary generates PR Markdown with changed file
         assert md.contains("**[OUT OF SCOPE]**")
         assert md.contains(expected_hash)
         assert md.contains("app.txt:2-2") && md.contains("let version = 99")
+        assert sc.get_view("test_receipt_matches_cmd") is .Some(v) && v.as_bool() == .Some(true)
+        assert !md.contains("different test profile") && !md.contains("re-run tests")
+
+        // Profile changes after closure do not make a historical receipt actionable.
+        let receipt_before = get_latest_card_test_run(mut hub.store, "ho-oos")?
+        hub.runtime.test_cmd = ["git", "status"]
+        let historical = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("146", "solve_handoff_summary", handoff_args))?)?
+        let .Some(history) = historical.get_view("structuredContent") else { assert false; return }
+        assert history.get_view("live_head_state") is .Some(v) && v.as_str() == .Some("closed")
+        assert history.get_view("test_receipt_matches_head") is .Some(v) && v.as_bool() == .Some(true)
+        assert history.get_view("test_receipt_matches_live_head") is .Some(v) && v.as_bool() == .Some(false)
+        assert history.get_view("test_receipt_matches_cmd") is .Some(v) && v.as_bool() == .Some(false)
+        let history_md = (history.get_view("markdown") ?? fail StoreError.Internal { detail: "missing historical md" }).as_str() ?? ""
+        assert history_md.contains("historical: recorded test profile differs from current configuration")
+        assert history_md.contains(expected_hash) && !history_md.contains("re-run tests")
+        assert get_latest_card_test_run(mut hub.store, "ho-oos")? == receipt_before
+        hub.runtime.test_cmd = ["git", "--version"]
+        let historical_restored = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("147", "solve_handoff_summary", handoff_args))?)?
+        assert std.json.encode(historical_restored) == std.json.encode(ho)
 
         // 2. Strictly in-scope card reports scope_ok: true and PASS in Markdown
         let _ = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("20", "solve_create", r#"{"card_id":"ho-clean","goal":"Clean scoped change","mode":"normal","scope":["app.txt"]}"#))?)?
@@ -2268,4 +2442,196 @@ priv fn seed_legacy_submission(mut hub: McpHub, id: str, author: str, path: str,
     }, mut card, citations.view_of(), .None, hub.policy, mut ledger)?
     persist_card_state(mut hub.store, id, card)?
     hub.cards.insert(id.clone(), move card)
+}
+
+test "command-bound receipts follow a freshly selected test profile through normal accept and merge" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("profile_workflow_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, base) = init_real_git_test_repo(tmp.path(), "repo")?
+        let db = std.path.join(tmp.path(), "room.db")
+        let trees = std.path.join(tmp.path(), "trees")
+        let args = r#"{"card_id":"profile"}"#
+        let review = r#"{"card_id":"profile","reviewer":"reviewer","accept":true}"#
+        {
+            let hub = McpHub.open(db, repo, default_mcp_budget_policy(), trees, ["git", "--version"])?
+            defer McpHub.close(move hub)
+            let s = new_mcp_session()?
+            for (name, input) in [("solve_create", r#"{"card_id":"profile","goal":"profile","mode":"normal","scope":["app.txt"]}"#), ("worktree_create", args.clone())] {
+                let result = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("1", name, input))?)?
+                assert !mcp_test_is_tool_error(result)
+            }
+            let path = std.path.join(trees, "profile")
+            std.sys.write_text(std.path.join(path, "app.txt"), "updated
+")?
+            let _ = worktree_git(["-C", path.clone(), "add", "app.txt"], .None)?
+            let _ = worktree_git(["-C", path.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "profile"], .None)?
+            let result = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("2", "solve_submit", r#"{"card_id":"profile","author":"author","summary":"updated"}"#))?)?
+            assert !mcp_test_is_tool_error(result)
+            let passed = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("3", "worktree_test", args))?)?
+            assert !mcp_test_is_tool_error(passed)
+            assert std.json.encode(passed).contains(compute_test_cmd_hash(["git","--version"]))
+        }
+        {
+            let hub = McpHub.open(db, repo, default_mcp_budget_policy(), trees, ["git", "diff", "--check", "HEAD^", "HEAD"])?
+            defer McpHub.close(move hub)
+            let s = new_mcp_session()?
+            let old = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("4", "solve_review", review))?)?
+            assert mcp_test_is_tool_error(old) && mcp_test_first_text(old).contains("TestGateFailed")
+            let pass = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("5", "worktree_test", args))?)?
+            assert !mcp_test_is_tool_error(pass)
+            let accept = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("6", "solve_review", review))?)?
+            assert !mcp_test_is_tool_error(accept)
+        }
+        {
+            let hub = McpHub.open(db, repo, default_mcp_budget_policy(), trees, ["git", "rev-parse", "HEAD"])?
+            defer McpHub.close(move hub)
+            let s = new_mcp_session()?
+            let old = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("7", "worktree_merge", args))?)?
+            assert mcp_test_is_tool_error(old) && mcp_test_first_text(old).contains("TestGateFailed")
+            assert inspect_worktree_status(repo, .None)?.head_commit_oid == base
+            // The accepted state is unchanged; only a new receipt is recorded.
+            let retest = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("8", "worktree_test", args))?)?
+            assert !mcp_test_is_tool_error(retest)
+            assert std.json.encode(retest).contains(compute_test_cmd_hash(["git","rev-parse","HEAD"]))
+            let merge = mcp_test_result_val(mcp_test_send_one(mut hub, mut s, mcp_test_modern_tool_call("9", "worktree_merge", args))?)?
+            assert !mcp_test_is_tool_error(merge)
+        }
+        assert inspect_worktree_status(repo, .None)?.head_commit_oid != base
+    }
+}
+
+test "recorded branch target follows main and named branch; changing checkout cannot redirect merge" {
+    provide { std.sys.Host } {
+        for target in ["main", "release-notes"] {
+            let tmp = std.r#test.TempDir.with_prefix("merge_target_")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let (repo, base) = init_real_git_test_repo(tmp.path(), "repo")?
+            let db = std.path.join(tmp.path(), "room.db")
+            let trees = std.path.join(tmp.path(), "trees")
+            let _ = worktree_git(["-C", repo.clone(), "branch", "release-notes"], .None)?
+            if target == "release-notes" { let _ = worktree_git(["-C", repo.clone(), "switch", target.clone()], .None)? }
+            let wrong = if target == "main" { "release-notes" } else { "main" }
+            let args = r#"{"card_id":"branch-bound"}"#
+            let path = std.path.join(trees,"branch-bound")
+            // Accept an ordinary tested change. Reopen the database to prove
+            // the target survives, rather than reading today's checkout.
+            {
+                let hub = McpHub.open(db, repo, default_mcp_budget_policy(), trees, ["git","diff","--check","HEAD^","HEAD"])?
+                defer McpHub.close(move hub)
+                let s = new_mcp_session()?
+                let card = mcp_test_result_val(mcp_test_send_one(mut hub,mut s,mcp_test_modern_tool_call("1","solve_create",r#"{"card_id":"branch-bound","goal":"Change file on intended branch","mode":"normal","scope":["app.txt"]}"#))?)?
+                assert !mcp_test_is_tool_error(card)
+                assert std.json.encode(card).contains("\"target_branch\":\"$target\"")
+                let wt = mcp_test_result_val(mcp_test_send_one(mut hub,mut s,mcp_test_modern_tool_call("2","worktree_create",args))?)?
+                assert !mcp_test_is_tool_error(wt)
+                assert std.json.encode(wt).contains("\"target_branch\":\"$target\"")
+                std.sys.write_text(std.path.join(path,"app.txt"),"branch-bound change\n")?
+                let _ = worktree_git(["-C",path.clone(),"add","app.txt"],.None)?
+                let _ = worktree_git(["-C",path.clone(),"-c","user.name=Test","-c","user.email=test@example.com","commit","-m","branch-bound"],.None)?
+                let checked = mcp_test_result_val(mcp_test_send_one(mut hub,mut s,mcp_test_modern_tool_call("3","worktree_test",args))?)?
+                assert !mcp_test_is_tool_error(checked)
+                let submitted = mcp_test_result_val(mcp_test_send_one(mut hub,mut s,mcp_test_modern_tool_call("4","solve_submit",r#"{"card_id":"branch-bound","author":"worker","summary":"Intended branch change"}"#))?)?
+                assert !mcp_test_is_tool_error(submitted)
+                let accepted = mcp_test_result_val(mcp_test_send_one(mut hub,mut s,mcp_test_modern_tool_call("5","solve_review",r#"{"card_id":"branch-bound","reviewer":"reviewer","accept":true}"#))?)?
+                assert !mcp_test_is_tool_error(accepted)
+                assert inspect_worktree_status(repo,.None)?.head_commit_oid == base
+            }
+            let _ = worktree_git(["-C",repo.clone(),"switch",wrong.clone()],.None)?
+            {
+                let hub = McpHub.open(db,repo,default_mcp_budget_policy(),trees,["git","diff","--check","HEAD^","HEAD"])?
+                defer McpHub.close(move hub)
+                let s = new_mcp_session()?
+                let refused = mcp_test_result_val(mcp_test_send_one(mut hub,mut s,mcp_test_modern_tool_call("6","worktree_merge",args))?)?
+                assert mcp_test_is_tool_error(refused) && mcp_test_first_text(refused).contains("TargetBranchMismatch")
+                assert get_card_worktree(mut hub.store,"branch-bound")? is .Some(w) && w.status == "active"
+                assert std.sys.Fs.exists(path)?
+                for name in ["main","release-notes"] {
+                    assert worktree_git(["-C",repo.clone(),"rev-parse","refs/heads/$name"],.None)? == base
+                }
+                // The caller voluntarily restores its intended checkout; the
+                // program itself never checks out another branch.
+                let _ = worktree_git(["-C",repo.clone(),"switch",target.clone()],.None)?
+                let merged = mcp_test_result_val(mcp_test_send_one(mut hub,mut s,mcp_test_modern_tool_call("7","worktree_merge",args))?)?
+                assert !mcp_test_is_tool_error(merged)
+                assert std.json.encode(merged).contains("\"target_branch\":\"$target\"")
+                assert std.json.encode(merged).contains("\"status\":\"cleaned\"")
+                assert !std.sys.Fs.exists(path)?
+                assert worktree_git(["-C",repo.clone(),"rev-parse","refs/heads/$wrong"],.None)? == base
+                assert worktree_git(["-C",repo.clone(),"rev-parse","refs/heads/$target"],.None)? != base
+            }
+        }
+    }
+}
+
+test "discussion synthesis is immutable searchable history without attributing later independent code changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("debate_closure_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, base) = init_real_git_test_repo(tmp.path(), "repo")?
+        let db = std.path.join(tmp.path(),"room.db")
+        let trees = std.path.join(tmp.path(),"trees")
+        let original = ""
+        {
+            let hub = McpHub.open(db,repo,default_mcp_budget_policy(),trees)?
+            defer McpHub.close(move hub)
+            let s = new_mcp_session()?
+            for (name, input) in [
+                ("solve_create",r#"{"card_id":"dates","goal":"Date format decision","mode":"debate","scope":["app.txt"]}"#),
+                ("solve_debate",r#"{"card_id":"dates","speaker":"alice","position":"Prefer local timestamps"}"#),
+                ("solve_debate",r#"{"card_id":"dates","speaker":"bob","position":"Prefer UTC timestamps"}"#),
+                ("solve_synthesize",r#"{"card_id":"dates","moderator":"moderator","summary":"Retain canonical timezone for storage.","accept":true}"#),
+            ] {
+                let result = mcp_test_result_val(mcp_test_send_one(mut hub,mut s,mcp_test_modern_tool_call("1",name,input))?)?
+                assert !mcp_test_is_tool_error(result)
+            }
+            let decision = get_debate_decision(mut hub.store,"dates")?
+            assert decision is .Some(d) && d.commit_oid == base && d.moderator == "moderator" && d.accepted
+            assert hub.store.get_latest_revision("dates")? is .None
+            let report = mcp_test_result_val(mcp_test_send_one(mut hub,mut s,mcp_test_modern_tool_call("2","solve_handoff_summary",r#"{"card_id":"dates"}"#))?)?
+            assert !mcp_test_is_tool_error(report)
+            original = std.json.encode(report)
+            assert original.contains("Retain canonical timezone for storage.") && original.contains("\"changed_files\":[]")
+            assert original.contains("\"head_commit_oid\":\"$base\"") && !original.contains("Scope check:** PASS")
+            // Separate ordinary card adds a file unrelated to the discussion.
+            for (name,input) in [
+                ("solve_create",r#"{"card_id":"other","goal":"Unrelated file","mode":"normal","scope":["new.txt"]}"#),
+                ("worktree_create",r#"{"card_id":"other"}"#),
+            ] {
+                let made = mcp_test_result_val(mcp_test_send_one(mut hub,mut s,mcp_test_modern_tool_call("3",name,input))?)?
+                assert !mcp_test_is_tool_error(made)
+            }
+            let path = std.path.join(trees,"other")
+            std.sys.write_text(std.path.join(path,"new.txt"),"unrelated change\n")?
+            let _ = worktree_git(["-C",path.clone(),"add","new.txt"],.None)?
+            let _ = worktree_git(["-C",path.clone(),"-c","user.name=Test","-c","user.email=test@example.com","commit","-m","other card"],.None)?
+            for (name,input) in [
+                ("solve_submit",r#"{"card_id":"other","author":"worker","summary":"Unrelated new file"}"#),
+                ("solve_review",r#"{"card_id":"other","reviewer":"reviewer","accept":true}"#),
+                ("worktree_merge",r#"{"card_id":"other"}"#),
+                ("room_post",r#"{"author":"alice","body":"chatonlyneedle"}"#),
+            ] {
+                let result = mcp_test_result_val(mcp_test_send_one(mut hub,mut s,mcp_test_modern_tool_call("4",name,input))?)?
+                assert !mcp_test_is_tool_error(result)
+            }
+        }
+        assert inspect_worktree_status(repo,.None)?.head_commit_oid != base
+        {
+            let hub = McpHub.open(db,repo,default_mcp_budget_policy(),trees)?
+            defer McpHub.close(move hub)
+            let s = new_mcp_session()?
+            let report = mcp_test_result_val(mcp_test_send_one(mut hub,mut s,mcp_test_modern_tool_call("5","solve_handoff_summary",r#"{"card_id":"dates"}"#))?)?
+            assert std.json.encode(report) == original
+            let .Some(debate) = report.get_view("structuredContent") else { assert false; return }
+            assert debate.get_view("live_head_state") is .Some(v) && v.as_str() == .Some("not_applicable")
+            assert debate.get_view("test_receipt_matches_live_head") is .Some(v) && v.as_bool() == .Some(false)
+            let hits = hub.store.search_history_for_room(hub.room_id,"canonical",10)?
+            assert hits.len()==1 && hits[0].card_id=="dates" && hits[0].summary=="Retain canonical timezone for storage."
+            assert hits[0].revision_id is .None
+            assert hub.store.search_history_for_room(hub.room_id,"chatonlyneedle",10)?.is_empty()
+            let status = mcp_test_result_val(mcp_test_send_one(mut hub,mut s,mcp_test_modern_tool_call("6","room_status","{}"))?)?
+            assert std.json.encode(status).contains("Retain canonical timezone for storage.")
+            assert get_debate_decision(mut hub.store,"dates")? is .Some(d) && d.commit_oid==base
+        }
+    }
 }

@@ -250,3 +250,97 @@ test "worktree verifier exposes stale-receipt, duplicate-branch, and unaccepted-
         .try_explore(.{ name: "worktree-unaccepted-merge-mutant" })
     assert unaccepted.verdict is .Violated { witness: .Trace { .. }, .. }
 }
+
+// Small, independent finite model: the head never changes and the command switches exactly once.
+// The model uses numeric identities; the SUT invokes both real gates with SHA-256 fingerprints.
+@derive(Copy, Eq, Hash, Show)
+priv struct CmdGateState { full: bool = false, receipt: u8 = 0, accepted: bool = false, merged: bool = false }
+@derive(Copy, Eq, Hash, Show)
+priv enum CmdGateAction { PassTest, ChangeCmd, Accept, Merge, Done }
+@derive(Copy)
+priv struct CmdGateModel { stale_cmd_mutant: bool = false }
+
+priv fn cmd_gate_step(m: CmdGateModel, s: CmdGateState, a: CmdGateAction) -> Option<CmdGateState> {
+    let next = s
+    let expected: u8 = if s.full { 2 } else { 1 }
+    if s.merged { return if a == .Done { .Some(s) } else { .None } }
+    match a {
+        .PassTest => { if s.receipt == expected || s.accepted { return .None }; next.receipt = expected }
+        .ChangeCmd => { if s.full || s.accepted { return .None }; next.full = true }
+        .Accept | .Merge => {
+            if s.receipt == 0 || (!m.stale_cmd_mutant && s.receipt != expected) { return .None }
+            if a == .Accept { if s.accepted { return .None }; next.accepted = true }
+            else { if !s.accepted { return .None }; next.merged = true }
+        }
+        .Done => return .None,
+    }
+    .Some(next)
+}
+impl verify.Model<CmdGateState, CmdGateAction> for CmdGateModel {
+    fn init(_m: Self, mut out: Vec<CmdGateState>) { out.push(CmdGateState {}) }
+    fn actions(m: Self, s: CmdGateState, mut out: Vec<CmdGateAction>) {
+        for a in [CmdGateAction.PassTest, .ChangeCmd, .Accept, .Merge, .Done] {
+            if cmd_gate_step(m, s, a) is .Some(_) { out.push(a) }
+        }
+    }
+    fn step(m: Self, s: CmdGateState, a: CmdGateAction) -> Option<CmdGateState> { cmd_gate_step(m, s, a) }
+    fn check(_m: Self, s: CmdGateState, mut broken: Vec<verify.FailureId>) {
+        let expected: u8 = if s.full { 2 } else { 1 }
+        if (s.accepted || s.merged) && s.receipt != expected {
+            broken.push(verify.FailureId.invariant("WT-CMD-FRESH", .Custom("stale command receipt")))
+        }
+    }
+}
+impl verify.Named<CmdGateAction> for CmdGateModel {
+    fn action_name(_m: Self, a: CmdGateAction) -> str { "$a" }
+}
+impl verify.Temporal<CmdGateState, CmdGateAction, WtVerifyGoal, WtVerifyLaw> for CmdGateModel {
+    fn holds(_m: Self, _p: WtVerifyGoal, s: CmdGateState) -> bool { s.merged }
+    fn properties(_m: Self, mut props: Vec<verify.Property<WtVerifyGoal>>, mut _fair: Vec<verify.Fairness<WtVerifyLaw>>) {
+        props.push(.Eventually { pred: .Cleaned })
+    }
+}
+@derive(Copy)
+priv struct CmdGateSut { state: CmdGateState = CmdGateState {} }
+impl verify.Sut<CmdGateState, CmdGateAction> for CmdGateSut {
+    fn reset(mut sut: Self) { sut.state = CmdGateState {} }
+    fn apply(mut sut: Self, a: CmdGateAction) fails { verify.Refused } {
+        let s = sut.state
+        if s.merged { if a == .Done { return }; fail verify.Refused {} }
+        let expected = compute_test_cmd_hash(["blood", if s.full { "full" } else { "smoke" }])
+        let receipt: TestRunReceipt = if s.receipt == 0 { .Unverified }
+            else { .BoundPassed { commit_oid: "sha", test_cmd_hash: compute_test_cmd_hash(["blood", if s.receipt == 2 { "full" } else { "smoke" }]) } }
+        match a {
+            .PassTest => {
+                let value: u8 = if s.full { 2 } else { 1 }
+                if s.receipt == value || s.accepted { fail verify.Refused {} }
+                sut.state.receipt = value
+            }
+            .ChangeCmd => { if s.full || s.accepted { fail verify.Refused {} }; sut.state.full = true }
+            .Accept => {
+                if s.accepted || (try wt_policy_check_accept(.Open, true, "sha", .Some("sha"), receipt, expected)) is .Err(_) { fail verify.Refused {} }
+                sut.state.accepted = true
+            }
+            .Merge => {
+                let terminal: WorktreeTerminal = if s.accepted { .Accepted } else { .Open }
+                if (try wt_policy_check_merge(terminal, .Active, 0, true, "sha", .Some("sha"), receipt, expected)) is .Err(_) { fail verify.Refused {} }
+                sut.state.merged = true
+            }
+            .Done => fail verify.Refused {},
+        }
+    }
+    fn observe(sut: Self) -> CmdGateState { sut.state }
+}
+test "command-bound gates prove safety, progress and production conformance; stale_cmd_mutant has a trace" {
+    provide { std.sys.Host } {
+        let spec = verify.spec<CmdGateModel, CmdGateState, CmdGateAction>(CmdGateModel {})
+        let explored = spec.try_explore(.{ name: "cmd-gate-safety", deadlock: true })
+        assert explored.verdict is .Proved { .. }
+        assert spec.try_liveness(explored.space, .{ name: "cmd-gate-liveness" }) is .Proved { .. }
+        let sut = CmdGateSut {}
+        assert spec.try_conform(explored.space, mut sut, .{ name: "cmd-gate-sut" }) is .Proved { .. }
+        let mutant = verify.spec<CmdGateModel, CmdGateState, CmdGateAction>(CmdGateModel { stale_cmd_mutant: true })
+            .try_explore(.{ name: "stale_cmd_mutant" })
+        assert mutant.verdict is .Violated { witness: .Trace { .. }, .. }
+    }
+}

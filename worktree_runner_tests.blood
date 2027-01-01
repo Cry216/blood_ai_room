@@ -98,17 +98,17 @@ test "real git worktree stays isolated and refuses dirty main merge" {
         assert inspect_worktree_status(handle.path, .None)?.dirty_count == 0
         assert try { run_card_test_cmd(handle.path, ["git", "--version"], status.head_commit_oid, 1, .None)? } is .Err(.InvalidTestArgv)
         std.sys.write_text(main_file, "dirty main\n")?
-        assert try { merge_card_worktree(repo, handle.branch, .None)? } is .Err(.DirtyMainRepo)
+        assert try { merge_card_worktree(repo, handle.branch, "main", .None)? } is .Err(.DirtyMainRepo)
         std.sys.write_text(main_file, "initial\n")?
         let _ref = worktree_git(["-C", repo.clone(), "branch", "MERGE_HEAD", "HEAD"], .None)?
-        let merged = merge_card_worktree(repo, handle.branch, .None)?
+        let merged = merge_card_worktree(repo, handle.branch, "main", .None)?
         assert merged == status.head_commit_oid || merged.len() == 40
         let _other = worktree_git(["-C", repo.clone(), "checkout", "-b", "other"], .None)?
         let _empty = worktree_git(["-C", repo.clone(), "commit", "--allow-empty", "-m", "other"], .None)?
         let _main = worktree_git(["-C", repo.clone(), "checkout", "main"], .None)?
         let _pending = worktree_git(["-C", repo.clone(), "merge", "--no-ff", "--no-commit", "other"], .None)?
         assert worktree_git(["-C", repo.clone(), "status", "--porcelain"], .None)?.is_empty()
-        assert try { merge_card_worktree(repo, handle.branch, .None)? } is .Err(.DirtyMainRepo)
+        assert try { merge_card_worktree(repo, handle.branch, "main", .None)? } is .Err(.DirtyMainRepo)
         let _still_pending = worktree_git(["-C", repo.clone(), "rev-parse", "--verify", "MERGE_HEAD"], .None)?
         let _abort = worktree_git(["-C", repo.clone(), "merge", "--abort"], .None)?
         assert try { remove_card_worktree(repo, repo, handle.branch, true, .None)? } is .Err(.InvalidBranch)
@@ -156,7 +156,7 @@ test "merge_card_worktree refuses detached HEAD and remove_card_worktree recover
 
         // Detached HEAD on main repo MUST refuse merge with InvalidBranch without mutating main
         let _det = worktree_git(["-C", repo.clone(), "checkout", "--detach", "HEAD"], .None)?
-        assert try { merge_card_worktree(repo, handle.branch, .None)? } is .Err(.InvalidBranch)
+        assert try { merge_card_worktree(repo, handle.branch, "main", .None)? } is .Err(.InvalidBranch)
         let _reatt = worktree_git(["-C", repo.clone(), "checkout", "main"], .None)?
 
         // Delete worktree directory externally on disk -> remove_card_worktree prunes metadata & deletes branch cleanly!
@@ -176,5 +176,33 @@ test "merge_card_worktree refuses detached HEAD and remove_card_worktree recover
         })?
         assert std.sys.Fs.exists(recreated.path)?
         remove_card_worktree(repo, recreated.path, recreated.branch, true, .None)?
+    }
+}
+
+test "command fingerprint is byte precise including empty arguments, and display never leaks arguments" {
+    let no_args: [str; 0] = []
+    assert compute_test_cmd_hash(no_args) == ""
+    assert compute_test_cmd_hash(["git", "--version"]) == "a9f314ead4b9eda1ace3586624a7cd8a2be4b0ff61025050cb3613c61f8dae84"
+    assert compute_test_cmd_hash(["abc", "d"]) != compute_test_cmd_hash(["ab", "cd"])
+    assert compute_test_cmd_hash(["a", ""]) != compute_test_cmd_hash(["a"])
+    assert compute_test_cmd_hash(["a", "x\u{0}y"]) == ""
+    assert test_cmd_display(["/home/user/private-tool","secret=example"]) == "custom (1 args)"
+    assert test_cmd_display(["git", "secret=example"]) == "git (1 args)"
+}
+
+test "strict accept and merge require the exact commit and a nonempty matching fingerprint" {
+    let smoke = compute_test_cmd_hash(["blood", "test", "-k", "smoke"])
+    let full = compute_test_cmd_hash(["blood", "test"])
+    let good: TestRunReceipt = .BoundPassed { commit_oid: "sha", test_cmd_hash: full.clone() }
+    wt_policy_check_accept(.Open, true, "sha", .Some("sha"), good, full)?
+    wt_policy_check_merge(.Accepted, .Active, 0, true, "sha", .Some("sha"), good, full)?
+    let bad: Vec<TestRunReceipt> = [.Unverified, .Passed { commit_oid: "sha" },
+        .BoundPassed { commit_oid: "sha", test_cmd_hash: "" },
+        .BoundPassed { commit_oid: "old", test_cmd_hash: full.clone() },
+        .BoundPassed { commit_oid: "sha", test_cmd_hash: smoke.clone() },
+        .Failed { commit_oid: "sha" }]
+    for receipt in bad {
+        assert (try wt_policy_check_accept(.Open, true, "sha", .Some("sha"), receipt, full)) is .Err(.MissingPassingTest)
+        assert (try wt_policy_check_merge(.Accepted, .Active, 0, true, "sha", .Some("sha"), receipt, full)) is .Err(.MissingPassingTest)
     }
 }

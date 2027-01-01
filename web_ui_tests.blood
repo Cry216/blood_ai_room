@@ -44,9 +44,20 @@ test "Web UI shell is offline and no data or secret leaks before authorization" 
             assert html.contains("resubmit an updated revision via solve_submit to recover")
             assert html.contains("function renderView(force=false){if(!S.data)return;")
             assert html.contains("function autoRunModal(c)") && html.contains("solve_auto_run") && html.contains("Auto-Generate Plans")
-            assert html.contains("if(!run.isConnected)return") && html.contains("'blind_planning','approved'].includes(c.status)")
+            assert html.contains("if(!run.isConnected)return") && html.contains("'submitted','in_review'].includes(c.status)")
+            assert html.contains("if(webHuman()&&hasActiveWt") && html.contains("if(webHuman()&&hasUncleanedWt")
+            assert html.contains("not an OS sandbox") && html.contains("async_run:true") && !html.contains("36000000")
+            assert html.contains("historical subtotal; coverage unknown")
+            assert html.contains("reportedUsageLabel(d.ledger.total_tokens_used,d.ledger.tokens_reported_calls,d.ledger.calls_used)")
+            assert html.contains("reportedUsageLabel(d.ledger.cost_micro_usd_used,d.ledger.cost_reported_calls,d.ledger.calls_used")
+            assert !html.contains("Not reported separately (known") && !html.contains("Unknown (known ")
+            assert html.contains("auto-modal-progress")
             assert html.contains("auto-badge") && html.contains("Per-agent auth")
-            assert html.contains("function wipeWorkspace()") && html.contains("['board','view','feed','budget','leases','dialog']") && html.contains("const seq=++codeSeq,mode=S.codeMode,isDiff=mode!=='file'")
+            assert html.contains("Auto configured: ") && html.contains("Worker CLI not found: ")
+            assert html.contains("c.mode!=='exact_solo'&&S.data?.auto_reviewer_missing")
+            assert html.contains("j.next_action||j.result?.next_action")
+            assert html.contains("c.plan_a_submitted===true&&c.plan_b_submitted===false")
+            assert html.contains("function wipeWorkspace()") && html.contains("['board','view','feed','budget','leases','dialog']") && html.contains("codePending!==job")
             assert html.contains("const diffCls=isDiff?")
             let evil_host = http.Call.execute(http.ClientRequest.get("http://evil.com/"))?
             assert evil_host.status == 403
@@ -254,10 +265,10 @@ test "Web UI uses neutral participants, 5 clean MCP config tabs without clients,
             assert html.contains("Claude Code") && html.contains("Cursor / HTTP")
             assert html.contains("Codex (TOML)") && html.contains("Stdio Proxy") && html.contains("CLI (--call)")
             assert !html.contains("\"clients\"") && !html.contains("'clients'")
-            assert html.contains("const srv=auth?{url:ep,headers:{Authorization:'Bearer <AI_ROOM_TOKEN>'}}:{url:ep}")
-            assert html.contains("if(auth)srv.env={AI_ROOM_TOKEN:'<AI_ROOM_TOKEN>'}")
-            assert html.contains("bearer_token_env_var = \"AI_ROOM_TOKEN\"")
-            assert html.contains("claude mcp add --transport http blood-ai-room ")
+            assert html.contains("buildConfigSnippet(tab,shell)") && html.contains("Windows PowerShell")
+            assert html.contains("c.claude_code_powershell") && html.contains("cli.powershell_status")
+            assert html.contains("JSON.stringify(c.stdio_proxy") && html.contains("Replace <ABSOLUTE_BINARY_PATH>")
+            assert html.contains("uncomment to post one message") && !html.contains("Ready-to-paste")
 
             // Debate controls + stale debate guard + 4-mode hint
             assert html.contains("Debate Round") && html.contains("Synthesize Debate")
@@ -278,6 +289,16 @@ test "Web UI uses neutral participants, 5 clean MCP config tabs without clients,
             let ov_val = std.json.Value.parse(ov_txt)?
             assert ov_val.get_view("auth_enabled") is .Some(ae) && ae.as_bool() == .Some(false)
             assert ov_txt.contains("\"debate_rounds\":1")
+            assert ov_txt.contains("\"target_branch\":\"main\"")
+            let rd2 = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("3", "solve_debate", r#"{"card_id":"deb-ui","speaker":"reviewer","position":"Prefer the smaller change"}"#), "")?)?
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(rd2.bytes())?)?)
+            let done = http.Call.execute(web_test_post("http://127.0.0.1:8300/mcp", mcp_test_modern_tool_call("4", "solve_synthesize", r#"{"card_id":"deb-ui","moderator":"moderator","accept":false,"summary":"Defer the larger change"}"#), "")?)?
+            assert !mcp_test_is_tool_error(mcp_test_result_val(jsonrpc.parse_response_bytes(done.bytes())?)?)
+            let closed = http.Call.execute(http.ClientRequest.get("http://127.0.0.1:8300/api/overview"))?
+            let parsed = std.json.decode<WebOverview>(closed.text()?)?
+            assert parsed.cards.len() == 1 && parsed.cards[0].debate_decision is .Some(dec)
+                && dec.moderator == "moderator" && dec.summary == "Defer the larger change"
+                && !dec.accepted && dec.commit_oid == parsed.repo.commit_oid
         }
     }
 }
@@ -378,12 +399,52 @@ test "Web UI v1.0.0 Wave 1: 3-mode Working Tree diff, post-approval View Plans m
             // 3-mode Code & Diff (File / Commit Diff / Working Tree) + worktree-aware args + race guard
             assert html.contains("codeMode:'file'")
             assert html.contains("button('Working Tree'")
-            assert html.contains("call('evidence_working_diff',wdArgs)")
+            assert html.contains("tool='evidence_working_diff'") && html.contains("args={staged:true,unstaged:true};if(active)args.card_id=c.id")
             assert html.contains("# Worktree: ")
             assert html.contains("'# ['+f.section+'] '+f.path")
-            assert html.contains("Working tree is clean.")
+            assert html.contains("No tracked changes.")
+            assert html.contains("res.eol_policy_notice") && html.contains("[raw EOL]")
+            assert html.contains("eolCount?'':'No tracked changes.'")
             assert html.contains("Working tree diff truncated")
-            assert html.contains("if(seq!==codeSeq||!$('code-output')||output!==$('code-output'))return;")
+            assert html.contains("codePending!==job||document.hidden||output!==$('code-output')") && html.contains("if(background&&samePaint&&src.fixed)return")
+            assert html.contains("codePending?.output===output&&codePending.key===src.key") && html.contains("call(src.tool,src.args,controller.signal)")
+            assert html.contains("output.scrollTop=top;output.scrollLeft=left")
+            // Preserve the existing historical decision surface independently of live code refresh.
+            assert html.contains("Historical debate outcome, not a code patch.")
+            assert html.contains("detail(plans,'Snapshot commit',decision.commit_oid||'Not recorded')")
+            assert html.contains("Decision details and snapshot were not recorded for this historical debate.")
+            assert html.contains("if(document.hidden){cancelCode();resetSelectedHead()}else")
+            assert html.contains("call('worktree_status',args,job.store.signal)")
+            assert html.contains("if(headPending?.key===key){") && html.contains("if(!forceFull)return null;")
+            assert html.contains("clearTimeout(job.timer)")
+            assert html.contains("headRetry={key,until:Date.now()+1500}")
+            assert html.contains("head_only:true")
+            assert html.contains("st.dirty_verified===false&&st.dirty_count===null")
+            assert html.contains("Date.now()-lastFullAttempt.at>=15000")
+            assert html.contains("verifyActionHead(c,true)")
+            assert html.contains("value.key,state:'unavailable',oid:'',dirty:null,fullAt:0,context:''})},7500)")
+            assert html.contains("headPending!==job||selectedHeadKey()!==key||document.hidden")
+            assert html.contains("Current worktree HEAD")
+            assert html.contains("Accepted revision and current worktree HEAD differ")
+            assert html.contains("Summary outdated — reopen")
+
+            // Interrupted cards expose recorded metadata and offline guidance, never mutation controls.
+            assert html.contains("if(S.data.interrupted_auto_cards?.includes(c.id)){renderInterruptedCard(view,hero,c);return}")
+            assert html.contains("Recorded worktree (read-only)")
+            // Board retains ordinary status and adds a separate fence-only marker.
+            assert html.contains("JSON.stringify([S.data.active_auto_cards,S.data.interrupted_auto_cards,autoSetupKey()])")
+            assert html.contains("if(S.data.interrupted_auto_cards?.includes(c.id)){const interrupted=E('span','status','Interrupted')")
+            assert html.contains("interrupted.dataset.status='interrupted'")
+            assert html.contains("E('span','card-id',c.id),pill(c.status)")
+            assert html.contains("detail(recovery,'Branch',wt.branch||'Not recorded')")
+            assert html.contains("detail(recovery,'Path',wt.worktree_path||'Not recorded')")
+            assert html.contains("No worktree location was recorded for this card.")
+            assert html.contains("Worktree existence and process state are not verified by this panel.")
+            assert html.contains("docs/operations.md#interruptions-cancellation-and-operator-recovery")
+
+            assert html.contains("if(!terminal&&c.mode!=='debate'&&!S.data.auto_enabled&&webHuman())")
+            assert html.contains("Auto-solve is not configured.")
+            assert html.contains("README.md#auto-solve: start with --auto-worker, --auto-reviewer for normal/blind, and --test-cmd last.")
 
             // Worktree & Verification surface controls, test output modal, and stale receipt warning
             for needle in [
@@ -397,17 +458,22 @@ test "Web UI v1.0.0 Wave 1: 3-mode Working Tree diff, post-approval View Plans m
                 "View Output",
                 "function testOutputModal(c)",
                 "No verified test run yet — click Run Tests",
+                "No historical test receipt recorded.",
+                "historical?'Historical receipt uses another or legacy test profile; it is not current verification.':'This receipt belongs to another or legacy test profile — run current tests again.'",
+                "historical?' — historical evidence only.':' — run tests again.'",
                 "worktree_create",
                 "worktree_test",
                 "worktree_merge",
                 "worktree_cleanup",
                 "r.commit_oid!==c.latest_revision.commit_oid",
+                "r.test_cmd_hash!==S.data.test_cmd_hash",
+                "function overlappingAttempt(c)",
                 "c.worktree.status==='merged'",
                 "if(!terminal&&!hasUncleanedWt)",
-                "if(hasActiveWt&&c.status==='accepted')",
-                "if(hasUncleanedWt)",
-                "c.worktree.branch)||c?.latest_revision?.commit_oid||'HEAD'",
-                "call('evidence_read',rdArgs)",
+                "if(webHuman()&&hasActiveWt&&c.status==='accepted'&&revisionMatches&&cleanLive&&(!S.data.test_cmd_enabled",
+                "if(webHuman()&&hasUncleanedWt)",
+                "const tip=branch||c?.latest_revision?.commit_oid||head",
+                "tool='evidence_read'",
                 "(worktree)",
             ] {
                 assert html.contains(needle)
@@ -430,7 +496,7 @@ test "Web UI v1.0.0 Wave 1: 3-mode Working Tree diff, post-approval View Plans m
             assert ov.status == 200
             let val = std.json.Value.parse(ov.text()?)?
             assert val.get_view("test_cmd_enabled") is .Some(e) && e.as_bool() == .Some(true)
-            assert val.get_view("test_cmd_display") is .Some(d) && d.as_str() == .Some("blood test --show-output")
+            assert val.get_view("test_cmd_display") is .Some(d) && d.as_str() == .Some("blood (2 args)")
 
             // End-to-end /mcp call to evidence_working_diff works from Web UI transport
             std.sys.write_text(std.path.join(fx.repo_dir, "src/untouched.txt"), "module untouched\nconst STABLE_SENTINEL = 88\n")?
@@ -555,7 +621,7 @@ test "Web UI v1.0.0 Wave 1: Review Card modal, PR Summary modal, a11y wiring, ze
                 "postOk=Boolean(await action('room_post',postArgs))",
                 "if(reworkBtn.isConnected){if(postOk)notice(",
                 // PR Summary modal
-                "button('PR Summary',()=>prSummaryModal(c),'btn')",
+                "button(c.mode==='debate'?'Debate handoff':'PR Summary',()=>prSummaryModal(c),'btn')",
                 "function prSummaryModal(c)",
                 "PR / Handoff Summary",
                 "call('solve_handoff_summary',{card_id:c.id})",
@@ -563,7 +629,10 @@ test "Web UI v1.0.0 Wave 1: Review Card modal, PR Summary modal, a11y wiring, ze
                 "Scope: PASS",
                 "Scope: WARN",
                 "test_receipt_matches_head",
-                "Tests: STALE",
+                "test_receipt_matches_live_head",
+                "Tests: Historical PASS",
+                "test_receipt_matches_cmd!==true",
+                "Tests: Retest required",
             ] {
                 assert html.contains(needle)
             }

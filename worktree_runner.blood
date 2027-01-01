@@ -5,6 +5,8 @@ priv enum WorktreeError {
     InvalidCardId
     InvalidRevision
     InvalidBranch
+    TargetBranchUnavailable
+    TargetBranchMismatch { expected: str, actual: str }
     InvalidTestArgv
     AlreadyExists
     DirtyMainRepo
@@ -38,6 +40,8 @@ priv struct TestRunResult {
     stderr_tail: str
     output_hash: str
     commit_oid: str
+    test_cmd_hash: str = ""
+    test_cmd_display: str = ""
 }
 
 priv fn validate_worktree_card_id(card_id: str) -> str fails { WorktreeError } {
@@ -70,6 +74,40 @@ priv fn validate_test_argv(argv: [str]) fails { WorktreeError } {
         if arg.len() > 4096 { fail WorktreeError.InvalidTestArgv }
         for i in 0..arg.len() { if arg.byte(i) == 0u8 { fail WorktreeError.InvalidTestArgv } }
     }
+}
+
+// Each argument (including the final one) has a NUL terminator. OS argv cannot contain NUL.
+priv fn compute_test_cmd_hash(argv: [str]) -> str {
+    if argv.is_empty() { return "" }
+    let bytes = std.bytes.Bytes.new()
+    for arg in argv {
+        if has_nul_byte(arg) { return "" }
+        let raw: [u8] = arg
+        bytes.push_bytes(raw)
+        bytes.push_byte(0u8)
+    }
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}
+
+priv fn valid_test_cmd_hash(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+// Command arguments may contain credentials or user data. Only identify known tools.
+priv fn test_cmd_display(argv: [str]) -> str {
+    if argv.is_empty() { return "" }
+    let parts = argv[0].replace("\\", "/").split("/")
+    let name = std.text.ascii_lower_str(parts[parts.len() - 1])
+    let safe = match name {
+        "blood" | "git" | "cargo" | "go" | "python" | "python3" | "node" | "npm" | "pytest" => name,
+        _ => "custom",
+    }
+    "${safe} (${argv.len() - 1} args)"
 }
 
 priv fn worktree_validate_rev(rev: str) fails { WorktreeError } {
@@ -184,11 +222,22 @@ priv fn inspect_worktree_status(worktree_path: str, env: Option<Vec<str>>) -> Wo
     WorktreeStatus { branch, head_commit_oid: head, dirty_count: count }
 }
 
-priv fn merge_card_worktree(repo_path: str, branch: str, env: Option<Vec<str>>) -> str
+// Compare the exact symbolic branch (not a display fallback) immediately
+// before merging. Never switch the user's checkout or infer a legacy target.
+priv fn verify_merge_target(repo_path: str, target_branch: str, env: Option<Vec<str>>)
+    needs { std.sys.Process } fails { WorktreeError } {
+    if target_branch.is_empty() { fail WorktreeError.TargetBranchUnavailable }
+    let sym = worktree_run("git", ["-C", repo_path.clone(), "symbolic-ref", "--quiet", "HEAD"], "", env)?
+    if !(sym.status is .Code { code: 0 }) || sym.truncated { fail WorktreeError.InvalidBranch }
+    let actual = std.text.from_utf8_lossy(sym.stdout.view_of()).trim().clone()
+    if actual != "refs/heads/$target_branch" {
+        fail WorktreeError.TargetBranchMismatch { expected: target_branch.clone(), actual: actual.clone() }
+    }
+}
+priv fn merge_card_worktree(repo_path: str, branch: str, target_branch: str, env: Option<Vec<str>>) -> str
     needs { std.sys.Process } fails { WorktreeError } {
     worktree_validate_branch(branch)?
-    let sym = worktree_run("git", ["-C", repo_path.clone(), "symbolic-ref", "--quiet", "HEAD"], "", env)?
-    if !(sym.status is .Code { code: 0 }) { fail WorktreeError.InvalidBranch }
+    verify_merge_target(repo_path, target_branch, env)?
     let state_heads: [str; 4] = ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
     for state_head in state_heads {
         let state_path = worktree_git(["-C", repo_path.clone(), "rev-parse", "--path-format=absolute", "--git-path", state_head.clone()], env)?
@@ -202,6 +251,7 @@ priv fn merge_card_worktree(repo_path: str, branch: str, env: Option<Vec<str>>) 
     if st_out.truncated || !std.text.from_utf8_lossy(st_out.stdout.view_of()).trim().is_empty() {
         fail WorktreeError.DirtyMainRepo
     }
+    verify_merge_target(repo_path, target_branch, env)?
     let _merged = try {
         worktree_git(["-C", repo_path.clone(), "merge", "--no-ff", "--no-edit", "-q", "--no-stat", branch.clone()], env)?
     } catch { e => {
@@ -211,7 +261,7 @@ priv fn merge_card_worktree(repo_path: str, branch: str, env: Option<Vec<str>>) 
         }
         fail WorktreeError.CommandFailed { detail: "$e$abort_note" }
     } }
-    worktree_git(["-C", repo_path.clone(), "rev-parse", "HEAD"], env)?
+    worktree_git(["-C", repo_path.clone(), "rev-parse", "--verify", "refs/heads/$target_branch"], env)?
 }
 
 priv fn remove_card_worktree(repo_path: str, worktree_path: str, branch: str, delete_branch: bool, env: Option<Vec<str>>)
@@ -296,6 +346,7 @@ priv fn run_card_test_cmd(worktree_path: str, argv: [str], head_commit_oid: str,
         stdout_tail: worktree_safe_tail(out.stdout.view_of()),
         stderr_tail: worktree_safe_tail(out.stderr.view_of()),
         output_hash: hash, commit_oid: head_commit_oid.clone(),
+        test_cmd_hash: compute_test_cmd_hash(argv), test_cmd_display: test_cmd_display(argv),
     }
 }
 
@@ -304,7 +355,7 @@ priv enum WorktreeMountState { Unmounted, Active, Merged, Cleaned }
 @derive(Copy, Eq, Hash, Show)
 priv enum WorktreeTerminal { Open, Accepted, Rejected, Cancelled }
 @derive(Eq, Show)
-priv enum TestRunReceipt { Unverified, Passed { commit_oid: str }, Failed { commit_oid: str } }
+priv enum TestRunReceipt { Unverified, Passed { commit_oid: str }, BoundPassed { commit_oid: str, test_cmd_hash: str }, Failed { commit_oid: str } }
 @derive(Copy, Eq, Hash, Show)
 priv enum WorktreePolicyRejection {
     TerminalCard
@@ -355,18 +406,29 @@ priv fn wt_policy_check_test(
     if expected_head.is_empty() || expected_head != actual_head { fail .CommitMismatch }
 }
 
+priv fn wt_receipt_matches(receipt: TestRunReceipt, head_oid: str, expected_cmd_hash: str) -> bool {
+    match receipt {
+        .Passed { commit_oid } => expected_cmd_hash.is_empty() && commit_oid == head_oid,
+        .BoundPassed { commit_oid, test_cmd_hash } => commit_oid == head_oid
+            && valid_test_cmd_hash(test_cmd_hash)
+            && (expected_cmd_hash.is_empty() || test_cmd_hash == expected_cmd_hash),
+        _ => false,
+    }
+}
+
 priv fn wt_policy_check_accept(
     terminal: WorktreeTerminal,
     test_cmd_enabled: bool,
     head_oid: str,
     submitted_oid: Option<str>,
     receipt: TestRunReceipt,
+    expected_cmd_hash: str = "",
 ) fails { WorktreePolicyRejection } {
     if terminal != .Open { fail .TerminalCard }
     if head_oid.is_empty() { fail .InvalidTransition }
     if submitted_oid is .Some(sub) && sub != head_oid { fail .CommitMismatch }
     if test_cmd_enabled {
-        if !(receipt is .Passed { commit_oid } && commit_oid == head_oid) {
+        if !wt_receipt_matches(receipt, head_oid, expected_cmd_hash) {
             fail .MissingPassingTest
         }
     }
@@ -380,6 +442,7 @@ priv fn wt_policy_check_merge(
     head_oid: str,
     submitted_oid: Option<str>,
     receipt: TestRunReceipt,
+    expected_cmd_hash: str = "",
 ) fails { WorktreePolicyRejection } {
     if terminal != .Accepted { fail .NotAccepted }
     if mount != .Active { fail .NotActive }
@@ -387,7 +450,7 @@ priv fn wt_policy_check_merge(
     let .Some(sub) = submitted_oid else { fail .CommitMismatch }
     if head_oid.is_empty() || head_oid != sub { fail .CommitMismatch }
     if test_cmd_enabled {
-        if !(receipt is .Passed { commit_oid } && commit_oid == head_oid) {
+        if !wt_receipt_matches(receipt, head_oid, expected_cmd_hash) {
             fail .MissingPassingTest
         }
     }

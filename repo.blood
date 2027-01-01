@@ -30,10 +30,24 @@ pub struct RepoSnapshot {
     pub name: str
     pub root: str
     pub branch: str
+    pub target_branch: str = ""
     pub commit_oid: str
     pub short_commit: str
     pub commit_summary: str
     pub tracked_files: Vec<str>
+}
+
+/// Positive identity for an existing stored root. Never authorize via a
+/// case-folded prefix, a matching commit, or a common .git directory.
+priv fn same_room_directory(stored: str, candidate: str) -> bool needs { std.sys.Fs } {
+    if !std.path.is_abs_in(std.path.host_flavor(), stored) || !std.path.is_abs_in(std.path.host_flavor(), candidate) { return false }
+    let .Ok(a) = (try std.path.resolve(stored)) else { return false }
+    let .Ok(b) = (try std.path.resolve(candidate)) else { return false }
+    let .Ok(sa) = (try std.sys.Fs.stat(a)) else { return false }
+    let .Ok(sb) = (try std.sys.Fs.stat(b)) else { return false }
+    if !(sa.kind is .Dir) || !(sb.kind is .Dir) { return false }
+    if sa.file_id() is .Some(id) && sb.file_id() is .Some(other) { return id == other }
+    a == b
 }
 
 /// Extracts the repository directory name from `root`, supporting both `/` and `\` separators.
@@ -78,12 +92,7 @@ priv fn strip_trailing_cr(s: str) -> str {
 }
 
 priv fn contains_nul_byte(raw: [u8]) -> bool {
-    for b in raw {
-        if b == 0u8 {
-            return true
-        }
-    }
-    false
+    std.bytes.find_byte(raw, 0, raw.len(), 0u8) < raw.len()
 }
 
 /// Validates raw blob bytes as non-binary UTF-8 and splits them into 1-based numbered lines.
@@ -135,6 +144,52 @@ priv fn walk_tree_files(
     }
 }
 
+/// Native room state is keyed by the real worktree name AND root. Git discovery
+/// resolves links, but may keep the caller's case or Unicode spelling. Use the
+/// kernel's directory spelling; lowercasing would merge distinct worktrees on
+/// case-sensitive APFS or NTFS. Virtual Fs layers never open host handles.
+priv fn room_root_spelling(root: str) -> str needs { std.sys.Fs } fails { RepoError } {
+    // git.index.resolve already uses F_GETPATH on macOS.
+    if !std.os.windows() || root.is_empty() || !std.sys.allows_native_watch() {
+        return root.clone()
+    }
+    let .Some(dir) = std.sys.pal_watch_win_open_dir(root) else {
+        fail RepoError.IoFailure { detail: "cannot open the repository directory '$root' to identify its room; check directory permissions" }
+    }
+    let units = std.sys.pal_watch_win_final_path(dir)
+    std.sys.pal_watch_win_close_dir(move dir)
+    let .Some(units) = units else {
+        fail RepoError.IoFailure { detail: "Windows could not identify the repository path '$root'; check access to the parent directories or use a local checkout" }
+    }
+    let actual = try {
+        std.utf16.utf16_to_utf8_strict(units.view_of())?
+    } catch {
+        std.Malformed { .. } => fail RepoError.IoFailure { detail: "repository path is not valid Unicode" }
+    }
+    // Retain the historical ordinary DOS/UNC spelling only when that spelling
+    // can still name *this directory*. Never reinterpret special device paths
+    // or trailing-dot/space names as some other repository.
+    let ordinary = windows_dos_spelling(actual)
+    if ordinary == actual { return actual }
+    let actual_stat = try std.sys.Fs.stat(actual)
+    let plain_stat = try std.sys.Fs.stat(ordinary)
+    if actual_stat is .Ok(a) && plain_stat is .Ok(b) {
+        if a.file_id() is .Some(id) && b.file_id() == .Some(id) {
+            return ordinary
+        }
+    }
+    actual
+}
+
+priv fn windows_dos_spelling(path: str) -> str {
+    let prefix = std.path.parse_win_prefix(path)
+    match prefix.kind {
+        .VerbatimDrive => path[4..path.len()].clone()
+        .VerbatimUnc => "\\\\${path[8..path.len()]}"
+        _ => path.clone()
+    }
+}
+
 /// Opens a local repository, resolves HEAD commit & tree, and lists HEAD-committed files atomically.
 pub fn open_repo_bundle(
     repo_path: str,
@@ -163,6 +218,7 @@ pub fn open_repo_bundle(
         std.sys.IoError { path, kind } => fail RepoError.IoFailure { detail: "$path: $kind" }
         e => fail map_git_error(e, "")
     }
+    let target_branch = branch_opt.clone() ?? ""
     let branch = branch_opt ?? "detached"
 
     let store = try {
@@ -183,10 +239,11 @@ pub fn open_repo_bundle(
     walk_tree_files(mut store, commit.tree, "", 0, mut tracked_files)?
     tracked_files.sort()
 
+    let stable_root = room_root_spelling(repo.root)?
     let snap = RepoSnapshot {
-        name: repo_name_from_root(repo.root),
-        root: repo.root,
-        branch,
+        name: repo_name_from_root(stable_root),
+        root: move stable_root,
+        branch, target_branch,
         commit_oid: head_oid.to_hex(),
         short_commit: head_oid.short_hex(8),
         commit_summary: commit.summary,
@@ -195,13 +252,12 @@ pub fn open_repo_bundle(
     (snap, store, commit.tree)
 }
 
-/// Reads one blob from an already-opened store pinned to a specific commit tree OID (zero TOCTOU).
-pub fn read_file_from_tree(
+/// Returns the exact blob OID and validated text from a pinned tree, without copying its backing buffer.
+pub fn read_text_from_tree(
     mut store: git.object.Store,
-    commit_oid: str,
     tree_oid: git.Oid,
     rel_path: str,
-) -> RepoFile needs { std.sys.Fs } fails { RepoError } {
+) -> (git.Oid, str) needs { std.sys.Fs } fails { RepoError } {
     if rel_path.is_empty() {
         fail RepoError.PathNotFound { path: rel_path.clone() }
     }
@@ -224,12 +280,31 @@ pub fn read_file_from_tree(
         e => fail map_git_error(e, rel_path)
     }
 
-    let lines = decode_utf8_lines(raw.view_of(), rel_path)?
+    if contains_nul_byte(raw.view_of()) {
+        fail RepoError.BinaryOrInvalidUtf8 { path: rel_path.clone() }
+    }
+    let bytes = std.bytes.Bytes.from_vec(move raw)
+    let text = try {
+        std.bytes.Bytes.into_str(move bytes)?
+    } catch {
+        std.Malformed { .. } => fail RepoError.BinaryOrInvalidUtf8 { path: rel_path.clone() }
+    }
+    (entry.oid, text)
+}
+
+/// Reads one numbered file from a store pinned to a specific commit tree.
+pub fn read_file_from_tree(
+    mut store: git.object.Store,
+    commit_oid: str,
+    tree_oid: git.Oid,
+    rel_path: str,
+) -> RepoFile needs { std.sys.Fs } fails { RepoError } {
+    let (blob_oid, text) = read_text_from_tree(mut store, tree_oid, rel_path)?
     RepoFile {
         path: rel_path.clone(),
         commit_oid: commit_oid.clone(),
-        blob_oid: entry.oid.to_hex(),
-        lines,
+        blob_oid: blob_oid.to_hex(),
+        lines: number_lines(text),
     }
 }
 
@@ -262,8 +337,8 @@ pub fn format_numbered_file(file: RepoFile) -> str {
     out.to_str() ?? ""
 }
 
-/// Formats a canonical verifiable citation anchor `<path>:<start>-<end>@<short_oid>`.
-pub fn format_citation_ref(commit_oid: str, path: str, start_line: u64, end_line: u64) -> str {
+/// Internal formatter for citation anchor contract tests.
+priv fn format_citation_ref(commit_oid: str, path: str, start_line: u64, end_line: u64) -> str {
     let short_len = if commit_oid.len() > 8 { 8 } else { commit_oid.len() }
     let short = commit_oid[0..short_len].clone()
     "$path:$start_line-$end_line@$short"

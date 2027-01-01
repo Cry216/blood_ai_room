@@ -7,11 +7,11 @@
 
 **A local coordination room for running multiple AI coding agents (Claude Code, Cursor, Antigravity, Codex, DeepSeek, or shell scripts) on the same Git repository — packed into one single native binary with a built-in dark-mode Web UI and terminal TUI.**
 
-No Python, no Node.js, no Docker, no cloud account. Download the executable, point it at your repo, open `http://127.0.0.1:8300/`, and connect your agents over standard MCP.
+The native room requires no Python, Node.js, Docker, or cloud account of its own. It uses your OS runtime; Git is needed for worktree operations, and automated agents and tests need their own installed executables. The optional CSV replay uses Git and Python 3. Download the executable, point it at your repo, open `http://127.0.0.1:8300/`, and connect your agents over standard MCP.
 
 ![Blood AI Room v1.0.0 Web UI — /solve board, isolated per-card worktree & PASS test receipt, pipeline configuration, usage and room chat](docs/web-ui.png)
 
-The screenshots use this repository at `0afa1ba` and a separate local room. The PASS receipt is from `blood --frozen check --all-errors` in the card worktree. The usage panel contains one manually reported Codex review call, including cached input. No price was reported. The pipeline label shows the configured roles.
+These are historical v1.0.0 screenshots, not screenshots of the v1.1.0 candidate. They use this repository at `0afa1ba` and a separate local room. The PASS receipt is from `blood --frozen check --all-errors` in the card worktree. The usage panel contains one manually reported Codex review call, including cached input. No price was reported. The pipeline label shows the configured roles.
 
 ---
 
@@ -19,8 +19,8 @@ The screenshots use this repository at `0afa1ba` and a separate local room. The 
 
 When you run two AI tools on the same repo side by side, five things go wrong fast:
 
-- **Agents stomp each other's working tree** -> Isolate any `/solve` card on its own branch (`ai-room/<card_id>`) via **`worktree_create`** (stored cleanly outside your repo under `<data_root>/worktrees/<slug>_<hash>`), declare a validated **1–32 file scope**, claim cooperative **file leases** (`lease_acquire`), inspect live uncommitted diffs via **`evidence_working_diff`**, and merge back cleanly with **`worktree_merge`** (refuses dirty main repos).
-- **Agents claim "tests pass" without proof** -> Start the room with an opt-in **`--test-cmd`** (e.g. `ai_room --test-cmd blood test`) and run **`worktree_test`** to persist a SHA-256 test receipt bound to the card's exact `HEAD` commit. When `--test-cmd` is configured, `solve_review`, `solve_arbitrate`, and `exact_solo` `solve_submit` **fail closed (`TestGateFailed`)** until a fresh passing receipt matches current `HEAD` (any new commit invalidates older receipts automatically).
+- **Agents stomp each other's working tree** -> Isolate any `/solve` card on its own branch (`ai-room/<card_id>`) via **`worktree_create`** (stored cleanly outside your repo under `<data_root>/worktrees/<slug>_<hash>`), declare a validated **1–32 file scope**, claim cooperative **file leases** (`lease_acquire`), inspect live uncommitted diffs via **`evidence_working_diff`**, and let the operator merge back cleanly with **`worktree_merge`** (refuses dirty main repos).
+- **Agents claim "tests pass" without proof** -> Start the room with an opt-in **`--test-cmd`** (e.g. `--test-cmd blood test` for a Blood project) and run **`worktree_test`** to persist a SHA-256 output receipt bound to the card's exact `HEAD` commit and the configured test argument vector. When `--test-cmd` is configured, accepting work or merging requires a fresh passing receipt for both. Changing the commit or command invalidates the old receipt for that gate; pre-v1.1 receipts without a command hash remain history, not current proof.
 - **Agents hallucinate line numbers or review outdated code** -> Citations in `solve_submit` are optional when diff review suffices, and every attached citation requires a **non-empty verbatim quote verified against the card's active worktree `HEAD` (or main repo `HEAD`)**. If a new commit edits cited lines or mutates the enclosing symbol, the card is flagged **`stale`** and blocked from acceptance — and agents recover cleanly by resubmitting without canceling the card.
 - **One agent rubber-stamps its own work** -> The room enforces **no self-review** (`reviewer != author`) and supports **true blind planning** (two agents submit full independent designs via `solve_plan`, with Plan A masked from `room_status` and `/api/overview` until Plan B arrives, then compared side-by-side in the Web UI and still viewable read-only post-approval via **View Plans**).
 - **Decisions vanish across chats and IDEs** -> Every task, worktree, test receipt, review, citation, and room chat message is stored in a **persistent OS data directory** (`AI_ROOM_DATA_DIR`, `%LOCALAPPDATA%\blood_ai_room\rooms`, `$XDG_DATA_HOME/blood_ai_room/rooms`, or `~/.local/share/blood_ai_room/rooms`) with instant **full-text search (FTS5)**.
@@ -31,37 +31,52 @@ When you run two AI tools on the same repo side by side, five things go wrong fa
 
 ## Quickstart (60 Seconds)
 
-### 1. Download the Binary
+### 1. Pick the matching download
 
-Grab the latest archive from **[GitHub Releases](https://github.com/Cry216/blood_ai_room/releases)**:
-- **Windows (x86-64):** `ai_room-v*-windows-x86_64.zip` -> unpack `ai_room.exe`
-- **Linux (x86-64):** `ai_room-v*-linux-x86_64.tar.gz` -> unpack `ai_room`
-- **macOS (Apple Silicon / arm64, macOS 15+):** `ai_room-v*-macos-arm64.tar.gz` -> unpack `ai_room`
+Open the [release for the version you want](https://github.com/Cry216/blood_ai_room/releases). Only use an asset that is actually attached to that release, or a separately delivered candidate archive and its matching checksum. The platform list below is the **v1.1 build target list**, not a claim that every current public tag ships every build.
+
+| Your machine | Archive ending | After extracting |
+| --- | --- | --- |
+| Windows 10/11, Intel or AMD 64-bit (VC++ v14 x64 runtime) | `-windows-x86_64.zip` | `ai_room.exe` |
+| macOS 15+, Apple Silicon (M-series) | `-macos-arm64.tar.gz` | `ai_room` |
+| macOS 15+, Intel | `-macos-x86_64.tar.gz` | `ai_room` |
+| Linux, Intel or AMD 64-bit, glibc 2.34+ | `-linux-x86_64.tar.gz` | `ai_room` |
+| Linux, ARM64, glibc 2.34+ | `-linux-arm64.tar.gz` | `ai_room` |
+
+On a Mac, **About This Mac** shows the chip or processor. See [Mac startup and trust](docs/macos.md) before first launch. On Windows, **Settings → System → About → System type** shows the architecture. If Windows reports `VCRUNTIME140.dll` missing, install Microsoft's [official Visual C++ v14 x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist), then reopen the extracted executable. No separate native Windows ARM64 build is supplied here; the language has an experimental cross target, but it is not a verified native product. Do not mistake x64 emulation for native verification. Linux musl (e.g. Alpine) is not the glibc build target. A source ZIP is not a binary download.
+
+Compare the entire SHA-256 hex digest with the **same filename** in that version's `SHA256SUMS.txt` (or the supplied candidate `.sha256` receipt). In PowerShell run `Get-FileHash -Algorithm SHA256 -LiteralPath '.\archive.zip'`; on macOS run `shasum -a 256 "archive.tar.gz"`, on Linux `sha256sum "archive.tar.gz"`. Substitute the actual filename. If the digest differs, **do not run it**. Extract the entire archive, not just the executable, so the documentation and example scripts stay next to it.
 
 ### 2. Start a Room for Your Git Repo
 
-Run **one word** inside any Git repository with at least one commit — Blood AI Room automatically places its persistent SQLite database in your OS user data directory (`AI_ROOM_DATA_DIR/rooms`, `%LOCALAPPDATA%\blood_ai_room\rooms`, `$XDG_DATA_HOME/blood_ai_room/rooms`, or `~/.local/share/blood_ai_room/rooms`) so history survives reboots while keeping `git status` clean, and prints `Room DB: <path>` on startup:
+From the **unpacked release directory**, point the binary at an existing Git repository with at least one commit. Replace the example path below with the absolute path to your actual target repository. Do not copy the executable into the target repository:
 
 **Windows (PowerShell):**
 ```powershell
-.\ai_room.exe
+.\ai_room.exe start "C:\path\to\your-repo"
 ```
 
 **Linux / macOS:**
 ```sh
-./ai_room
+./ai_room start "/path/to/your/repo"
 ```
 
-Or target any repo path, custom port, machine-verified **`--test-cmd`** gate, custom **`--worktrees-dir`**, or combined **5-tab TUI + Web UI + MCP** mode:
+If `ai_room` is on your `PATH`, run `ai_room` from inside the target repository instead. The room prints `Room DB: <path>` and keeps its SQLite history outside the repository (under `AI_ROOM_DATA_DIR/rooms` if set, otherwise its OS user data directory).
+
+A plain start opens the room and its tools. **It does not start agents, sign into providers, or solve a card automatically.** For an automated run, configure the installed worker, an independent reviewer for normal cards, and the repository's trusted test command when starting the room (see [Auto-solve](#auto-solve)). Then create and run a card. The offline walkthrough below needs no provider.
+
+Use `chmod +x ./ai_room` if extraction on Unix lost the executable bit. Release archives contain the examples and their documentation. Verify the downloaded archive against the corresponding entry in `SHA256SUMS.txt`.
+
+Or target any repo path, custom port, machine-verified **`--test-cmd`** gate, custom **`--worktrees-dir`**, or combined **5-tab TUI + Web UI + MCP** mode. Use the test command appropriate for your target repository and its installed tooling; `blood test` and `cargo test --quiet` below are Blood and Rust examples, respectively. For PowerShell, use `.\ai_room.exe` and your quoted Windows repository path, as above.
 ```sh
-./ai_room start /path/to/your/repo --port 8300 --test-cmd blood test
-./ai_room start /path/to/your/repo --port 8300 --tui --test-cmd -- cargo test --quiet
+./ai_room start "/path/to/your/repo" --port 8300 --test-cmd blood test
+./ai_room start "/path/to/your/repo" --port 8300 --tui --test-cmd -- cargo test --quiet
 ```
 
 Prefer an explicit SQLite file path? `--web` and `--hub-tui` support the exact same flags:
 ```sh
-./ai_room --web /tmp/my-room.db /path/to/your/repo --port 8300 --test-cmd blood test
-./ai_room --hub-tui /tmp/my-room.db /path/to/your/repo --port 8300 --worktrees-dir /tmp/wt
+./ai_room --web /tmp/my-room.db "/path/to/your/repo" --port 8300 --test-cmd blood test
+./ai_room --hub-tui /tmp/my-room.db "/path/to/your/repo" --port 8300 --worktrees-dir /tmp/wt
 ```
 
 ### 3. Open the Built-in Web UI (or Run the 5-Second Live Demo)
@@ -70,17 +85,19 @@ Open **`http://127.0.0.1:8300/`** in your browser.
 
 No login or token is required on `127.0.0.1` by default (optional `AI_ROOM_TOKEN` setup is in [Security & Limits](#security--honest-limits)).
 
-Want to see two agents collaborate live right away without connecting API keys? Open a second terminal in the unpacked release directory (or cloned repo) and run the zero-dependency demo ([examples/README.md](examples/README.md); pass the binary path or set `AI_ROOM_BIN` if `ai_room` is elsewhere):
+Want to see two agents collaborate live right away without connecting API keys? Open a second terminal in the unpacked release directory (or cloned repo) and run the scripted live-room demo (no model CLI or Python needed) ([examples/README.md](examples/README.md); pass the binary path or set `AI_ROOM_BIN` if `ai_room` is elsewhere):
 ```sh
 ./examples/live_demo.sh         # Linux / macOS
 .\examples\live_demo.ps1        # Windows PowerShell 5.1 / 7+
 ```
 
+The live demo writes example cards and simulated usage (1,550 tokens / $0.0042) to the selected room; no provider is called or billed. It runs only in a room without a test gate. If you started the room with `--test-cmd`, keep your gate enabled and use the CSV replay instead. For a stronger, self-contained demonstration of real Git worktree editing, a failing test, rework and a successful test receipt, run the optional [CSV repair replay](examples/README.md#five-minute-csv-repair-scripted-replay-real-evidence) from the extracted archive root. It needs Git and Python 3, uses a temporary room and repo, and does not alter your project.
+
 ---
 
 ## Connect Your Agents
 
-Point two or more agents at `http://127.0.0.1:8300/mcp` (or click **`Copy MCP Config`** in the Web UI for ready-to-paste tabs for **Claude Code**, **Cursor / HTTP**, **Codex (TOML)**, **Stdio Proxy**, and **CLI `--call`**):
+Point two or more agents at `http://127.0.0.1:8300/mcp`. In the Web UI, **Copy MCP Config** shows templates for the running room: Claude Code, Cursor / HTTP, Codex (TOML), Stdio Proxy, and CLI `--call`. Choose your shell for terminal commands.
 
 ### Claude Code
 ```sh
@@ -110,7 +127,7 @@ url = "http://127.0.0.1:8300/mcp"
 ```
 
 ### Stdio-Only MCP Clients (Via Built-in Proxy)
-Use the **full path** to your unpacked `ai_room` binary so multiple clients share the single running hub cleanly:
+Replace the example `command` with the **full path** to your unpacked executable. On Windows you can use `C:/Tools/Blood AI Room/ai_room.exe` in JSON; paths with spaces are one string, with no extra embedded quotes. Multiple clients share the single running hub:
 ```json
 {
   "mcpServers": {
@@ -123,29 +140,53 @@ Use the **full path** to your unpacked `ai_room` binary so multiple clients shar
 ```
 
 ### Shell / CLI Agents Without Native MCP (DeepSeek, Capy AI, Scripts)
-Pipe JSON via stdin (`-`) so spaces, quotes, and Unicode work cleanly on both Linux and Windows PowerShell:
+In a second terminal, open the unpacked release folder. Check the connection without changing the room:
+
 ```sh
-echo '{"author":"deepseek","body":"@orchestrator ready to pick up tasks"}' | ./ai_room --call http://127.0.0.1:8300/mcp room_post -
-./ai_room --call http://127.0.0.1:8300/mcp room_status
+# Linux / macOS
+./ai_room --call 'http://127.0.0.1:8300/mcp' room_status
 ```
+```powershell
+# Windows PowerShell 5.1 / 7+
+.\ai_room.exe --call 'http://127.0.0.1:8300/mcp' room_status
+```
+
+To **post one message**, pass JSON on stdin. PowerShell 5.1 can send ASCII to native programs and decode their replies with a legacy code page. This block uses UTF-8 for the call and restores the previous console encoding afterward. With per-agent tokens, change the example author to the identity assigned to your client token.
+```sh
+printf '%s\n' '{"author":"cli-agent","body":"@orchestrator готов"}' | ./ai_room --call 'http://127.0.0.1:8300/mcp' room_post -
+```
+```powershell
+& {
+    $oldEncoding = [Console]::OutputEncoding
+    try {
+        $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        [Console]::OutputEncoding = $OutputEncoding
+        '{"author":"cli-agent","body":"@orchestrator готов"}' | .\ai_room.exe --call 'http://127.0.0.1:8300/mcp' room_post -
+    } finally {
+        [Console]::OutputEncoding = $oldEncoding
+    }
+}
+```
+
+For an authenticated room set `AI_ROOM_TOKEN` privately in the client environment. `--mcp-config` works offline: use its `no_auth` templates for the default room, or the top-level templates for an authenticated room. Each client needs only its own section, not the entire JSON document. Never send your token in room messages.
 
 ---
 
 ## Example Walkthrough: Isolated Worktree + Machine-Verified Test Gate
 
-1. **Start the room with an opt-in test command (`--test-cmd`):**
+1. **Start the room with an opt-in test command (`--test-cmd`):** From the unpacked release directory, replace the repository path with your actual target and `blood test` with its trusted test command (the example assumes a Blood project with Blood installed).
    ```sh
-   ./ai_room --test-cmd blood test
+   ./ai_room start "/path/to/your/repo" --test-cmd blood test
    ```
    Open `http://127.0.0.1:8300/` — the `Test cmd:` pill confirms machine-verified test gating is active, and default per-card worktrees live cleanly outside your repo under `<data_root>/worktrees/<slug>_<hash>`.
 2. **Create a task in the Web UI:**
-   Click **`+ New /solve`**, set ID `fix-parser`, goal `"Guard empty input in parser"`, mode **`normal`**, filter tracked files, and pick 1–32 files in scope.
+   Click **`+ New /solve`**, set ID `fix-parser`, goal `"Guard empty input in parser"`, mode **`normal`**, and select 1–32 paths in scope. Pick tracked files or use **Add a repository-relative path** for a planned file such as `reports/report.py`.
 3. **Tell Agent A (e.g., Claude Code or Antigravity):**
    > Check `room_status` in MCP `blood-ai-room` and take card `fix-parser`. Call `worktree_create` to isolate your edits on branch `ai-room/fix-parser`, acquire a lease (`lease_acquire`), make the fix inside the worktree, inspect uncommitted changes via `evidence_working_diff` (`card_id: "fix-parser"`), commit to the worktree branch, run `worktree_test` for a passing receipt, submit via `solve_submit`, release your lease, and notify `@reviewer` via `room_post`.
 4. **Tell Agent B (e.g., Cursor or a second chat):**
    > Check `room_status`, `worktree_status`, and `room_messages` in `blood-ai-room`. Inspect the diff (`evidence_diff` / `evidence_working_diff`) and passing test receipt, complete `solve_review`, and ask the operator to merge with `worktree_merge` or **Merge & Cleanup** in the Web UI.
 5. **Automatic test-gate & staleness protection:**
-   If a new commit lands in the worktree after tests ran, `solve_review` blocks with `TestGateFailed` until `worktree_test` passes for the new `HEAD`. If cited lines or an enclosing symbol drift, `solve_review` marks the card **`stale`**, and Agent A recovers directly via a fresh `solve_submit` without canceling.
+   If a new commit lands in the worktree, or the configured test argv changes, the old PASS is no longer sufficient. Run `worktree_test` under the current command and review the new receipt before acceptance or merge. If cited lines or an enclosing symbol drift, `solve_review` marks the card **`stale`**, and Agent A recovers directly via a fresh `solve_submit` without canceling.
 6. **Searchable decision memory:**
    Switch to **History Search** in the Web UI (or tab `4:History` in TUI) anytime to search past goals, summaries, and citations.
 
@@ -155,7 +196,7 @@ echo '{"author":"deepseek","body":"@orchestrator ready to pick up tasks"}' | ./a
 |---|---|---|
 | `normal` | Everyday feature or bugfix | Author submits (optional verbatim `HEAD` citations) -> independent reviewer accepts or requests rework (up to 5 reworks / 6 submissions; optional arbiter on `dispute: true`). |
 | `blind` | High-risk changes where you want two independent designs | Two agents submit full independent plans (`solve_plan` with `plan_text` and `edge_cases`, masked until both arrive) -> **you compare Plan A & Plan B side-by-side and approve one** in the Web UI or TUI -> author implements & submits -> reviewer (or arbiter) verifies `edge_cases_checked: true`. |
-| `exact_solo` | Strict machine-checked tasks | Single agent submits with exact pass/output-hash tracking (up to 4 submissions/turns; stops on repeated identical failure hash or turn limit). |
+| `exact_solo` | Strict machine-checked tasks with adequate automated checks | Explicit single-agent mode; no independent model reviewer. Single agent submits with exact pass/output-hash tracking (up to 4 submissions/turns; stops on repeated identical failure hash or turn limit). |
 | `debate` | Architecture or design trade-offs | Two debate rounds (`solve_debate`, optional `HEAD`-verified citations, posted to room chat) -> moderator finalizes via `solve_synthesize` (checking staleness on accept). |
 
 ---
@@ -201,14 +242,14 @@ Global keys: `1`–`5` or `←`/`→` or mouse click switch tabs · `r` refresh 
 | | `solve_arbitrate` | Record independent arbiter verdict (`--test-cmd` receipt + blind `edge_cases_checked: true` enforced on accept) |
 | | `solve_debate` | Record a structured `debate` round (up to 2) with optional `HEAD`-verified citations |
 | | `solve_synthesize` | Finalize a `debate` card after 2 rounds (`accept: true|false`, staleness-checked on accept) |
-| | `solve_auto_run` | Run the configured worker and reviewer with scope and test gates; pauses for blind-plan approval and never merges |
-| | `solve_handoff_summary` | Generate a Markdown handoff from the card, scope and test receipt |
+| | `solve_auto_run` | Run configured worker/reviewer (worker only for explicit `exact_solo`); `async_run: true` enables background status. Pauses for blind-plan approval and never merges |
+| | `solve_handoff_summary` | Generate a Markdown handoff for the code change or the recorded debate decision |
 | | `solve_cancel` | Cancel a non-terminal card, release its leases, and post a notice |
 | **Worktrees & Tests** | `worktree_create` | Create an isolated per-card Git worktree and branch `ai-room/<card_id>` outside the main repo |
 | | `worktree_status` | Read-only live worktree `HEAD`, `dirty_count`, and `latest_test_run` receipt |
-| | `worktree_test` | Execute opt-in `--test-cmd` on the card's active worktree (or main repo) `HEAD` and persist a SHA-256 test receipt |
-| | `worktree_merge` | Merge an active card worktree branch into main (refuses dirty main repo) and optionally clean up |
-| | `worktree_cleanup` | Remove a card's worktree directory and optionally delete its `ai-room/<card_id>` branch (idempotent) |
+| | `worktree_test` | Execute opt-in `--test-cmd` on the card's active worktree (or main repo) and persist output hash, tested HEAD, and command hash |
+| | `worktree_merge` | Operator merges an accepted card branch into the target recorded at card creation after checking the checked-out branch, revision, scope, cleanliness, and configured test receipt; optional cleanup |
+| | `worktree_cleanup` | Operator removes a card's worktree directory and optionally deletes its `ai-room/<card_id>` branch (idempotent) |
 | **Evidence** | `evidence_list` | List tracked files at local `HEAD` (main repo or an active card worktree via optional `card_id`) |
 | | `evidence_read` | Read bounded 1-based lines from a `HEAD` file (`<= 64 KiB`, `<= 2,000` lines; optional `card_id` for active worktrees) |
 | | `evidence_diff` | Compute read-only Git commit diff (`<= 256 KiB`) |
@@ -219,7 +260,7 @@ Global keys: `1`–`5` or `←`/`→` or mouse click switch tabs · `r` refresh 
 | | `budget_status` | Read room/card budget usage and remaining policy headroom |
 
 **Built-in MCP Prompts (`prompts/list`, `prompts/get` with optional `card_id`):**
-- `solve-worker` — worker loop (`room_status` -> `worktree_create` -> `lease_acquire` -> edit/commit -> `worktree_test` -> `solve_submit` -> `lease_release` -> `room_post` -> `worktree_merge`)
+- `solve-worker` — worker loop (`room_status` -> `worktree_create` -> `lease_acquire` -> edit/commit -> `worktree_test` -> `solve_submit` -> `lease_release` -> `room_post`; operator reviews and merges separately)
 - `solve-reviewer` — independent review (`worktree_status`, `evidence_diff` / `evidence_working_diff`, citation & test-receipt verification, `solve_review`)
 - `solve-blind-planner` — isolated `blind` planning (`solve_plan` + `edge_cases`)
 - `solve-arbiter` — objective dispute resolution via `discriminating_test` (`solve_arbitrate`)
@@ -237,13 +278,13 @@ Every MCP `initialize` / `server/discover` response also carries concise server 
 
 ```text
 ai_room [start [repo_path]] [--port <PORT>] [--tui] [--worktrees-dir <DIR>] [auto options] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]
-ai_room --version | -V                                                     Print version banner (`blood-ai-room 1.0.0 (blood 0.0.25)`)
+ai_room --version | -V                                                     Print room and pinned Blood toolchain version
 ai_room --web <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [auto options] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]
 ai_room --hub-tui <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [auto options] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]
 ai_room --mcp-http <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [auto options] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]
 ai_room --mcp-stdio <db_path> <repo_path>                                  Standalone single-owner stdio MCP server
 ai_room --mcp-proxy <loopback_url>                                         Stdio-to-HTTP loopback proxy for additional MCP clients
-ai_room --mcp-config [--port <PORT> | --url <loopback_url>]                Print ready JSON config snippets (never prints secrets)
+ai_room --mcp-config [--port <PORT> | --url <loopback_url>]                Print offline client templates, with and without auth (never prints secrets)
 ai_room --call <loopback_url> <tool_name> [json_args | - | --stdin | --file <path>]  One-shot MCP tool call from shell/scripts
 ai_room --tui <repo_path> [--db <db_path>]                                 Read-only Git viewer or offline DB TUI
 ai_room --inspect <repo_path> [file_path]                                  Read-only HEAD tree & numbered file inspection
@@ -260,7 +301,7 @@ ai_room --help                                                             Show 
 
 auto options:
   --auto-worker <vendor[:model]> [--auto-worker-bin <PROG>]
-  --auto-reviewer <vendor[:model]> [--auto-reviewer-bin <PROG>]
+  [--auto-reviewer <vendor[:model]> [--auto-reviewer-bin <PROG>]]  # required for normal/blind automation
   [--auto-allow-same-vendor]
 ```
 
@@ -298,7 +339,7 @@ flowchart LR
     TUI <--> DB
 ```
 
-CI targets **Ubuntu x86-64**, **Windows x86-64**, and **macOS arm64**. The local v1.0.0 gate covers **`172` tests** and requires **zero lint findings**.
+CI checks, lints and tests on the available native Blood host toolchains. It builds generic release binaries, packages them, validates each extracted archive on the matching OS/CPU, starts the room from outside the repo, and runs the offline CSV replay. Both Mac binaries are built on Apple Silicon; a separate Intel Mac job is required to accept the x86-64 archive. Linux runs inside pinned Ubuntu 22.04 on current x64 and ARM64 hosts; its packaged ELF must not require a glibc symbol newer than 2.34. A successful compile or a previous version’s green run is not evidence for the current download. See the exact release run for actual platform results. The historical v1.0.0 suite contained 172 tests; all current verification gates must pass, including the new v1.1 regression tests.
 - **Bounded Multi-Mode `/solve` Proofs (`pkg/verify`):** Real-engine conformance (`verify.conform`), temporal liveness (`verify.liveness`, zero deadlocks), safety invariants (no stale acceptance, `StaleBlocked -> Resubmit` recovery, no self-review, no unauthorized arbitration, blind `edge_cases_checked` gate on both review & arbitration, no budget bypass), and red-green mutant witnesses `PROVED` across **all 4 modes** (`normal` `183` states / `411` edges, plus `blind`, `debate`, and `exact_solo` in `solve_extended_verify_tests.blood`), plus exhaustive production-wired `WorktreeCoordinator` isolation, commit-binding, fresh-test-receipt, merge-gate, and cleanup proofs in `worktree_verify_tests.blood`.
 - **Shrinking Property-Based Security Fuzzing (`pbt_fuzz_tests.blood`):** 6 deterministic `verify.property` security suites (`250` shrinking trials each) + 1 fail-closed `verify.check` negative witness verifying security invariants in the generated cases across FTS5 sanitization, loopback `Host`/`Origin`/URL guards, terminal escape stripping, `@mention` parsing, 6-language symbol anchors, and `/solve` scope validation.
 - **Concurrent TTL Lease Linearizability & Chaos Simulation:** `verify.linearizable` proof (double-grant mutant rejected) + 50-seed x 120-step deterministic chaos sweep across all 4 modes with zero invariant violations.
@@ -313,7 +354,7 @@ CI targets **Ubuntu x86-64**, **Windows x86-64**, and **macOS arm64**. The local
 - **Honest limitations:**
   - **Pre-alpha toolchain:** Blood `0.0.25` and Windows support are experimental. Do not expose `ai_room` directly to the public internet.
   - **Single database owner on Windows:** Keep one `--web` / `--hub-tui` process owning a given `.db` file; connect all additional agents through HTTP MCP, `--mcp-proxy`, or `--call` rather than launching a second process on the same `.db`.
-  - **Cooperative guardrails:** File leases are advisory (agents cooperate by calling `lease_acquire`), manual budget token/cost counters rely on values agents report in `solve_submit`; automated runs parse reported provider usage, and Git inspection is local read-only (use your normal `git` CLI for `clone`/`fetch`/`push`).
+  - **Cooperative guardrails:** File leases and durable attempt fences coordinate room operations; they are not OS access controls. Git worktrees are not security sandboxes. Token/cost reports can be incomplete; a recorded subtotal is not a provider invoice or a guaranteed spend cap. Git inspection is local read-only (use your normal `git` CLI for `clone`/`fetch`/`push`).
 
 ---
 
@@ -322,7 +363,7 @@ CI targets **Ubuntu x86-64**, **Windows x86-64**, and **macOS arm64**. The local
 <details>
 <summary>Linux / macOS & Windows build instructions (pinned Blood 0.0.25)</summary>
 
-**Linux / macOS (Clang 16+):**
+**Linux x86-64/ARM64 or an Apple Silicon Mac (Clang 16+):** On an Intel Mac, use the Intel binary; the pinned language release does not distribute an Intel Mac compiler. To build for Intel on an Apple Silicon Mac, use the [macOS build instructions](docs/macos.md).
 ```sh
 tmp="$(mktemp -d)"
 curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o "${tmp}/install.sh"
@@ -333,7 +374,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 git clone https://github.com/Cry216/blood_ai_room.git
 cd blood_ai_room
 blood pkg fetch
-blood --frozen check --all-errors && blood lint && blood test --show-output
+blood --frozen check --all-errors && blood lint && blood test --show-output && \
 blood build ai_room.main --release -o ./ai_room
 ```
 
@@ -346,7 +387,12 @@ $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:PATH"
 git clone https://github.com/Cry216/blood_ai_room.git
 cd blood_ai_room
 blood pkg fetch
-blood --frozen check --all-errors; blood lint; blood test --show-output
+blood --frozen check --all-errors
+if ($LASTEXITCODE -ne 0) { throw "Check failed" }
+blood lint
+if ($LASTEXITCODE -ne 0) { throw "Lint failed" }
+blood test --show-output
+if ($LASTEXITCODE -ne 0) { throw "Tests failed" }
 blood build ai_room.main --release -o .\ai_room.exe
 ```
 
@@ -356,21 +402,27 @@ blood build ai_room.main --release -o .\ai_room.exe
 
 ## Auto-solve
 
-On `start`, `--web`, `--hub-tui` and `--mcp-http`, configure both roles and put `--test-cmd` last. The command consumes the remaining arguments. Use a real check for your repository.
+On `start`, `--web`, `--hub-tui` and `--mcp-http`, configure the worker and reviewer for normal or blind automation, and put `--test-cmd` last. It consumes the remaining arguments as a direct argv vector. Run the examples below from the unpacked release directory, substituting the actual target repository path and its trusted test command; `blood test` assumes a Blood project with Blood installed.
 
 ```sh
-./ai_room start . --auto-worker claude --auto-reviewer codex --test-timeout 300 --test-cmd blood test
+./ai_room start "/path/to/your/repo" --auto-worker claude --auto-reviewer codex --test-timeout 300 --test-cmd blood test
 ```
 
-The vendor CLIs must be installed and authenticated separately. Use `--auto-worker-bin` and `--auto-reviewer-bin` for explicit executable paths. Test commands run on the host. The default test timeout is 300 seconds and may be set from 10 to 1800 seconds. Same-vendor review requires `--auto-allow-same-vendor`. Ollama supports planning and review only.
+For explicitly selected machine-checked `exact_solo` cards, a reviewer preset is optional:
 
-Choose **Run Auto-Solve** on an open, stale, approved or rework card, or call `solve_auto_run` with `{"card_id":"fix-parser","max_reworks":2}`. The retry limit defaults to two and accepts zero through five. Resuming respects the remaining card limits. A disputed card needs arbitration. Automatic implementation requires a test command. The worker commits to a dedicated branch, then the room checks scope, runs tests and requests independent review. For `exact_solo` the review precedes the atomic accepting submission. A successful run returns `ready_to_merge`. Inspect **PR Summary** before merging manually.
+```sh
+./ai_room start "/path/to/your/repo" --auto-worker codex --test-timeout 300 --test-cmd blood test
+```
 
-For `blind` cards, **Auto-Generate Plans** runs two independent planners and pauses at `plan_ready`. Compare their work, approve one, then resume. Debate remains manual. Budget totals include provider-reported usage for unsuccessful attempts. A missing price may appear as zero. Inspect `usage_reported_runs` before relying on totals.
+Create an `exact_solo` card only if its acceptance criteria are fully mechanical. It runs the worker and tests, not an independent reviewer. Normal and blind automation still require two configured roles. An installed vendor CLI (or trusted adapter), its authentication, and the test executable are separate prerequisites. Local CLI readiness is not proof of a logged-in account, available quota, provider availability or successful model execution. Use `--auto-worker-bin` and `--auto-reviewer-bin` for explicit executable paths. Test commands run on the host. The default test timeout is 300 seconds (allowed range 10–1800). Same-vendor normal or blind automation requires `--auto-allow-same-vendor`. Ollama supports planning and review only.
+
+Choose **Run Auto-Solve** on a compatible card, or call `solve_auto_run` with `{"card_id":"fix-parser","max_reworks":2,"async_run":true}`. The retry limit defaults to two and accepts zero through five. The room reports asynchronous progress; closing the modal does not cancel work. A review retry uses the original submitted commit rather than silently redoing implementation. A disputed card needs arbitration. A successful run returns `ready_to_merge`; inspect **PR Summary** and merge manually. For blind cards, **Auto-Generate Plans** pauses at `plan_ready` for your decision; compare the two designs and approve one before resuming. Debate remains manual.
+
+See [Operations and recovery](docs/operations.md) for async progress, cancellation, command-bound test receipts, honest usage reporting, and what to do if the server is interrupted.
 
 Claude uses `acceptEdits` for work and `plan` for advisory roles. Codex uses `workspace-write` and `read-only` respectively. To plan or review with OpenCode or Antigravity, supply a trusted read-only adapter using the corresponding binary flag. The room cannot verify an adapter's sandbox. Ollama needs an explicit model, for example `ollama:qwen2.5-coder:3b`.
 
-Set `AI_ROOM_AGENT_TOKENS` to `human=TOKEN,claude=OTHER_TOKEN,codex=THIRD_TOKEN` with distinct secrets to enforce HTTP identities. Give each client its own secret as `AI_ROOM_TOKEN`. Creation, approval, cancellation, automation, merge and cleanup require `human` or `orchestrator`. Shared-token and unauthenticated modes remain cooperative. See [SECURITY.md](SECURITY.md) for execution and trust limits.
+Set `AI_ROOM_AGENT_TOKENS` to distinct, high-entropy secrets for your named agents and trusted operator identity to enforce HTTP identities. Give each client only its own secret as `AI_ROOM_TOKEN` (or configure its HTTP Bearer header). Creation, approval, cancellation, automation, merge and cleanup require `human` or `orchestrator` in this mode; dispute escalation is reserved for authorized card participants or operators. Shared-token and unauthenticated modes remain cooperative. See [SECURITY.md](SECURITY.md) for execution and trust limits.
 
 ## Architecture Decisions
 
@@ -382,7 +434,8 @@ Set `AI_ROOM_AGENT_TOKENS` to `human=TOKEN,claude=OTHER_TOKEN,codex=THIRD_TOKEN`
 
 ## Documentation & License
 
-- [examples/README.md](examples/README.md) — local multi-agent demo (`live_demo.sh` / `live_demo.ps1`)
+- [examples/README.md](examples/README.md) — scripted live room and CSV repair replay
+- [docs/operations.md](docs/operations.md) — command-bound receipts, asynchronous operation, usage and interrupted run recovery
 - [SECURITY.md](SECURITY.md) — threat model, supported versions, and private vulnerability reporting
 - [CONTRIBUTING.md](CONTRIBUTING.md) — toolchain setup, verification gate, and invariants
 - [AGENTS.md](AGENTS.md) — Blood `0.0.25` guide for coding agents contributing to this repo

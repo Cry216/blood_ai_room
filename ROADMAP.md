@@ -76,6 +76,15 @@ External coding agents (Claude Code, Cursor, Antigravity, Codex, DeepSeek, or sh
 - Nonce-based script CSP, auto-solve Web controls, TUI pipeline status, and independent transition-model verification.
 - The local Windows verification suite covers **172 tests**. The tool catalog contains 30 MCP tools. The lint gate requires zero findings. Runtime provider availability depends on local CLI installations.
 
+### Release candidate `v1.1.0` — Evidence-bound verification and durable automation
+
+- Command-bound test receipts (additive migration v6), explicit unknown/partial usage reporting and attempt-fence storage (v7), and stricter per-card escalation authorization.
+- Additive migration v8 persists each card’s target branch and concluded debate decisions; the handoff distinguishes a code revision from a discussion outcome.
+- Background auto-solve progress, durable interrupted-attempt fences, lease revalidation and resume of an already submitted revision without silently rerunning its worker.
+- Worker-only execution for explicitly machine-checked `exact_solo`; independent normal/blind automation remains a separate two-role workflow.
+- Ubuntu 22.04 Linux release target and packaged GLIBC_2.35 ceiling. Archived offline examples include the scripted CSV replay and are smoke-tested from extracted release content by the platform workflows.
+- [Operations and recovery](docs/operations.md) documents the operator workflow and limits. Promotion of this candidate requires the current check/lint/test/build gates and successful platform release jobs. No live model-quality or token-savings benchmark is inferred from scripted tests.
+
 ## Planned
 
 - [ ] **Multi-platform expansion:** `linux-arm64` release archive and native `windows-arm64` once Blood CI supports it.

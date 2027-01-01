@@ -21,7 +21,7 @@ test "Auto pipeline label is sanitized and fits supported terminal sizes" {
     for size in [(80u16, 24u16), (100u16, 24u16), (120u16, 30u16), (160u16, 40u16)] {
         let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
         let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
-        if size.0 >= 100u16 { assert app.contains("AI Room v1.0.0") }
+        if size.0 >= 100u16 { assert app.contains("AI Room v1.1.0") }
         assert app.contains("Auto: claude -> codex")
         assert !app.contains("\x1b")
         assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
@@ -522,7 +522,7 @@ test "1:/solve n (new card), x (cancel with confirm + lease release + hub sync),
             // Select src/budget.txt in screen state so `n` scopes the new card to src/budget.txt
             for i in 0..ui_state.screen.files.len() {
                 if ui_state.screen.files[i].path == "src/budget.txt" {
-                    ui_state.screen.selected_index = i
+                    select_screen_file(mut ui_state.screen, i)
                 }
             }
 
@@ -545,6 +545,7 @@ test "1:/solve n (new card), x (cancel with confirm + lease release + hub sync),
             assert ui_state.snapshot.cards.len() == 1
             let created_id = ui_state.snapshot.cards[0].card.id.clone()
             assert ui_state.snapshot.cards[0].card.base_commit_oid == fx.commit1_oid
+            assert ui_state.snapshot.cards[0].card.target_branch == "main"
 
             // Connected MCP agent MUST immediately be able to acquire a lease and submit on the TUI-created card (proving hub.cards sync!)
             let la_call = mcp_test_modern_tool_call("1", "lease_acquire", "{\"card_id\":\"$created_id\",\"path\":\"src/budget.txt\",\"agent\":\"dev-a\",\"ttl_ms\":60000}")
@@ -1303,8 +1304,8 @@ test "layout, frame, and focus audit across all 5 tabs (empty, populated, non-te
             assert app.contains("AUTH: BEARER")
             if tab == 2 && size.1 >= 24u16 {
                 assert app.contains("Calls: 12 / 64 (18%)")
-                assert app.contains("Tokens: 250,000 / 1,250,000")
-                assert app.contains("Cost: 1,200,000 / 5,000,000 micro-USD")
+                assert app.contains("Tokens: 250,000 (historical subtotal; coverage unknown)")
+                assert app.contains("Cost: 1,200,000 micro-USD (historical subtotal; coverage unknown)")
                 let prog_count: u64 = 0
                 for k in app.rt.view.decl.kind {
                     if k is tui.engine.NodeKind.Progress {
@@ -1664,7 +1665,7 @@ test "CLI --version prints 1.0.0 banner and start rejects non-Git directory with
 
         provide { std.sys.Stdio.Capture } {
             assert print_version() == 0
-            assert std.sys.Stdio.Capture.stdout_text()? == "blood-ai-room 1.0.0 (blood 0.0.25)\n"
+            assert std.sys.Stdio.Capture.stdout_text()? == "blood-ai-room 1.1.0 (blood 0.0.25)\n"
 
             std.sys.Stdio.Capture.clear_stdout()
             let rc = run_start(StartCliArgs {
@@ -1800,14 +1801,14 @@ test "TUI 2:Evidence Working Tree mode renders clean/dirty diffs with colors, sa
         let state = new_orchestrator(fx.repo_dir, "LOCAL DB", mut store)?
         state.tab = 1
 
-        // 1. Clean working tree via 'w' key -> shows "Working tree is clean." and passes all audits across 4 viewports
+        // 1. Clean working tree via 'w' key -> shows "No tracked changes." and passes all audits across 4 viewports
         assert handle_orchestrator_key(mut state, terminal.Event.Key { code: 'w', mods: 0, kind: terminal.KEY_PRESS }, mut store) == .Redraw
         assert state.show_working_diff && !state.show_diff
-        assert state.working_diff_text == "Working tree is clean."
+        assert state.working_diff_text == "No tracked changes."
         for size in [(80u16, 24u16), (100u16, 24u16), (120u16, 30u16), (160u16, 40u16)] {
             let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
             let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
-            assert app.contains("Working tree is clean.")
+            assert app.contains("No tracked changes.")
             assert app.contains("Mode: Working Tree")
             assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
             assert tui.audit_focus(app.rt).is_empty()
@@ -1817,6 +1818,16 @@ test "TUI 2:Evidence Working Tree mode renders clean/dirty diffs with colors, sa
         // Toggle 'w' again returns to File mode
         assert handle_orchestrator_key(mut state, terminal.Event.Key { code: 'w', mods: 0, kind: terminal.KEY_PRESS }, mut store) == .Redraw
         assert !state.show_working_diff && !state.show_diff
+
+        // EOL-only evidence is not a clean-tree assertion. Paths remain visible.
+        std.sys.write_text(std.path.join(fx.repo_dir,".git/config"),"[core]\n\tautocrlf = true\n")?
+        std.sys.write_text(std.path.join(fx.repo_dir,"src/untouched.txt"),"module untouched\r\nconst STABLE_SENTINEL = 42\r\n")?
+        assert handle_orchestrator_key(mut state, terminal.Event.Key { code: 'w', mods: 0, kind: terminal.KEY_PRESS }, mut store) == .Redraw
+        assert state.working_diff_text.contains("EOL-only raw differences: 1")
+        assert state.working_diff_text.contains("[raw EOL] src/untouched.txt")
+        assert state.working_diff_text.contains("External/system attributes not evaluated")
+        assert !state.working_diff_text.contains("No tracked changes.")
+        assert handle_orchestrator_key(mut state, terminal.Event.Key { code: 'w', mods: 0, kind: terminal.KEY_PRESS }, mut store) == .Redraw
 
         // 2. Dirty working tree with terminal escape injection attempt -> hunks colored (+, -, @@) and sanitized
         std.sys.write_text(
@@ -1949,7 +1960,8 @@ test "TUI 1:/solve loads and renders Worktree and Tests PASS/FAIL receipts clean
             let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
             let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
             assert app.contains("Worktree: ai-room/wt-pass-card [active]")
-            assert app.contains("Tests: PASS (${short_c2.to_owned()}, 412ms)")
+            assert app.contains("Tests: historical PASS")
+            assert app.contains(short_c2.to_owned())
             assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
             assert tui.audit_focus(app.rt).is_empty()
             assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
@@ -1965,7 +1977,7 @@ test "TUI 1:/solve loads and renders Worktree and Tests PASS/FAIL receipts clean
         for size in [(80u16, 24u16), (100u16, 24u16), (120u16, 30u16), (160u16, 40u16)] {
             let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
             let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
-            assert app.contains("Tests: FAIL")
+            assert app.contains("Tests: historical FAIL")
             assert !app.contains("\x1b")
             assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
             assert tui.audit_focus(app.rt).is_empty()
@@ -2132,5 +2144,434 @@ test "TUI fails closed on missing active worktree in 1:/solve and 2:Evidence com
 
         // Clean up pruned git worktree metadata cleanly
         remove_card_worktree(repo, handle.path, handle.branch, true, .None)?
+    }
+}
+
+test "budget UI distinguishes unreported usage, explicit zero and partial reported subtotal" {
+    let full = rich_populated_orchestrator()
+    full.tab = 2
+    full.snapshot.ledger = BudgetLedger { calls_used: 2 }
+    let app = tui.TestApp.new<OrchestratorMsg>(160u16, 40u16)
+    let _ = app.draw { mut v => draw_orchestrator(full, mut v) }
+    assert app.contains("Tokens: not reported") && app.contains("Cost: not reported")
+    assert !app.contains("known 0")
+    full.snapshot.ledger.input_tokens_used = 14
+    full.snapshot.ledger.output_tokens_used = 3
+    full.snapshot.ledger.cost_micro_usd_used = 42
+    let _ = app.draw { mut v => draw_orchestrator(full, mut v) }
+    assert app.contains("Tokens: 17 (historical subtotal; coverage unknown)")
+    assert app.contains("Cost: 42 micro-USD (historical subtotal; coverage unknown)")
+    full.snapshot.ledger = BudgetLedger { calls_used: 2 }
+    full.snapshot.ledger.tokens_reported_calls = 2
+    full.snapshot.ledger.cost_reported_calls = 2
+    let _ = app.draw { mut v => draw_orchestrator(full, mut v) }
+    assert app.contains("Tokens: 0 / 1,250,000")
+    assert app.contains("Cost: 0 / 5,000,000 micro-USD")
+    full.snapshot.ledger.tokens_reported_calls = 1
+    full.snapshot.ledger.cost_reported_calls = 1
+    full.snapshot.ledger.input_tokens_used = 17
+    full.snapshot.ledger.cost_micro_usd_used = 42
+    let _ = app.draw { mut v => draw_orchestrator(full, mut v) }
+    assert app.contains("Tokens (partial): 17")
+    assert app.contains("Reported cost (partial): 42 micro-USD")
+}
+
+
+test "TUI displays recorded debate decision and closure commit, or explicitly missing historical details" {
+    let s = rich_populated_orchestrator()
+    s.tab = 0
+    s.selected = 0
+    s.snapshot.cards[0].card.mode = "debate"
+    s.snapshot.cards[0].card.status = "rejected"
+    s.snapshot.cards[0].revision = .None
+    s.snapshot.cards[0].citations = []
+    let app = tui.TestApp.new<OrchestratorMsg>(160u16, 40u16)
+    let _ = app.draw { mut v => draw_orchestrator(s, mut v) }
+    assert app.contains("Historical debate: decision details and snapshot not recorded.")
+    s.snapshot.cards[0].debate_decision = .Some(DebateDecisionRecord {
+        card_id: s.snapshot.cards[0].card.id.clone(), moderator: "marin", summary: "Keep the prior design",
+        accepted: false, commit_oid: "9900aa11bb22cc33", created_at_ns: 55,
+    })
+    let _ = app.draw { mut v => draw_orchestrator(s, mut v) }
+    assert app.contains("Decision: Rejected | Moderator: marin")
+    assert app.contains("Historical snapshot: 9900aa11bb22cc33") && app.contains("Keep the prior design")
+}
+
+test "refresh pins branch name, candidate content and highlighted citations to the displayed revision" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room_tui_branchpin_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        set_repo_head(fx.repo_dir, fx.commit1_oid)?
+        let store = RoomStore.open(std.path.join(tmp.path(), "room.db"))?
+        defer RoomStore.close(move store)
+        let state = new_orchestrator(fx.repo_dir, "LOCAL DB", mut store)?
+        let gitdir = std.path.join(fx.repo_dir, ".git")
+        std.sys.write_text(std.path.join(gitdir, "refs/heads/other"), "${fx.commit1_oid}\n")?
+        std.sys.write_text(std.path.join(gitdir, "HEAD"), "ref: refs/heads/other\n")?
+        refresh_orchestrator_snapshot(mut state, mut store)
+        assert state.screen.branch == "other" && state.screen.commit_oid == fx.commit1_oid
+        state.tab = 1
+        for i in 0..state.screen.files.len() {
+            if state.screen.files[i].path == "src/bin_turn.txt" { select_screen_file(mut state.screen, i) }
+        }
+        assert state.screen.active_line_count() == 2
+        state.highlight_path = "src/bin_turn.txt"
+        state.highlight_start = 1
+        state.highlight_end = 2
+        state.scroll = 25
+        std.sys.write_text(std.path.join(gitdir, "HEAD"), "${fx.commit2_oid}\n")?
+        refresh_orchestrator_snapshot(mut state, mut store)
+        assert state.screen.branch == "detached" && state.screen.commit_oid == fx.commit2_oid
+        assert state.screen.active_path() == "src/bin_turn.txt" && state.screen.active_line_count() == 0
+        assert state.screen.files[state.screen.selected_index].error.starts_with("unavailable:")
+        assert state.scroll == 0 && state.highlight_path.is_empty()
+    }
+}
+
+test "receipt badge requires the current room, effective HEAD and exact test argv" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room_tui_receipt_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        let store = RoomStore.open(std.path.join(tmp.path(), "room.db"))?
+        defer RoomStore.close(move store)
+        let _ = store.create_room("receipt-room", "receipt-room", fx.repo_dir)?
+        let _ = store.create_card(NewSolveCard { id: "check", room_id: "receipt-room",
+            goal: "verify displayed receipt", mode: "normal", status: "open", base_commit_oid: fx.commit2_oid.clone(), scope_json: "[]", plan_hash: "" })?
+        let hash = compute_test_cmd_hash(["test", "--unit"])
+        let other = compute_test_cmd_hash(["test", "--other"])
+        let record = NewCardTestRun {
+            card_id: "check", commit_oid: fx.commit2_oid.clone(), passed: true, exit_code: 0, duration_ms: 1,
+            output_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            stdout_tail: "", stderr_tail: "", test_cmd_hash: hash.clone(),
+        }
+        let _ = record_card_test_run(mut store, record)?
+        let profile = UiTestProfile { room_id: "receipt-room", cmd_hash: hash }
+        let state = new_orchestrator(fx.repo_dir, "LIVE", mut store, move profile)?
+        assert state.snapshot.cards[0].latest_test_run is .Some(t) && t.currency == .Current
+        state.test_profile.room_id = "another"
+        refresh_orchestrator_snapshot(mut state, mut store)
+        assert state.snapshot.cards[0].latest_test_run is .Some(t) && t.currency == .Historical
+        state.test_profile.room_id = "receipt-room"
+        set_repo_head(fx.repo_dir, fx.commit1_oid)?
+        refresh_orchestrator_snapshot(mut state, mut store)
+        assert state.snapshot.cards[0].latest_test_run is .Some(t) && t.currency == .Retest
+        set_repo_head(fx.repo_dir, fx.commit2_oid)?
+        state.test_profile.cmd_hash = other.clone()
+        refresh_orchestrator_snapshot(mut state, mut store)
+        assert state.snapshot.cards[0].latest_test_run is .Some(t) && t.currency == .Retest
+        let _ = record_card_test_run(mut store, NewCardTestRun {test_cmd_hash: other, ..record.clone()})?
+        refresh_orchestrator_snapshot(mut state, mut store)
+        assert state.snapshot.cards[0].latest_test_run is .Some(t) && t.currency == .Current
+    }
+}
+
+test "a historical citation follows an identical verified blob after an unrelated edit but rejects changed contents" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room_tui_cite_origin_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, origin) = init_real_git_test_repo(tmp.path(), "tui_cite_origin")?
+        let blob = worktree_git(["-C", repo.clone(), "rev-parse", "HEAD:app.txt"], .None)?
+        let store = RoomStore.open(std.path.join(tmp.path(), "room.db"))?
+        defer RoomStore.close(move store)
+        let _ = store.create_room("cite-room", "cite-room", repo)?
+        let _ = store.create_card(NewSolveCard { id: "cite", room_id: "cite-room", goal: "verify citation origin",
+            mode: "normal", status: "open", base_commit_oid: origin.clone(), scope_json: "[]", plan_hash: "" })?
+        let _ = store.record_revision_with_evidence(
+            NewRevision { card_id: "cite", commit_oid: origin.clone(), author_agent: "fixture", summary: "verified cite" },
+            [NewCitation { path: "app.txt", start_line: 2, end_line: 2, quote: "let version = 1", verified: true, blob_oid: blob }],
+            .None)?
+        let ui = new_orchestrator(repo, "LOCAL DB", mut store)?
+        std.sys.write_text(std.path.join(repo, "README"), "unrelated change\n")?
+        let _ = worktree_git(["-C", repo.clone(), "add", "README"], .None)?
+        let _ = worktree_git(["-C", repo.clone(), "commit", "-m", "B: unrelated"], .None)?
+        refresh_orchestrator_snapshot(mut ui, mut store)
+        assert ui.screen.commit_oid != origin
+        jump_to_selected_citation(mut ui)
+        assert ui.tab == 1 && ui.highlight_path == "app.txt" && ui.highlight_start == 2
+        assert ui.toast.contains(short_oid_prefix(origin)) && ui.toast.contains("identical blob")
+        assert ui.snapshot.cards[0].revision is .Some(rev) && rev.commit_oid == origin
+        std.sys.write_text(std.path.join(repo, "app.txt"), "same line count\ndifferent content\nlast\n")?
+        let _ = worktree_git(["-C", repo.clone(), "add", "app.txt"], .None)?
+        let _ = worktree_git(["-C", repo.clone(), "commit", "-m", "C: edited source"], .None)?
+        refresh_orchestrator_snapshot(mut ui, mut store)
+        ui.tab = 0
+        select_screen_file(mut ui.screen, 0)
+        let previous = ui.screen.active_path()
+        jump_to_selected_citation(mut ui)
+        assert ui.tab == 0 && ui.screen.active_path() == previous && ui.highlight_path.is_empty()
+        assert ui.toast.contains("Citation source changed")
+        assert ui.snapshot.cards[0].revision is .Some(rev) && rev.commit_oid == origin
+    }
+}
+
+test "TUI auto label distinguishes missing worker and reviewer, unprobed adapters and unverified login" {
+    let cfg = McpHubRuntimeConfig {
+        auto_worker: .Some(agent_test_preset(.Codex)), auto_reviewer: .Some(agent_test_preset(.Claude)),
+        auto_worker_missing: true, auto_reviewer_probe: "CLI available (provider readiness unverified)",
+    }
+    assert tui_auto_status(cfg, true) == "Auto: worker CLI missing | reviewer login unverified"
+    let full = tui_auto_status(cfg, false)
+    assert full.contains("worker codex [CLI missing]") && full.contains("reviewer claude [login unverified]")
+    cfg.auto_worker_missing = false
+    cfg.auto_reviewer_missing = true
+    cfg.auto_worker = .Some(AgentPreset { vendor: .Codex, program: "adapter", explicit_binary: true })
+    assert tui_auto_status(cfg, true) == "Auto: worker not probed | reviewer CLI missing"
+    cfg.auto_reviewer = .None
+    assert tui_auto_status(cfg, true) == "Auto: worker not probed (exact_solo)"
+    cfg.auto_worker = .None
+    assert tui_auto_status(cfg, false).is_empty()
+}
+
+test "quarantined TUI cards show preserved recovery metadata and keep ordinary cards usable" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room_tui_recovery_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, base) = init_real_git_test_repo(tmp.path(), "recovery-ui")?
+        let hub = McpHub.open(std.path.join(tmp.path(), "room.db"), repo)?
+        defer McpHub.close(move hub)
+        for id in ["slow", "normal", "metadata-missing", "lost-fence", "running"] {
+            let _ = hub.store.create_card(NewSolveCard {
+                id: id.clone(), room_id: hub.room_id.clone(), goal: "Recovery fixture",
+                mode: "normal", status: "open", base_commit_oid: base.clone(), scope_json: r#"["app.txt"]"#,
+            })?
+        }
+        // Recorded worktree intentionally points to the real synthetic repo, not guessed metadata.
+        let _ = upsert_card_worktree(mut hub.store, UpsertCardWorktree {
+            card_id: "slow", branch: "ai-room/slow", worktree_path: repo.clone(), base_commit_oid: base.clone(), status: "active",
+        })?
+        let hash = compute_test_cmd_hash(["test"])
+        let _ = record_card_test_run(mut hub.store, NewCardTestRun {
+            card_id: "slow", commit_oid: base, passed: true, exit_code: 0, duration_ms: 1,
+            output_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            stdout_tail: "", stderr_tail: "", test_cmd_hash: hash.clone(),
+        })?
+        // Begin with a healthy frame, then simulate ownership loss after the frame was drawn.
+        let profile = UiTestProfile { room_id: hub.room_id.clone(), cmd_hash: hash }
+        let ui = new_orchestrator(repo, "HUB LIVE", mut hub.store, move profile)?
+        let slow_idx = for i in 0..ui.snapshot.cards.len() { if ui.snapshot.cards[i].card.id == "slow" { break i } } else { 0 }
+        ui.selected = slow_idx
+        assert ui.snapshot.cards[slow_idx].card.id == "slow"
+        assert ui.snapshot.cards[slow_idx].latest_test_run is .Some(t) && t.currency == .Current
+        let _ = update_live_orchestrator(mut ui, .CancelRequest, mut hub)
+        assert ui.confirming_cancel
+        for id in ["slow", "metadata-missing", "running"] {
+            let _ = exec_stmt(mut hub.store.db, "INSERT INTO auto_attempt_fences(room_id,card_id) VALUES(?1,?2)",
+                [bsqlite.OwnedVal.text(hub.room_id), bsqlite.OwnedVal.text(id)], "seed fixture fence")?
+        }
+        hub.interrupted_auto_cards = ["slow", "metadata-missing", "lost-fence"]
+        hub.auto_cards = ["running"]
+        let _ = update_live_orchestrator(mut ui, .CancelConfirm, mut hub)
+        assert !ui.confirming_cancel && !ui.confirming && ui.last_mutated_card is .None
+        assert ui.toast.contains("outcome unknown")
+        assert hub.store.get_card("slow")? is .Some(c) && c.status == "open"
+        assert ui.snapshot.cards[slow_idx].auto_recovery
+        assert ui.snapshot.cards[slow_idx].latest_test_run is .Some(t) && t.currency == .Historical
+        assert !ui.snapshot.cards[slow_idx].worktree.is_none()
+        let _ = update_live_orchestrator(mut ui, .CheckStale, mut hub)
+        assert ui.toast.contains("outcome unknown")
+        let _ = update_live_orchestrator(mut ui, .ApproveConfirm, mut hub)
+        assert ui.toast.contains("outcome unknown")
+        assert hub.store.get_card("slow")? is .Some(c) && c.status == "open"
+
+        ui.toast = ""
+        for size in [(160u16, 48u16), (100u16, 30u16), (68u16, 32u16)] {
+            let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
+            let _ = app.draw { mut v => draw_orchestrator(ui, mut v) }
+            assert app.contains("[recovery]") && app.contains("Interrupted attempt: outcome unknown")
+            assert app.contains("docs/operations.md#")
+            assert app.contains("ai-room/slow") && app.contains("quarantined")
+            assert app.contains("Path:")
+            assert !app.contains("Check Stale") && !app.contains("Cancel Card") && !app.contains("Approve Plan")
+            assert !app.contains("Tests: PASS") && !app.contains("[active]")
+            if size.0 >= 100u16 {
+                assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+                assert tui.audit_focus(app.rt).is_empty()
+                assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+            }
+        }
+        let app = tui.TestApp.new<OrchestratorMsg>(160, 48)
+        for i in 0..ui.snapshot.cards.len() {
+            let _ = update_live_orchestrator(mut ui, .Select(i), mut hub)
+            ui.toast = ""
+            let _ = app.draw { mut v => draw_orchestrator(ui, mut v) }
+            let id = ui.snapshot.cards[i].card.id.clone()
+            if id == "normal" || id == "running" {
+                assert !ui.snapshot.cards[i].auto_recovery
+                assert app.contains("Check Stale") && app.contains("Cancel Card")
+                assert !app.contains("outcome unknown")
+            } else if id == "metadata-missing" || id == "lost-fence" {
+                assert ui.snapshot.cards[i].auto_recovery
+                assert app.contains("branch/path not recorded")
+                assert !app.contains("Cancel Card")
+            }
+        }
+        // Even local/offline mode must not bypass an unresolved durable row.
+        let other = new_orchestrator(repo, "LOCAL DB", mut hub.store)?
+        other.selected = slow_idx
+        let _ = update_orchestrator(mut other, .CancelConfirm, mut hub.store)
+        assert other.toast.contains("Recovery required")
+        assert hub.store.get_card("slow")? is .Some(c) && c.status == "open"
+        let fence = query_rows(mut hub.store.db, "SELECT card_id FROM auto_attempt_fences WHERE card_id=?1",
+            [bsqlite.OwnedVal.text("slow")], "assert fixture fence preserved")?
+        assert fence.len() == 1
+    }
+}
+
+test "closed worktree receipt stays historical at its tested SHA across profile and main changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room_ui_closed_receipt_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, origin) = init_real_git_test_repo(tmp.path(), "closed-receipt")?
+        let active_dir = std.path.join(tmp.path(), "active-tree")
+        let unavailable_dir = std.path.join(tmp.path(), "not-a-repository")
+        std.sys.Fs.make_dir_all(unavailable_dir)?
+        let _ = worktree_git(["-C", repo.clone(), "worktree", "add", "--detach", active_dir.clone(), origin.clone()], .None)?
+        let store = RoomStore.open(std.path.join(tmp.path(), "room.db"))?
+        defer RoomStore.close(move store)
+        let _ = store.create_room("receipt-room", "receipt", repo)?
+        let hash = compute_test_cmd_hash(["test", "--unit"])
+        let changed = compute_test_cmd_hash(["test", "--other"])
+
+        // Recorded states only; the active fixture has its own real HEAD. Closed paths need
+        // not exist; an expected active missing or non-Git path is not proof of closure.
+        let cases: Vec<(str, str, str, bool)> = [
+            ("cleaned-pass", "cleaned", std.path.join(tmp.path(), "removed-pass"), true),
+            ("cleaned-fail", "cleaned", std.path.join(tmp.path(), "removed-fail"), false),
+            ("merged-pass", "merged", std.path.join(tmp.path(), "merged-tree"), true),
+            ("active-pass", "active", active_dir.clone(), true),
+            ("active-missing", "active", std.path.join(tmp.path(), "missing-active"), true),
+            ("active-unavailable", "active", unavailable_dir, true),
+        ]
+        for c in cases {
+            let id = c.0
+            let _ = store.create_card(NewSolveCard {
+                id: id.clone(), room_id: "receipt-room", goal: "Verify receipt history",
+                mode: "normal", status: "accepted", base_commit_oid: origin.clone(), scope_json: r#"["app.txt"]"#,
+            })?
+            let _ = store.record_revision_with_evidence(
+                NewRevision { card_id: id.clone(), commit_oid: origin.clone(), author_agent: "fixture", summary: "Recorded revision" }, [], .None)?
+            let _ = upsert_card_worktree(mut store, UpsertCardWorktree {
+                card_id: id.clone(), branch: "ai-room/$id", worktree_path: c.2.clone(), base_commit_oid: origin.clone(), status: c.1.clone(),
+            })?
+            let _ = record_card_test_run(mut store, NewCardTestRun {
+                card_id: id.clone(), commit_oid: origin.clone(), passed: c.3, exit_code: if c.3 { 0i32 } else { 1i32 }, duration_ms: 1,
+                output_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                stdout_tail: "", stderr_tail: "", test_cmd_hash: hash.clone(),
+            })?
+        }
+        let profile = UiTestProfile { room_id: "receipt-room", cmd_hash: hash.clone() }
+        let ui = new_orchestrator(repo, "HUB LIVE", mut store, move profile)?
+        assert ui.snapshot.cards.len() == 6
+        for i in 0..ui.snapshot.cards.len() {
+            let item = ui.snapshot.cards[i]
+            if item.card.id == "cleaned-pass" {
+                assert item.latest_test_run is .Some(t) && t.currency == .Historical
+            }
+        }
+        // Unrelated main change leaves the inspected code and active linked worktree intact.
+        std.sys.write_text(std.path.join(repo, "README"), "unrelated later change\n")?
+        let _ = worktree_git(["-C", repo.clone(), "add", "README"], .None)?
+        let _ = worktree_git(["-C", repo.clone(), "commit", "-m", "unrelated later main"], .None)?
+        let later = worktree_git(["-C", repo.clone(), "rev-parse", "HEAD"], .None)?
+        assert later != origin
+        assert worktree_git(["-C", active_dir.clone(), "rev-parse", "HEAD"], .None)? == origin
+        let app = tui.TestApp.new<OrchestratorMsg>(160, 48)
+        for argv in [hash.clone(), changed, ""] {
+            ui.test_profile.cmd_hash = argv.clone()
+            refresh_orchestrator_snapshot(mut ui, mut store)
+            for i in 0..ui.snapshot.cards.len() {
+                let item = ui.snapshot.cards[i]
+                let .Some(tr) = item.latest_test_run else { assert false; return }
+                assert tr.commit_oid == origin
+                let closed = item.worktree is .Some(w) && (w.status == "merged" || w.status == "cleaned")
+                let currency: UiReceiptCurrency = if closed || argv.is_empty() { .Historical }
+                    else if item.card.id == "active-pass" && argv == hash { .Current } else { .Retest }
+                assert tr.currency == currency
+                ui.selected = i
+                let _ = app.draw { mut v => draw_orchestrator(ui, mut v) }
+                let label = match currency {
+                    .Historical => if tr.passed { "historical PASS" } else { "historical FAIL" }
+                    .Current => "PASS"
+                    .Retest => "Retest required"
+                }
+                assert app.contains("Tests: $label (${short_oid_prefix(origin)},")
+                if closed {
+                    assert !app.contains("Tests: Retest required") && !app.contains("Tests: PASS (")
+                }
+            }
+        }
+        // Matching argv alone is insufficient when the active worktree advances beyond the receipt.
+        let _ = worktree_git(["-C", active_dir.clone(), "checkout", "--detach", later], .None)?
+        ui.test_profile.cmd_hash = hash
+        refresh_orchestrator_snapshot(mut ui, mut store)
+        for item in ui.snapshot.cards {
+            if item.card.id == "active-pass" { assert item.latest_test_run is .Some(t) && t.currency == .Retest }
+            if item.card.id == "cleaned-pass" { assert item.latest_test_run is .Some(t) && t.currency == .Historical }
+        }
+    }
+}
+
+test "offline TUI leaves another repository's selected card and same-name room read-only" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room_ownership_tui_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = std.path.join(tmp.path(), "A")
+        let b = std.path.join(tmp.path(), "B")
+        std.sys.Fs.make_dir_all(a)?
+        std.sys.Fs.make_dir_all(b)?
+        let repo_a = create_sample_fixture_repo(a)?
+        let repo_b = create_sample_fixture_repo(b)?
+        let store = RoomStore.open(std.path.join(tmp.path(), "room.db"))?
+        defer RoomStore.close(move store)
+        let room = "room:${repo_name_from_root(repo_a)}"
+        let _ = store.create_room(room, repo_name_from_root(repo_a), repo_a)?
+        let _ = store.create_card(NewSolveCard { id: "owner-card", room_id: room.clone(), goal: "belongs to A", base_commit_oid: "1111111111111111111111111111111111111111" })?
+        let state = new_orchestrator(repo_b, "LOCAL DB", mut store)?
+        assert state.snapshot.cards.len() == 1
+        assert state.snapshot.cards[0].card.id == "owner-card"
+        let before = store.get_card("owner-card")?
+        let _ = update_orchestrator(mut state, .CancelConfirm, mut store)
+        assert state.toast.contains("another repository root")
+        assert store.get_card("owner-card")? == before
+        assert (try resolve_or_create_active_room_id(mut store, state)) is .Err(_)
+        state.chat_input.set_text("foreign post")
+        let _ = update_orchestrator(mut state, .SendChat, mut store)
+        assert store.list_recent_messages(room, 10)?.is_empty()
+        let own = new_orchestrator(repo_a, "LOCAL DB", mut store)?
+        assert resolve_or_create_active_room_id(mut store, own)? == room
+    }
+}
+
+test "offline TUI preserves historical room IDs, does not guess competing histories" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("room_alias_tui_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = create_sample_fixture_repo(tmp.path())?
+        let store = RoomStore.open(std.path.join(tmp.path(), "room.db"))?
+        defer RoomStore.close(move store)
+        let legacy = "room:old-spelling"
+        let canonical = "room:${repo_name_from_root(repo)}"
+        let _ = store.create_room(legacy, "old-spelling", repo)?
+        let _ = store.post_message(NewRoomMessage { room_id: legacy.clone(), author_agent: "fixture", body: "original message" })?
+        let state = new_orchestrator(repo, "LOCAL DB", mut store)?
+        assert resolve_or_create_active_room_id(mut store, state)? == legacy
+        assert store.list_rooms()?.len() == 1
+        let _ = store.create_room(canonical, repo_name_from_root(repo), repo)?
+        assert resolve_or_create_active_room_id(mut store, state)? == legacy
+        state.chat_input.set_text("continue previous room")
+        let _ = update_orchestrator(mut state, .SendChat, mut store)
+        assert store.list_recent_messages(legacy, 10)?.len() == 2
+        assert store.list_recent_messages(canonical, 10)?.is_empty()
+        let _ = store.post_message(NewRoomMessage { room_id: canonical.clone(), author_agent: "fixture", body: "separate conversation" })?
+        refresh_orchestrator_snapshot(mut state, mut store)
+        assert state.snapshot.messages.len() == 3
+        assert (try resolve_or_create_active_room_id(mut store, state)) is .Err(_)
+        state.chat_input.set_text("must not be misdirected")
+        let _ = update_orchestrator(mut state, .SendChat, mut store)
+        assert state.toast.contains("multiple room histories")
+        assert store.list_recent_messages(legacy, 10)?.len() == 2
+        assert store.list_recent_messages(canonical, 10)?.len() == 1
     }
 }

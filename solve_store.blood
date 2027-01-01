@@ -2,6 +2,7 @@ namespace ai_room
 
 priv struct SolveStoreCreation {
     id: str, room_id: str, goal: str, base_commit_oid: str,
+    target_branch: str = "",
 }
 priv struct SolveStoreSubmission {
     card_id: str, author: str, plan_hash: str, commit_oid: str, summary: str,
@@ -16,7 +17,7 @@ priv fn solve_store_create(
     try {
         store.create_card(NewSolveCard {
             id: creation.id.clone(), room_id: creation.room_id.clone(), goal: creation.goal.clone(),
-            base_commit_oid: creation.base_commit_oid.clone(), scope_json: json,
+            base_commit_oid: creation.base_commit_oid.clone(), target_branch: creation.target_branch.clone(), scope_json: json,
             mode: card.mode.as_str(), status: card.status.as_str(),
         })?
     } catch { e => fail SolveError.Store(e) }

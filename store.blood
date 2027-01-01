@@ -62,6 +62,7 @@ pub struct NewSolveCard {
     pub base_commit_oid: str
     pub scope_json: str = "[]"
     pub plan_hash: str = ""
+    pub target_branch: str = ""
 }
 
 @derive(Eq, Show)
@@ -76,6 +77,28 @@ pub struct SolveCardRecord {
     pub plan_hash: str
     pub created_at_ns: i64
     pub updated_at_ns: i64
+    pub target_branch: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DebateDecisionRecord {
+    pub card_id: str
+    pub moderator: str
+    pub summary: str
+    pub commit_oid: str
+    pub accepted: bool
+    pub created_at_ns: i64
+}
+
+priv struct NewDebateDecision {
+    room_id: str
+    card_id: str
+    moderator: str
+    summary: str
+    commit_oid: str
+    accepted: bool
+    state_json: str
+    recipient: Option<str> = .None
 }
 
 @derive(Eq, Show)
@@ -149,6 +172,8 @@ pub struct NewBudgetEvent {
     pub output_tokens: u64
     pub cost_micro_usd: u64
     pub outcome: str = "ok"
+    pub tokens_reported_calls: u64 = 0
+    pub cost_reported_calls: u64 = 0
 }
 
 @derive(Eq, Show)
@@ -163,6 +188,8 @@ pub struct BudgetEventRecord {
     pub cost_micro_usd: u64
     pub outcome: str
     pub created_at_ns: i64
+    pub tokens_reported_calls: u64 = 0
+    pub cost_reported_calls: u64 = 0
 }
 
 @derive(Eq, Show)
@@ -273,6 +300,31 @@ priv fn build_migrations() -> Vec<SchemaMigration> {
                 "CREATE INDEX IF NOT EXISTS idx_card_worktrees_status ON card_worktrees(status)",
                 "CREATE TABLE IF NOT EXISTS card_test_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, card_id TEXT NOT NULL REFERENCES solve_cards(id) ON DELETE CASCADE, commit_oid TEXT NOT NULL, passed INTEGER NOT NULL CHECK (passed IN (0, 1)), exit_code INTEGER NOT NULL, duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0), output_hash TEXT NOT NULL, stdout_tail TEXT NOT NULL, stderr_tail TEXT NOT NULL, created_at_ns INTEGER NOT NULL)",
                 "CREATE INDEX IF NOT EXISTS idx_card_test_runs_card ON card_test_runs(card_id, id)",
+            ],
+        },
+        SchemaMigration {
+            version: 6,
+            name: "0006_test_cmd_fingerprint",
+            stmts: [
+                "ALTER TABLE card_test_runs ADD COLUMN test_cmd_hash TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE card_test_runs ADD COLUMN test_cmd_display TEXT NOT NULL DEFAULT ''",
+            ],
+        },
+        SchemaMigration {
+            version: 7,
+            name: "0007_usage_presence_and_auto_attempt_fences",
+            stmts: [
+                "ALTER TABLE budget_events ADD COLUMN tokens_reported_calls INTEGER NOT NULL DEFAULT 0 CHECK (tokens_reported_calls >= 0)",
+                "ALTER TABLE budget_events ADD COLUMN cost_reported_calls INTEGER NOT NULL DEFAULT 0 CHECK (cost_reported_calls >= 0)",
+                "CREATE TABLE IF NOT EXISTS auto_attempt_fences (attempt_id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL, card_id TEXT NOT NULL REFERENCES solve_cards(id) ON DELETE CASCADE, UNIQUE(room_id,card_id))",
+            ],
+        },
+        SchemaMigration {
+            version: 8,
+            name: "0008_card_target_and_debate_decision",
+            stmts: [
+                "ALTER TABLE solve_cards ADD COLUMN target_branch TEXT NOT NULL DEFAULT ''",
+                "CREATE TABLE IF NOT EXISTS debate_decisions (card_id TEXT PRIMARY KEY REFERENCES solve_cards(id) ON DELETE CASCADE, moderator TEXT NOT NULL, summary TEXT NOT NULL, commit_oid TEXT NOT NULL, accepted INTEGER NOT NULL CHECK (accepted IN (0,1)), created_at_ns INTEGER NOT NULL)",
             ],
         },
     ]
@@ -831,6 +883,56 @@ pub fn RoomStore.list_rooms(mut store: RoomStore) -> Vec<RoomRecord> needs { std
     out
 }
 
+/// A room with no direct records cannot own any card-dependent revisions,
+/// citations, worktrees, receipts, state or decisions. Count expired leases,
+/// zero-usage events and attempt fences too: they are still history.
+priv fn room_has_history(mut store: RoomStore, room_id: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    for table in ["solve_cards", "file_leases", "budget_events", "decisions_index", "room_messages", "auto_attempt_fences"] {
+        let rows = query_rows(mut store.db, "SELECT room_id FROM $table WHERE room_id=?1 LIMIT 1",
+            [bsqlite.OwnedVal.text(room_id)], "resolve existing room")?
+        if !rows.is_empty() { return true }
+    }
+    false
+}
+
+/// Older builds used the spelling of the requested directory in room IDs.
+/// Reuse original history only for the same actual directory. Never rename
+/// or combine histories, and never adopt a room just because its name folds.
+priv fn resolve_existing_room_id(mut store: RoomStore, canonical: str, repo_root: str) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    let rooms = store.list_rooms()?
+    let empty: Vec<str> = []
+    let populated: Vec<str> = []
+    let canonical_exists = false
+    for rm in rooms {
+        let matches_root = same_room_directory(rm.repo_root, repo_root)
+        if rm.id == canonical {
+            if !matches_root {
+                fail StoreError.InvalidInput { detail: "room belongs to another repository root; use the owning checkout or a separate database" }
+            }
+            canonical_exists = true
+        }
+        if matches_root {
+            if room_has_history(mut store, rm.id)? {
+                populated.push(rm.id.clone())
+            } else {
+                empty.push(rm.id.clone())
+            }
+        }
+    }
+    // A newly-created empty canonical room must not mask older data. If
+    // both have history, neither is implicitly selected, even if canonical.
+    if populated.len() == 1 { return .Some(populated[0].clone()) }
+    if populated.len() > 1 {
+        fail StoreError.InvalidInput { detail: "multiple room histories match this checkout; no room selected or merged. Stop the server and inspect with --status or --tui; see docs/operations.md" }
+    }
+    if canonical_exists { return .Some(canonical.clone()) }
+    if empty.len() == 1 { return .Some(empty[0].clone()) }
+    if empty.len() > 1 {
+        fail StoreError.InvalidInput { detail: "multiple rooms match this checkout; no room selected. Inspect with --status or --tui; see docs/operations.md" }
+    }
+    .None
+}
+
 // ---------------------------------------------------------------------------
 // Solve Cards CRUD + FTS5 card indexing
 // ---------------------------------------------------------------------------
@@ -847,6 +949,7 @@ priv fn decode_card_row(row: [bsqlite.OwnedVal]) -> SolveCardRecord fails { Stor
         plan_hash: cell_str(row, 7, "solve_cards")?,
         created_at_ns: cell_i64(row, 8, "solve_cards")?,
         updated_at_ns: cell_i64(row, 9, "solve_cards")?,
+        target_branch: cell_str(row, 10, "solve_cards")?,
     }
 }
 
@@ -908,7 +1011,7 @@ pub fn RoomStore.create_card(
         || card.goal.trim().is_empty()
         || card.mode.trim().is_empty()
         || card.status.trim().is_empty()
-        || card.base_commit_oid.trim().is_empty()
+        || card.base_commit_oid.trim().is_empty() || has_nul_byte(card.target_branch)
     {
         fail StoreError.InvalidInput { detail: "solve_card required fields must be non-empty" }
     }
@@ -917,7 +1020,7 @@ pub fn RoomStore.create_card(
         try {
             let _ = exec_stmt(
                 mut tx,
-                "INSERT INTO solve_cards(id, room_id, goal, mode, status, base_commit_oid, scope_json, plan_hash, created_at_ns, updated_at_ns) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO solve_cards(id, room_id, goal, mode, status, base_commit_oid, scope_json, plan_hash, created_at_ns, updated_at_ns, target_branch) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 [
                     bsqlite.OwnedVal.text(card.id),
                     bsqlite.OwnedVal.text(card.room_id),
@@ -929,6 +1032,7 @@ pub fn RoomStore.create_card(
                     bsqlite.OwnedVal.text(card.plan_hash),
                     bsqlite.OwnedVal.Int(now_ns),
                     bsqlite.OwnedVal.Int(now_ns),
+                    bsqlite.OwnedVal.text(card.target_branch),
                 ],
                 "insert solve_card",
             )?
@@ -955,6 +1059,7 @@ pub fn RoomStore.create_card(
         status: card.status.clone(),
         base_commit_oid: card.base_commit_oid.clone(),
         scope_json: card.scope_json.clone(),
+        target_branch: card.target_branch.clone(),
         plan_hash: card.plan_hash.clone(),
         created_at_ns: now_ns,
         updated_at_ns: now_ns,
@@ -967,7 +1072,7 @@ pub fn RoomStore.get_card(
 ) -> Option<SolveCardRecord> needs { std.sys.Fs } fails { StoreError } {
     let rows = query_rows(
         mut store.db,
-        "SELECT id, room_id, goal, mode, status, base_commit_oid, scope_json, plan_hash, created_at_ns, updated_at_ns FROM solve_cards WHERE id = ?1",
+        "SELECT id, room_id, goal, mode, status, base_commit_oid, scope_json, plan_hash, created_at_ns, updated_at_ns, target_branch FROM solve_cards WHERE id = ?1",
         [bsqlite.OwnedVal.text(card_id)],
         "get_card",
     )?
@@ -983,7 +1088,7 @@ pub fn RoomStore.list_cards_for_room(
 ) -> Vec<SolveCardRecord> needs { std.sys.Fs } fails { StoreError } {
     let rows = query_rows(
         mut store.db,
-        "SELECT id, room_id, goal, mode, status, base_commit_oid, scope_json, plan_hash, created_at_ns, updated_at_ns FROM solve_cards WHERE room_id = ?1 ORDER BY created_at_ns ASC, id ASC",
+        "SELECT id, room_id, goal, mode, status, base_commit_oid, scope_json, plan_hash, created_at_ns, updated_at_ns, target_branch FROM solve_cards WHERE room_id = ?1 ORDER BY created_at_ns ASC, id ASC",
         [bsqlite.OwnedVal.text(room_id)],
         "list_cards_for_room",
     )?
@@ -1196,7 +1301,7 @@ priv fn insert_budget_event_in_tx(
     }
     let _ = exec_stmt(
         mut tx,
-        "INSERT INTO budget_events(room_id, card_id, model, calls_delta, input_tokens, output_tokens, cost_micro_usd, outcome, created_at_ns) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO budget_events(room_id, card_id, model, calls_delta, input_tokens, output_tokens, cost_micro_usd, outcome, created_at_ns, tokens_reported_calls, cost_reported_calls) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         [
             bsqlite.OwnedVal.text(ev.room_id),
             card_val,
@@ -1207,6 +1312,8 @@ priv fn insert_budget_event_in_tx(
             bsqlite.OwnedVal.Int(cost_i),
             bsqlite.OwnedVal.text(ev.outcome),
             bsqlite.OwnedVal.Int(now_ns),
+            bsqlite.OwnedVal.Int(u64_to_i64_checked(ev.tokens_reported_calls, "tokens_reported_calls")?),
+            bsqlite.OwnedVal.Int(u64_to_i64_checked(ev.cost_reported_calls, "cost_reported_calls")?),
         ],
         "insert budget_event",
     )?
@@ -1220,6 +1327,7 @@ priv fn insert_budget_event_in_tx(
         input_tokens: ev.input_tokens,
         output_tokens: ev.output_tokens,
         cost_micro_usd: ev.cost_micro_usd,
+        tokens_reported_calls: ev.tokens_reported_calls, cost_reported_calls: ev.cost_reported_calls,
         outcome: ev.outcome.clone(),
         created_at_ns: now_ns,
     }
@@ -1664,18 +1772,45 @@ pub fn RoomStore.record_budget_event(
     }?
 }
 
-priv fn aggregate_budget_rows(rows: Vec<Vec<bsqlite.OwnedVal>>) -> BudgetLedger fails { StoreError } {
-    let ledger = BudgetLedger {}
-    for row in rows {
-        let calls = cell_u64(row.view_of(), 0, "budget_events")?
-        let in_tok = cell_u64(row.view_of(), 1, "budget_events")?
-        let out_tok = cell_u64(row.view_of(), 2, "budget_events")?
-        let cost = cell_u64(row.view_of(), 3, "budget_events")?
-        ledger.calls_used = saturating_add_u64(ledger.calls_used, calls)
-        ledger.input_tokens_used = saturating_add_u64(ledger.input_tokens_used, in_tok)
-        ledger.output_tokens_used = saturating_add_u64(ledger.output_tokens_used, out_tok)
-        ledger.cost_micro_usd_used = saturating_add_u64(ledger.cost_micro_usd_used, cost)
+// Read each integer from the current statement row before stepping again. Do not
+// retain/clone a whole room's event rows or use signed SQLite SUM for u64 totals.
+priv fn budget_column_u64(st: bsqlite.Statement, col: u32, db: bsqlite.Database, op: str) -> u64 fails { StoreError } {
+    let val = try { st.column(col)? } catch { e => fail map_bsqlite_error(db, e, op) }
+    match val {
+        .Int(n) => {
+            if n < 0 { fail StoreError.Internal { detail: "budget_events: negative integer $n in unsigned column $col" } }
+            n.to_u64()
+        }
+        _ => fail StoreError.Internal { detail: "budget_events: expected INTEGER in column $col" }
     }
+}
+
+priv fn query_budget_ledger(
+    mut db: bsqlite.Database,
+    sql_text: str,
+    id: str,
+    op: str,
+) -> BudgetLedger needs { std.sys.Fs } fails { StoreError } {
+    let st = try { db.prepare(sql_text)? } catch { e => fail map_bsqlite_error(db, e, op) }
+    let ledger = BudgetLedger {}
+    let scan = try {
+        bind_all(mut st, [bsqlite.OwnedVal.text(id)], db, op)?
+        loop {
+            let step = try { st.step(mut db)? } catch { e => fail map_bsqlite_error(db, e, op) }
+            if step == .Done { break }
+            ledger.calls_used = saturating_add_u64(ledger.calls_used, budget_column_u64(st, 0, db, op)?)
+            ledger.input_tokens_used = saturating_add_u64(ledger.input_tokens_used, budget_column_u64(st, 1, db, op)?)
+            ledger.output_tokens_used = saturating_add_u64(ledger.output_tokens_used, budget_column_u64(st, 2, db, op)?)
+            ledger.cost_micro_usd_used = saturating_add_u64(ledger.cost_micro_usd_used, budget_column_u64(st, 3, db, op)?)
+            ledger.tokens_reported_calls = saturating_add_u64(ledger.tokens_reported_calls, budget_column_u64(st, 4, db, op)?)
+            ledger.cost_reported_calls = saturating_add_u64(ledger.cost_reported_calls, budget_column_u64(st, 5, db, op)?)
+        }
+    }
+    // A row may fail validation while the cursor is parked on it. Release the
+    // linear statement in both paths and return no partial totals after failure.
+    let closed = try finish_stmt(move st, mut db, op)
+    scan?
+    closed?
     ledger
 }
 
@@ -1684,13 +1819,12 @@ pub fn RoomStore.get_room_budget_ledger(
     mut store: RoomStore,
     room_id: str,
 ) -> BudgetLedger needs { std.sys.Fs } fails { StoreError } {
-    let rows = query_rows(
+    query_budget_ledger(
         mut store.db,
-        "SELECT calls_delta, input_tokens, output_tokens, cost_micro_usd FROM budget_events WHERE room_id = ?1",
-        [bsqlite.OwnedVal.text(room_id)],
+        "SELECT calls_delta, input_tokens, output_tokens, cost_micro_usd, tokens_reported_calls, cost_reported_calls FROM budget_events WHERE room_id = ?1",
+        room_id,
         "get_room_budget_ledger",
     )?
-    aggregate_budget_rows(rows)?
 }
 
 /// Aggregates all `budget_events` (including failed calls) for `card_id` into an overflow-safe `BudgetLedger`.
@@ -1698,13 +1832,12 @@ pub fn RoomStore.get_card_budget_ledger(
     mut store: RoomStore,
     card_id: str,
 ) -> BudgetLedger needs { std.sys.Fs } fails { StoreError } {
-    let rows = query_rows(
+    query_budget_ledger(
         mut store.db,
-        "SELECT calls_delta, input_tokens, output_tokens, cost_micro_usd FROM budget_events WHERE card_id = ?1",
-        [bsqlite.OwnedVal.text(card_id)],
+        "SELECT calls_delta, input_tokens, output_tokens, cost_micro_usd, tokens_reported_calls, cost_reported_calls FROM budget_events WHERE card_id = ?1",
+        card_id,
         "get_card_budget_ledger",
     )?
-    aggregate_budget_rows(rows)?
 }
 
 // ---------------------------------------------------------------------------
@@ -2135,6 +2268,74 @@ pub fn RoomStore.post_message(
     }?
 }
 
+/// Read an actual recorded closure only; an absent historical record is not
+/// reconstructed from a mutable checkout or ordinary chat.
+pub fn get_debate_decision(mut store: RoomStore, card_id: str) -> Option<DebateDecisionRecord> needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_rows(mut store.db,
+        "SELECT card_id,moderator,summary,commit_oid,accepted,created_at_ns FROM debate_decisions WHERE card_id=?1",
+        [bsqlite.OwnedVal.text(card_id)], "read debate decision")?
+    let .Some(row) = rows.get_view(0) else { return .None }
+    .Some(DebateDecisionRecord {
+        card_id: cell_str(row.view_of(), 0, "debate decision")?,
+        moderator: cell_str(row.view_of(), 1, "debate decision")?,
+        summary: cell_str(row.view_of(), 2, "debate decision")?,
+        commit_oid: cell_str(row.view_of(), 3, "debate decision")?,
+        accepted: cell_i64(row.view_of(), 4, "debate decision")? == 1,
+        created_at_ns: cell_i64(row.view_of(), 5, "debate decision")?,
+    })
+}
+
+// Close a debate, freeze its decision snapshot, atomically persist the machine
+// state and append the real synthesis to the existing decision index and chat.
+// The null revision_id explicitly means this is not a code revision.
+priv fn close_debate_atomic(mut store: RoomStore, decision: NewDebateDecision) -> i64
+    needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if decision.commit_oid.is_empty() || decision.moderator.trim().is_empty() || decision.summary.trim().is_empty()
+        || decision.state_json.trim().is_empty() || has_nul_byte(decision.summary) || has_nul_byte(decision.moderator) {
+        fail StoreError.InvalidInput { detail: "debate closure requires a moderator, synthesis, snapshot and state" }
+    }
+    let status = if decision.accepted { "accepted" } else { "rejected" }
+    let body = "[Synthesis $status] ${decision.summary}"
+    if body.len() > MAX_ROOM_MESSAGE_BYTES { fail StoreError.InvalidInput { detail: "synthesis exceeds message limit" } }
+    let now = sync_clock(mut store.db)
+    run_tx(mut store.db, "close debate") { mut tx =>
+        try {
+            verify_card_belongs_to_room(mut tx, decision.card_id, decision.room_id, "close debate")?
+            let rows = query_rows(mut tx, "SELECT goal FROM solve_cards WHERE id=?1 AND room_id=?2 AND mode='debate' AND status='in_review'",
+                [bsqlite.OwnedVal.text(decision.card_id), bsqlite.OwnedVal.text(decision.room_id)], "read review debate")?
+            let .Some(row) = rows.get_view(0) else { fail StoreError.Conflict { detail: "debate is not awaiting synthesis" } }
+            let goal = cell_str(row.view_of(), 0, "debate goal")?
+            let changed = exec_stmt(mut tx,
+                "UPDATE solve_cards SET status=?1,updated_at_ns=?2 WHERE id=?3 AND room_id=?4 AND status='in_review' AND mode='debate'",
+                [bsqlite.OwnedVal.text(status), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(decision.card_id), bsqlite.OwnedVal.text(decision.room_id)], "close debate status")?
+            if changed != 1 { fail StoreError.Conflict { detail: "debate state changed" } }
+            let _ = exec_stmt(mut tx,
+                "INSERT INTO solve_card_state(card_id,state_json,updated_at_ns) VALUES(?1,?2,?3) ON CONFLICT(card_id) DO UPDATE SET state_json=excluded.state_json,updated_at_ns=excluded.updated_at_ns",
+                [bsqlite.OwnedVal.text(decision.card_id), bsqlite.OwnedVal.text(decision.state_json), bsqlite.OwnedVal.Int(now)], "persist debate state")?
+            let _ = exec_stmt(mut tx,
+                "INSERT INTO debate_decisions(card_id,moderator,summary,commit_oid,accepted,created_at_ns) VALUES(?1,?2,?3,?4,?5,?6)",
+                [bsqlite.OwnedVal.text(decision.card_id), bsqlite.OwnedVal.text(decision.moderator), bsqlite.OwnedVal.text(decision.summary),
+                 bsqlite.OwnedVal.text(decision.commit_oid), bsqlite.OwnedVal.Int(if decision.accepted { 1 } else { 0 }), bsqlite.OwnedVal.Int(now)], "insert immutable debate decision")?
+            let placeholders = query_rows(mut tx, "SELECT id FROM decisions_index WHERE card_id=?1 AND revision_id IS NULL",
+                [bsqlite.OwnedVal.text(decision.card_id)], "replace debate goal index")?
+            for row in placeholders {
+                let id = cell_i64(row.view_of(), 0, "decision placeholder")?
+                let _ = exec_stmt(mut tx, "DELETE FROM decisions_fts WHERE rowid=?1", [bsqlite.OwnedVal.Int(id)], "delete debate placeholder FTS")?
+                let _ = exec_stmt(mut tx, "DELETE FROM decisions_index WHERE id=?1", [bsqlite.OwnedVal.Int(id)], "delete debate goal placeholder")?
+            }
+            insert_decision_fts_entry(mut tx, DecisionFtsDoc {
+                room_id: decision.room_id.clone(), card_id: decision.card_id.clone(), revision_id: .None,
+                goal, summary: decision.summary.clone(), citation_paths: "", citation_quotes: "", created_at_ns: now,
+            })?
+            let recipient = match decision.recipient { .Some(r) => bsqlite.OwnedVal.text(r), .None => bsqlite.OwnedVal.Null }
+            let _ = exec_stmt(mut tx, "INSERT INTO room_messages(room_id,card_id,author_agent,recipient_agent,kind,body,created_at_ns) VALUES(?1,?2,?3,?4,'review',?5,?6)",
+                [bsqlite.OwnedVal.text(decision.room_id), bsqlite.OwnedVal.text(decision.card_id), bsqlite.OwnedVal.text(decision.moderator),
+                 recipient, bsqlite.OwnedVal.text(body), bsqlite.OwnedVal.Int(now)], "insert synthesis message")?
+            tx.last_insert_rowid()
+        }
+    }?
+}
+
 /// Reads room messages after cursor `after_id` in ascending `id` order, with optional `card_id`
 /// and exact `only_for_agent` (`recipient_agent == agent` or exact `@<agent>` body token) filters.
 pub fn RoomStore.list_messages_since(
@@ -2310,6 +2511,8 @@ priv struct NewCardTestRun {
     output_hash: str
     stdout_tail: str
     stderr_tail: str
+    test_cmd_hash: str = ""
+    test_cmd_display: str = ""
 }
 
 @derive(Eq, Show)
@@ -2324,6 +2527,8 @@ priv struct CardTestRunRecord {
     stdout_tail: str
     stderr_tail: str
     created_at_ns: i64
+    test_cmd_hash: str = ""
+    test_cmd_display: str = ""
 }
 
 priv fn validate_worktree_field(value: str) fails { StoreError } {
@@ -2362,6 +2567,8 @@ priv fn decode_card_test_run(row: [bsqlite.OwnedVal]) -> CardTestRunRecord fails
         stdout_tail: cell_str(row, 7, "card_test_runs")?,
         stderr_tail: cell_str(row, 8, "card_test_runs")?,
         created_at_ns: cell_i64(row, 9, "card_test_runs")?,
+        test_cmd_hash: cell_str(row, 10, "card_test_runs")?,
+        test_cmd_display: cell_str(row, 11, "card_test_runs")?,
     }
 }
 
@@ -2433,6 +2640,10 @@ priv fn record_card_test_run(mut store: RoomStore, run: NewCardTestRun) -> CardT
     validate_worktree_field(run.card_id)?
     validate_worktree_field(run.commit_oid)?
     validate_worktree_field(run.output_hash)?
+    if (!run.test_cmd_hash.is_empty() && !valid_test_cmd_hash(run.test_cmd_hash))
+        || has_nul_byte(run.test_cmd_display) || run.test_cmd_display.len() > 128 {
+        fail StoreError.InvalidInput { detail: "invalid test command fingerprint or display" }
+    }
     if has_nul_byte(run.stdout_tail) || has_nul_byte(run.stderr_tail)
         || run.stdout_tail.len() > 4_096 || run.stderr_tail.len() > 4_096
         || run.duration_ms > 9_223_372_036_854_775_807 {
@@ -2445,17 +2656,18 @@ priv fn record_card_test_run(mut store: RoomStore, run: NewCardTestRun) -> CardT
                 [bsqlite.OwnedVal.text(run.card_id)], "record_card_test_run card")?
             if card.is_empty() { fail StoreError.NotFound { entity: "solve_card", id: run.card_id.clone() } }
             let _ = exec_stmt(mut tx,
-                "INSERT INTO card_test_runs(card_id, commit_oid, passed, exit_code, duration_ms, output_hash, stdout_tail, stderr_tail, created_at_ns) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO card_test_runs(card_id, commit_oid, passed, exit_code, duration_ms, output_hash, stdout_tail, stderr_tail, created_at_ns, test_cmd_hash, test_cmd_display) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 [bsqlite.OwnedVal.text(run.card_id), bsqlite.OwnedVal.text(run.commit_oid),
                  bsqlite.OwnedVal.Int(if run.passed { 1 } else { 0 }), bsqlite.OwnedVal.Int(run.exit_code.to_i64()),
                  bsqlite.OwnedVal.Int(run.duration_ms.to_i64()), bsqlite.OwnedVal.text(run.output_hash),
                  bsqlite.OwnedVal.text(run.stdout_tail), bsqlite.OwnedVal.text(run.stderr_tail),
-                 bsqlite.OwnedVal.Int(now_ns)], "record_card_test_run")?
+                 bsqlite.OwnedVal.Int(now_ns), bsqlite.OwnedVal.text(run.test_cmd_hash),
+                 bsqlite.OwnedVal.text(run.test_cmd_display)], "record_card_test_run")?
             tx.last_insert_rowid()
         }
     }?
     let rows = query_rows(mut store.db,
-        "SELECT id, card_id, commit_oid, passed, exit_code, duration_ms, output_hash, stdout_tail, stderr_tail, created_at_ns FROM card_test_runs WHERE id = ?1",
+        "SELECT id, card_id, commit_oid, passed, exit_code, duration_ms, output_hash, stdout_tail, stderr_tail, created_at_ns, test_cmd_hash, test_cmd_display FROM card_test_runs WHERE id = ?1",
         [bsqlite.OwnedVal.Int(id)], "record_card_test_run read")?
     let .Some(row) = rows.get_view(0) else { fail StoreError.Internal { detail: "test run missing after insert" } }
     decode_card_test_run(row.view_of())?
@@ -2464,7 +2676,7 @@ priv fn record_card_test_run(mut store: RoomStore, run: NewCardTestRun) -> CardT
 priv fn get_latest_card_test_run(mut store: RoomStore, card_id: str) -> Option<CardTestRunRecord>
     needs { std.sys.Fs } fails { StoreError } {
     let rows = query_rows(mut store.db,
-        "SELECT id, card_id, commit_oid, passed, exit_code, duration_ms, output_hash, stdout_tail, stderr_tail, created_at_ns FROM card_test_runs WHERE card_id = ?1 ORDER BY id DESC LIMIT 1",
+        "SELECT id, card_id, commit_oid, passed, exit_code, duration_ms, output_hash, stdout_tail, stderr_tail, created_at_ns, test_cmd_hash, test_cmd_display FROM card_test_runs WHERE card_id = ?1 ORDER BY id DESC LIMIT 1",
         [bsqlite.OwnedVal.text(card_id)], "get_latest_card_test_run")?
     let .Some(row) = rows.get_view(0) else { return .None }
     .Some(decode_card_test_run(row.view_of())?)
@@ -2475,7 +2687,7 @@ priv fn list_card_test_runs(mut store: RoomStore, card_id: str, limit: u64) -> V
     if limit == 0 { return [] }
     let capped = if limit > MAX_HISTORY_LIMIT { MAX_HISTORY_LIMIT } else { limit }
     let rows = query_rows(mut store.db,
-        "SELECT id, card_id, commit_oid, passed, exit_code, duration_ms, output_hash, stdout_tail, stderr_tail, created_at_ns FROM card_test_runs WHERE card_id = ?1 ORDER BY id DESC LIMIT ?2",
+        "SELECT id, card_id, commit_oid, passed, exit_code, duration_ms, output_hash, stdout_tail, stderr_tail, created_at_ns, test_cmd_hash, test_cmd_display FROM card_test_runs WHERE card_id = ?1 ORDER BY id DESC LIMIT ?2",
         [bsqlite.OwnedVal.text(card_id), bsqlite.OwnedVal.Int(capped.to_i64())], "list_card_test_runs")?
     let out: Vec<CardTestRunRecord> = []
     for row in rows { out.push(decode_card_test_run(row.view_of())?) }

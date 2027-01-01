@@ -689,6 +689,27 @@ test "mcp-config outputs valid copy-paste JSON, rejects non-loopback URLs, and n
     }
 }
 
+test "offline onboarding supplies both auth modes and native shell commands; live templates match the current room" {
+    let url = "http://localhost:8765/mcp"
+    let offline = build_mcp_config_json(url).ok() ?? ""
+    let all = std.json.Value.parse(offline)?
+    assert all.get_view("no_auth") is .Some(no) && no.get_view("streamable_http") is .Some(_)
+    assert all.get_view("usage") is .Some(hint) && hint.as_str() is .Some(usage) && usage.contains("Offline templates")
+    let plain = build_web_mcp_config_json(url, false).ok() ?? ""
+    let gated = build_web_mcp_config_json(url, true).ok() ?? ""
+    assert !plain.contains("Authorization") && !plain.contains("bearer_token_env_var") && !plain.contains("\"env\":")
+    assert gated.contains("Authorization") && gated.contains("bearer_token_env_var") && gated.contains("\"env\":")
+    assert !plain.contains("\"no_auth\":") && !gated.contains("\"no_auth\":")
+    let data = std.json.Value.parse(plain)?
+    assert data.get_view("cli_bridge") is .Some(cli) && cli.get_view("powershell_status") is .Some(ps)
+        && ps.as_str() is .Some(cmd) && cmd.contains(".\\ai_room.exe --call 'http://127.0.0.1:8765/mcp' room_status") && cmd.contains("finally")
+    assert data.get_view("cli_bridge") is .Some(cli) && cli.get_view("status") is .Some(sh)
+        && sh.as_str() == .Some("./ai_room --call 'http://127.0.0.1:8765/mcp' room_status")
+    assert data.get_view("cli_bridge") is .Some(cli) && cli.get_view("powershell_post_stdin") is .Some(post)
+        && post.as_str() is .Some(cmd) && cmd.contains("UTF8Encoding") && cmd.contains("room_post -")
+    assert plain.contains("<ABSOLUTE_BINARY_PATH>")
+}
+
 priv fn run_mcp_call_live_checks(port: u16, token: str) -> Result<(), str> needs {
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
 } {
@@ -1163,7 +1184,8 @@ test "CLI --working-diff parser, runner, and opt-in --test-cmd / --worktrees-dir
     // 5. Stderr runtime config logger sanitizes escapes and reports the default timeout
     provide { std.sys.Stdio.Capture } {
         log_runtime_config(McpHubRuntimeConfig {})
-        assert std.sys.Stdio.Capture.stderr_text()?.trim() == "Test timeout: 300s"
+        assert std.sys.Stdio.Capture.stderr_text()?.trim() ==
+            "Auto-solve off: no worker configured. Room tools are available; see --help for --auto-worker and --test-cmd.\nTest timeout: 300s"
 
         log_runtime_config(McpHubRuntimeConfig {
             worktrees_dir: "/tmp/wt\x1b[31m",
@@ -1171,7 +1193,7 @@ test "CLI --working-diff parser, runner, and opt-in --test-cmd / --worktrees-dir
         })
         let err_out = std.sys.Stdio.Capture.stderr_text()?
         assert err_out.contains("Worktrees dir: /tmp/wt")
-        assert err_out.contains("Test cmd: blood test ok")
+        assert err_out.contains("Test cmd: blood (2 args)") && !err_out.contains("pwn")
         assert !err_out.contains("\x1b") && !err_out.contains("\x07")
     }
 
@@ -1661,6 +1683,32 @@ priv fn auto_tcp_client(port: u16, app: str) -> Result<(), str>
     if mcp_test_is_tool_error(value) || !std.json.encode(value).contains("ready_to_merge") {
         return .Err(mcp_test_first_text(value))
     }
+    let another = auth_test_call(url, "", "solve_create", r#"{"card_id":"slow-case-async","goal":"slow-case-async","mode":"normal","scope":["app.txt"]}"#)?
+    if mcp_test_is_tool_error(another) { return .Err(mcp_test_first_text(another)) }
+    let args = r#"{"card_id":"slow-case-async","async_run":true}"#
+    let t = std.time.Timer.start()
+    let started = auth_test_call(url, "", "solve_auto_run", args)?
+    if t.elapsed_ms() >= 500 || !std.json.encode(started).contains("running") { return .Err("async acknowledgment blocked") }
+    let again = auth_test_call(url, "", "solve_auto_run", args)?
+    if mcp_test_is_tool_error(again) || !std.json.encode(again).contains("running") { return .Err("async retry started a duplicate or failed") }
+    let snap = auth_test_call(url, "", "room_status", "{}")?
+    if !std.json.encode(snap).contains("auto_runs") || !std.json.encode(snap).contains("running") { return .Err("running status missing") }
+    let wake = auth_test_call(url, "", "room_wait", r#"{"card_id":"slow-case-async","wait_for_statuses":["accepted"],"timeout_ms":10000}"#)?
+    if !std.json.encode(wake).contains("accepted") { return .Err("room_wait did not observe async acceptance") }
+    let done = auth_test_call(url, "", "room_status", "{}")?
+    if !std.json.encode(done).contains("completed") { return .Err("completed async status missing") }
+    let cancelled_card = auth_test_call(url, "", "solve_create", r#"{"card_id":"cancel-async","goal":"slow-case cancellation","mode":"normal","scope":["app.txt"]}"#)?
+    if mcp_test_is_tool_error(cancelled_card) { return .Err(mcp_test_first_text(cancelled_card)) }
+    let bg = auth_test_call(url, "", "solve_auto_run", r#"{"card_id":"cancel-async","async_run":true}"#)?
+    if mcp_test_is_tool_error(bg) { return .Err(mcp_test_first_text(bg)) }
+    let cancel = auth_test_call(url, "", "solve_cancel", r#"{"card_id":"cancel-async","reason":"fixture cancel"}"#)?
+    if mcp_test_is_tool_error(cancel) { return .Err(mcp_test_first_text(cancel)) }
+    let closed = auth_test_call(url, "", "room_wait", r#"{"card_id":"cancel-async","wait_for_statuses":["cancelled"],"timeout_ms":10000}"#)?
+    if !std.json.encode(closed).contains("cancelled") { return .Err("cancellation was not drained") }
+    let draining = auth_test_call(url, "", "solve_create", r#"{"card_id":"stop-async","goal":"slow-case shutdown","mode":"normal","scope":["app.txt"]}"#)?
+    if mcp_test_is_tool_error(draining) { return .Err(mcp_test_first_text(draining)) }
+    let last = auth_test_call(url, "", "solve_auto_run", r#"{"card_id":"stop-async","async_run":true}"#)?
+    if mcp_test_is_tool_error(last) { return .Err(mcp_test_first_text(last)) }
     .Ok(())
 }
 
@@ -1746,6 +1794,12 @@ test "auto-solve WorkerPool real TCP keeps health below 500ms and refuses concur
         // Verify Windows LockFileEx released cleanly by immediately reopening RoomStore
         let store = RoomStore.open(db_path)?
         defer RoomStore.close(move store)
+        assert store.get_card("cancel-async")? is .Some(cancelled) && cancelled.status == "cancelled"
+        assert store.get_card("stop-async")? is .Some(stopped) && stopped.status != "accepted"
+        let .Some(owner) = store.get_card("stop-async")? else { assert false; return }
+        assert store.list_active_leases(owner.room_id)?.is_empty()
+        assert query_rows(mut store.db, "SELECT attempt_id FROM auto_attempt_fences WHERE room_id=?1",
+            [bsqlite.OwnedVal.text(owner.room_id)], "graceful cancel and shutdown clear durable attempt fences")?.is_empty()
         assert store.get_card("slow-case")? is .Some(c) && c.status == "accepted"
     }
 }

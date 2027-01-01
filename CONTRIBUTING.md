@@ -1,4 +1,4 @@
-# Contributing to Blood AI Room v1.0.0
+# Contributing to Blood AI Room
 
 Thank you for contributing to **Blood AI Room**. Keep changes focused, verifiable, and aligned with the repository's security and Blood `0.0.25` invariants documented here and in [AGENTS.md](AGENTS.md).
 
@@ -49,7 +49,7 @@ blood build ai_room.main -o .\ai_room.exe
 All four commands must exit `0`:
 - `blood --frozen check --all-errors` must succeed against the locked dependency graph.
 - `blood lint` must report **`0 lint findings`**.
-- `blood test --show-output` must pass with **`0` failed, skipped, or refused tests**. The v1.0.0 catalog has 30 MCP tools. The release suite has **172 passing tests** and covers independent state-machine models, Git worktrees, HTTP dispatch, identity, and UI behavior.
+- `blood test --show-output` must pass with **`0` failed, skipped, or refused tests**. The historical v1.0.0 suite had 172 passing tests and 30 MCP tools. Run the entire current suite, including the new command-bound, usage and async regressions. Record the actual counts from the run rather than assuming the baseline count.
 - Sanity-check the built binary with CLI smoke tests:
   ```sh
   ./ai_room --version
@@ -77,8 +77,8 @@ Every change must preserve the invariants listed here and in [AGENTS.md](AGENTS.
    - `pkg/bsqlite` acquires an exclusive `LockFileEx` lock on Windows and rejects multi-process shared WAL.
    - Never open two competing processes against the same `.db` file (e.g., never run `--mcp-stdio`, `--mcp-http`, or a second `--tui --db` against a database owned by `--hub-tui`). Route additional clients through the running loopback hub via Streamable HTTP, `--mcp-proxy`, or `--call`, and always release the linear `RoomStore` deterministically via `RoomStore.close`.
 4. **Additive-only SQLite migrations:**
-   - Migrations in `store.blood` (`v1` `0001_core_tables`, `v2` `0002_decisions_fts5`, `v3` `0003_solve_card_state`, `v4` `0004_room_messages`, `v5` `0005_worktrees_and_test_runs`) are verified with SHA-256 checksums.
-   - **Never modify existing migrations `v1`–`v5` or alter their checksums.** Any schema evolution must be added strictly as a new version (`v6+`).
+   - Migrations in `store.blood` (`v1` `0001_core_tables`, `v2` `0002_decisions_fts5`, `v3` `0003_solve_card_state`, `v4` `0004_room_messages`, `v5` `0005_worktrees_and_test_runs`, plus additive v6 test-command receipt columns, v7 usage coverage/attempt fences, and v8 `0008_card_target_and_debate_decision`) are verified with SHA-256 checksums.
+   - **Never modify existing migrations or alter their checksums.** Preserve v1–v8; further schema evolution must be added strictly as a new version (`v9+`).
 5. **Terminal escape sanitization:**
    - All untrusted text originating from inspected repositories, SQLite records, MCP payloads, or CLI arguments must be sanitized via `sanitize_terminal_label`, `safe_cli_output`, or `v.text_untrusted` before reaching terminal UI surfaces, OSC titles, stdout, or stderr.
 6. **Portable tests and clean file hygiene:**
@@ -89,5 +89,5 @@ Every change must preserve the invariants listed here and in [AGENTS.md](AGENTS.
 
 1. Branch from `main` using a descriptive branch name (e.g., `fix/...` or `feat/...`).
 2. Keep PRs tightly scoped and document any protocol, CLI, or schema impact accurately.
-3. Run the full local verification gate above and confirm the **Ubuntu x86-64**, **Windows x86-64**, and **macOS arm64** CI checks pass on your PR.
+3. Run the full local verification gate above and the offline [CSV replay](examples/README.md#five-minute-csv-repair-scripted-replay-real-evidence) with Git 2.28+ and Python 3. Confirm the **Ubuntu x86-64**, **Windows x86-64**, and **macOS arm64** CI checks pass on your PR.
 4. Do not push directly to `main`.

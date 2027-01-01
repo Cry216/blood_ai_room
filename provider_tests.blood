@@ -34,7 +34,7 @@ test "ModelProvider.Stub roundtrip parses reply, updates ledger, and verifies ag
         defer std.r#test.TempDir.close_quiet(move tmp)
         let repo_dir = create_sample_fixture_repo(tmp.path())?
 
-        let state = load_screen_state(repo_dir)?
+        let (snap, git_store, tree_oid) = open_repo_bundle(repo_dir)?
         let policy = default_policy()
         let ledger = BudgetLedger {}
 
@@ -49,7 +49,8 @@ test "ModelProvider.Stub roundtrip parses reply, updates ledger, and verifies ag
         assert ledger.output_tokens_used == 96
         assert ledger.cost_micro_usd_used == 150
 
-        verify_citations(reply, state.files)?
+        let files = load_cited_files_at_head(snap, mut git_store, tree_oid, reply.citations.view_of())
+        verify_citations(reply, files)?
     }
 }
 

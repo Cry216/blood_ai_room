@@ -40,7 +40,7 @@ test "per-agent tools require matching identities and human approval" {
     assert authorize_agent_tool(.Some("human"), "solve_approve", "{}")
     assert authorize_agent_tool(.None, "solve_submit", r#"{"author":"any"}"#)
 }
-test "auto CLI rejects unsafe or incomplete configurations" {
+test "auto CLI rejects dangerous or incomplete configurations" {
     assert parse_start_cli_args(["--auto-worker", "sh", "--auto-reviewer", "codex"], 0) is .Err(_)
     assert parse_start_cli_args(["--auto-worker", "ollama:qwen2.5-coder:3b", "--auto-reviewer", "codex"], 0) is .Err(_)
     assert parse_start_cli_args(["--auto-worker", "claude", "--auto-reviewer", "claude"], 0) is .Err(_)
@@ -85,6 +85,18 @@ priv fn auth_test_client(port: u16) -> Result<(), str> needs { http.Client } {
     if mcp_test_is_tool_error(accepted) || !std.json.encode(accepted).contains("accepted") {
         return .Err("authentic reviewer could not accept the revision")
     }
+    let disputed = auth_test_call(url, "human-secret", "solve_create", r#"{"card_id":"arbitration-case","goal":"Review disagreement","mode":"normal","scope":["src/budget.txt"]}"#)?
+    if mcp_test_is_tool_error(disputed) { return .Err(mcp_test_first_text(disputed)) }
+    for i in 0..6u64 {
+        let answer = auth_test_call(url, "claude-secret", "solve_submit", r#"{"card_id":"arbitration-case","author":"claude","summary":"Revised proposal"}"#)?
+        if mcp_test_is_tool_error(answer) { return .Err(mcp_test_first_text(answer)) }
+        let reject = auth_test_call(url, "cursor-secret", "solve_review", r#"{"card_id":"arbitration-case","reviewer":"cursor","accept":false}"#)?
+        if mcp_test_is_tool_error(reject) { return .Err(mcp_test_first_text(reject)) }
+    }
+    let arbitration = auth_test_call(url, "claude-secret", "solve_dispute", r#"{"card_id":"arbitration-case","arbiter":"arbiter","discriminating_test":"Review budget boundary","dispute":true}"#)?
+    if mcp_test_is_tool_error(arbitration) { return .Err(mcp_test_first_text(arbitration)) }
+    let decision = auth_test_call(url, "arbiter-secret", "solve_arbitrate", r#"{"card_id":"arbitration-case","arbiter":"arbiter","accept":true}"#)?
+    if mcp_test_is_tool_error(decision) || !std.json.encode(decision).contains("accepted") { return .Err(mcp_test_first_text(decision)) }
     .Ok(())
 }
 
@@ -115,7 +127,7 @@ test "per-agent HTTP tokens cannot impersonate a worker or reviewer" {
                             .Ok(port) => {
                                 match try open_mcp_http_state(db, repo) {
                                     .Ok(state) => {
-                                        let tokens = match parse_agent_tokens("claude=claude-secret,cursor=cursor-secret,human=human-secret") {
+                                        let tokens = match parse_agent_tokens("claude=claude-secret,cursor=cursor-secret,human=human-secret,arbiter=arbiter-secret") {
                                             .Ok(t) => t
                                             .Err(_) => []
                                         }
@@ -156,5 +168,21 @@ test "subprocess snapshot excludes room bearer credentials including Windows key
         let env = room_child_environment()
         assert env.contains("SAFE_CHILD_SETTING=present")
         for entry in env { assert !entry.contains("private-") }
+    }
+}
+
+test "independent dispute nominations require a trusted participant or control identity" {
+    let members: [str; 2] = ["author-a", "reviewer-b"]
+    let args = r#"{"card_id":"c","arbiter":"arbiter-c"}"#
+    for id in ["author-a", "reviewer-b", "human", "orchestrator"] {
+        assert authorize_agent_tool(.Some(id.clone()), "solve_dispute", args, members)
+        assert !authorize_agent_tool(.Some(id.clone()), "solve_arbitrate", args, members)
+    }
+    assert !authorize_agent_tool(.Some("stranger"), "solve_dispute", args, members)
+    assert !authorize_agent_tool(.Some("author-a"), "solve_dispute", args)
+    assert !authorize_agent_tool(.Some("arbiter-c"), "solve_dispute", args, ["arbiter-c"])
+    assert authorize_agent_tool(.Some("arbiter-c"), "solve_arbitrate", args)
+    for bad in ["{}", "{", r#"{"arbiter":1}"#, r#"{"arbiter":""}"#, r#"{"arbiter":"a","arbiter":"b"}"#] {
+        assert !authorize_agent_tool(.Some("human"), "solve_dispute", bad, members)
     }
 }

@@ -1,0 +1,198 @@
+namespace ai_room
+
+// A bounded read-only view of repository-local conversion policy. Never run a
+// filter, read an external config path, or guess an unsupported Git attribute.
+@derive(Eq, Copy)
+priv enum WdText { Unset, Keep, Text, Auto, Unknown }
+@derive(Eq, Copy)
+priv enum WdPolicy { Raw, Normalize, Auto, Ambiguous }
+@derive(Copy)
+priv struct WdAttr { text: WdText = .Unset, eol: bool = false, ambiguous: bool = false }
+priv enum WdConfigFile { Missing, Unsupported, Text(str) }
+priv const WD_POLICY_FILE_MAX: u64 = 65_536
+
+priv fn wd_policy_file(path: str) -> WdConfigFile needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .Missing
+        std.sys.IoError { .. } => return .Unsupported
+    }
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let .Ok(st) = try std.sys.Fs.stat_fd(fd) else { return .Unsupported }
+    if st.kind != .File || st.len > WD_POLICY_FILE_MAX { return .Unsupported }
+    let data = std.bytes.Bytes.new()
+    while data.len() <= WD_POLICY_FILE_MAX {
+        let .Ok(n) = try std.sys.Fs.read_some_max(fd, mut data, WD_POLICY_FILE_MAX + 1 - data.len()) else { return .Unsupported }
+        if n == 0 { break }
+    }
+    if data.len() > WD_POLICY_FILE_MAX { return .Unsupported }
+    match try data.to_str() {
+        .Ok(s) => if contains_nul(s) { .Unsupported } else { .Text(move s) }
+        .Err(_) => .Unsupported
+    }
+}
+
+// Only a local, ordinary [core] value is evidence for implicit text=auto.
+// A user/system autocrlf may be active when unspecified: don't erase raw bytes.
+priv fn wd_core_setting(doc: WdConfigFile, wanted: str) -> WdText {
+    let .Text(s) = doc else { return .Unknown }
+    let text = WdText.Unknown
+    let core = false
+    for raw in s.split("\n") {
+        let ln = ascii_lower_path(raw.trim())
+        if ln.is_empty() || ln.starts_with("#") || ln.starts_with(";") { continue }
+        if ln.starts_with("[") {
+            if !ln.ends_with("]") || ln.starts_with("[include") { return .Unknown }
+            core = ln == "[core]"
+            continue
+        }
+        if ln.ends_with("\\") { return .Unknown }
+        if !core { continue }
+        let parts = ln.split("=")
+        let key = parts[0].trim()
+        if key == "attributesfile" { return .Unknown }
+        if key != wanted { continue }
+        if parts.len() == 1 { text = .Auto; continue }
+        if parts.len() != 2 { return .Unknown }
+        let val = parts[1].trim()
+        text = if val == "true" || (val == "input" && wanted == "autocrlf") || val == "on" || val == "yes" || val == "1" { .Auto }
+               else if val == "false" || val == "no" || val == "off" || val == "0" || val.is_empty() { .Keep }
+               else { .Unknown }
+    }
+    text
+}
+
+// Match plain path segments and one star per segment (including "*.txt").
+// Git wildmatch syntax outside this subset must leave the affected evidence raw.
+priv fn wd_match_attr(pattern: str, rel: str) -> Option<bool> {
+    if pattern.contains("\\") || pattern.contains("[") || pattern.contains("?") || pattern.contains("\"") || pattern.contains("**") { return .None }
+    if pattern.starts_with("!") || pattern.ends_with("/") { return .Some(false) }
+    let pat = if pattern.starts_with("/") { pattern[1..].clone() } else { pattern.clone() }
+    let p = pat.split("/")
+    let f = rel.split("/")
+    let anchored = p.len() > 1 || pattern.starts_with("/")
+    if anchored && p.len() != f.len() { return .Some(false) }
+    for j in 0..p.len() {
+        let name = if anchored { f[j].clone() } else { f[f.len()-1].clone() }
+        let seg = p[j].split("*")
+        if seg.len() == 1 { if name != p[j] { return .Some(false) } }
+        else if seg.len() == 2 {
+            if name.len() < seg[0].len() + seg[1].len() || !name.starts_with(seg[0]) || !name.ends_with(seg[1]) { return .Some(false) }
+        } else { return .None }
+    }
+    .Some(true)
+}
+
+// Git follows core.ignorecase for pattern matching too, not merely path discovery.
+// If it wasn't pinned, don't guess when a case-folded decision would differ.
+priv fn wd_attr_matches(pattern: str, rel: str, ignorecase: WdText) -> Option<bool> {
+    let hit = wd_match_attr(pattern, rel)
+    if hit != .Some(false) || ignorecase == .Keep { return hit }
+    let folded = wd_match_attr(ascii_lower_path(pattern),ascii_lower_path(rel))
+    if folded == hit || ignorecase == .Auto { return folded }
+    .None
+}
+
+priv fn wd_apply_attrs(mut state: WdAttr, doc: WdConfigFile, rel: str, ignorecase: WdText) {
+    match doc {
+        .Missing => return
+        .Unsupported => { state.ambiguous = true; return }
+        .Text(s) => {
+            for line in s.split("\n") {
+                let ln = line.trim()
+                if ln.is_empty() || ln.starts_with("#") { continue }
+                let words = ln.replace("\t"," ").split(" ")
+                let p = words[0]
+                if p.starts_with("[attr]") { state.ambiguous = true; continue }
+                let .Some(applies) = wd_attr_matches(p, rel, ignorecase) else { state.ambiguous = true; continue }
+                if !applies { continue }
+                for j in 1..words.len() {
+                    let a = words[j]
+                    if a.is_empty() { continue }
+                    if a == "text" { state.text = .Text }
+                    else if a == "-text" || a == "binary" { state.text = .Keep }
+                    else if a == "!text" { state.text = .Unset }
+                    else if a == "text=auto" { state.text = .Auto }
+                    else if a == "eol=crlf" || a == "eol=lf" { state.eol = true }
+                    else if a == "!eol" || a == "-eol" { state.eol = false }
+                    else if a == "diff" || a == "-diff" || a == "!diff" || a == "merge" || a == "-merge" { continue }
+                    else { state.ambiguous = true }
+                }
+            }
+        }
+    }
+}
+
+priv fn wd_cached_policy_file(path: str, mut cache: Map<str,WdConfigFile>) -> WdConfigFile needs { std.sys.Fs } {
+    if cache.get_view(path) is .Some(doc) { return doc.to_owned() }
+    let doc = wd_policy_file(path)
+    if cache.len() < 64 { cache.insert(path.clone(), doc.clone()) }
+    doc
+}
+
+// Prefer working .gitattributes; when absent but present in the index, don't
+// assume attributes are absent (Git uses an index fallback in this case).
+priv fn wd_repo_policy(repo: git.Repo, ix: git.index.Index, path: str, mut cache: Map<str,WdConfigFile>) -> WdPolicy needs { std.sys.Fs } {
+    let state = WdAttr {}
+    let cfg = wd_cached_policy_file(std.path.join(repo.common_dir,"config"), mut cache)
+    if !(wd_cached_policy_file(std.path.join(repo.git_dir,"config.worktree"), mut cache) is .Missing) { return .Ambiguous }
+    let ignorecase = wd_core_setting(cfg, "ignorecase")
+    let parts = path.split("/")
+    if parts.len() > 64 { return .Ambiguous }
+    let prefix = ""
+    for i in 0..parts.len() {
+        if !prefix.is_empty() {
+            let dir = std.path.join(repo.root, prefix[0..prefix.len()-1].clone())
+            let .Ok(st) = try std.sys.Fs.lstat(dir) else { return .Ambiguous }
+            if st.kind != .Dir { return .Ambiguous }
+        }
+        let attr = "${prefix}.gitattributes"
+        let doc = wd_cached_policy_file(std.path.join(repo.root, attr), mut cache)
+        if doc is .Missing && ix.find(attr).is_some() { state.ambiguous = true }
+        wd_apply_attrs(mut state, doc, path[prefix.len()..], ignorecase)
+        prefix.push(parts[i])
+        prefix.push("/")
+    }
+    let info_dir = std.path.join(repo.common_dir,"info")
+    let info_is_dir = try {
+        let st = std.sys.Fs.lstat(info_dir)?
+        if st.kind != .Dir { return .Ambiguous }
+        true
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => false
+        std.sys.IoError { .. } => return .Ambiguous
+    }
+    if info_is_dir {
+        wd_apply_attrs(mut state, wd_cached_policy_file(std.path.join(info_dir,"attributes"), mut cache), path, ignorecase)
+    }
+    if state.ambiguous { return .Ambiguous }
+    if state.text == .Keep { return .Raw }
+    if state.text == .Text || (state.text == .Unset && state.eol) { return .Normalize }
+    if state.text == .Auto { return .Auto }
+    match wd_core_setting(cfg,"autocrlf") { .Keep => .Raw, .Auto => .Auto, _ => .Ambiguous }
+}
+
+priv fn wd_crlf(bytes: [u8]) -> bool {
+    if bytes.len() < 2 { return false }
+    for i in 1..bytes.len() { if bytes[i-1] == 13 && bytes[i] == 10 { return true } }
+    false
+}
+
+priv fn wd_auto_text(bytes: [u8]) -> bool {
+    // Conservative printable subset of Git's binary heuristic. Do not clean a
+    // mixed binary/text file, an isolated CR, or legacy CRLF index content.
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 13 && (i+1 == bytes.len() || bytes[i+1] != 10) { return false }
+        if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 { return false }
+    }
+    true
+}
+
+priv fn wd_clean_crlf(bytes: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        if bytes[i] == 13 && i+1 < bytes.len() && bytes[i+1] == 10 { continue }
+        out.push_byte(bytes[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

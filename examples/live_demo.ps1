@@ -1,24 +1,52 @@
-# Blood AI Room v1.0.0 live demo — run while ai_room owns the room database for a local Git repository.
+# Blood AI Room live demo — run while ai_room owns the room database for a local Git repository.
 param(
     [string]$BinaryPath,
     [string]$Url,
     [switch]$Fast
 )
 $ErrorActionPreference = 'Stop'
-Write-Host 'Blood AI Room v1.0.0 demo (simulated agents and usage)'
+Write-Host 'Blood AI Room demo (simulated agents and usage)'
 if (-not $BinaryPath) { $BinaryPath = if ($env:AI_ROOM_BIN) { $env:AI_ROOM_BIN } else { '.\ai_room.exe' } }
 if (-not $Url) { $Url = if ($env:AI_ROOM_URL) { $env:AI_ROOM_URL } else { 'http://127.0.0.1:8300/mcp' } }
 if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf) -and -not (Get-Command $BinaryPath -ErrorAction SilentlyContinue)) {
     throw "Cannot run $BinaryPath; build ai_room first or pass its executable path (AI_ROOM_BIN)."
 }
-# Windows PowerShell 5.1 otherwise encodes piped native input as ASCII.
-$OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-
+# ProcessStartInfo's ArgumentList is unavailable in Windows PowerShell 5.1.
+# Only the URL and tool name go into the argument string; JSON always uses stdin.
+function ConvertTo-NativeArg([string]$Value) {
+    '"' + [regex]::Replace([regex]::Replace($Value, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1') + '"'
+}
 function Invoke-Room([string]$Tool, [object]$Arguments) {
-    $payload = ConvertTo-Json -InputObject $Arguments -Depth 12 -Compress
-    $response = $payload | & $BinaryPath --call $Url $Tool -
-    if ($LASTEXITCODE -ne 0) { throw "Room tool $Tool failed (exit $LASTEXITCODE): $response" }
-    return ($response | Out-String | ConvertFrom-Json)
+    $utf8 = [System.Text.UTF8Encoding]::new($false)
+    $payloadBytes = $utf8.GetBytes((ConvertTo-Json -InputObject $Arguments -Depth 12 -Compress))
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = (Get-Command -Name $BinaryPath -CommandType Application -ErrorAction Stop).Source
+    $psi.WorkingDirectory = (Get-Location).ProviderPath
+    $psi.Arguments = '--call ' + (ConvertTo-NativeArg $Url) + ' ' + (ConvertTo-NativeArg $Tool) + ' -'
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = $utf8
+    $psi.StandardErrorEncoding = $utf8
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    try {
+        [void]$p.Start()
+        $stdout = $p.StandardOutput.ReadToEndAsync()
+        $stderr = $p.StandardError.ReadToEndAsync()
+        # Explicit bytes are independent of both the OEM console page and
+        # PowerShell's native-pipeline encoding, even in a noninteractive host.
+        $stream = $p.StandardInput.BaseStream
+        $stream.Write($payloadBytes, 0, $payloadBytes.Length)
+        $stream.Close()
+        $response = $stdout.GetAwaiter().GetResult()
+        $errorText = $stderr.GetAwaiter().GetResult()
+        $p.WaitForExit()
+        if ($p.ExitCode -ne 0) { throw "Room tool $Tool failed (exit $($p.ExitCode)): $errorText $response" }
+        return ($response | ConvertFrom-Json)
+    } finally { $p.Dispose() }
 }
 function Step([string]$Label, [string]$Tool, [object]$Arguments) {
     $null = Invoke-Room $Tool $Arguments
@@ -26,8 +54,15 @@ function Step([string]$Label, [string]$Tool, [object]$Arguments) {
     if (-not $Fast) { Start-Sleep -Milliseconds 500 }
 }
 
+$status = Invoke-Room room_status @{}
+if ($status.test_cmd_enabled -isnot [bool] -or $null -eq $status.active_leases) {
+    throw 'Cannot read test and lease settings from room_status; no demo data written.'
+}
+if ($status.test_cmd_enabled) {
+    throw 'This scripted demo cannot supply a test receipt for --test-cmd; no demo data written. Keep the gate enabled. From the release directory, use: .\examples\walkthrough_csv\run_walkthrough.ps1 <binary>'
+}
 $files = (Invoke-Room evidence_list @{}).files
-$occupied = @((Invoke-Room room_status @{}).active_leases | ForEach-Object { $_.path })
+$occupied = @($status.active_leases | ForEach-Object { $_.path })
 $path = $null
 $line = $null
 foreach ($candidate in $files) {
@@ -52,7 +87,7 @@ Step 'Working tree diff inspected' evidence_working_diff @{}
 Step 'Kickoff posted' room_post @{ author = 'orchestrator'; body = '@claude @cursor Demo kickoff: inspect HEAD evidence and review the handoff.' }
 Step 'Review card opened' solve_create @{ card_id = $fix; goal = 'Demonstrate verified HEAD evidence and independent review'; mode = 'normal'; scope = @($path) }
 Step 'Claude acquired file lease' lease_acquire @{ card_id = $fix; path = $path; agent = 'claude'; ttl_ms = 120000 }
-Step 'Verified revision submitted (budget charged)' solve_submit @{
+Step 'Verified revision submitted (simulated usage recorded; no model called)' solve_submit @{
     card_id = $fix; author = 'claude'; summary = 'Read the tracked source at HEAD and documented its first line for review; no repository files were changed.'
     citations = $citations
     model = 'demo-claude'; input_tokens = 1200; output_tokens = 350; cost_micro_usd = 4200
@@ -74,4 +109,6 @@ Step 'Codex proposed an independent blind plan' solve_plan @{
 }
 Step 'Cursor holds a live 120-second lease' lease_acquire @{ card_id = $blind; path = $path; agent = 'cursor'; ttl_ms = 120000 }
 Step 'Chaos simulation passed' room_simulate @{ seed = 42; steps = 60 }
-Write-Host "Demo ready: open http://127.0.0.1:8300/ (or your server port) and click Approve Plan on $blind."
+# The documented MCP URL ends in /mcp; show its room's Web UI, including the selected port.
+$webUrl = ($Url.TrimEnd('/') -creplace '/mcp$', '') + '/'
+Write-Host "Demo ready: open $webUrl and click Approve Plan on $blind."

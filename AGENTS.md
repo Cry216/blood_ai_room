@@ -1,4 +1,4 @@
-# AGENTS.md — Blood AI Room (`v1.0.0`, Blood `0.0.25`)
+# AGENTS.md — Blood AI Room (Blood `0.0.25`)
 
 Instructions for all coding agents (Devin, Antigravity, Claude, Codex, Gemini) working in this repository.
 
@@ -40,6 +40,8 @@ Never guess Blood syntax from memory — Blood is early pre-alpha and changes ra
    - **`store.blood` `v5` worktree invariant:** `update_card_worktree_status` does not check active-branch duplicates — use it only for `"merged"` / `"cleaned"` transitions, and always use `upsert_card_worktree` when activating (`status: "active"`).
    - Never hold `Mutex<McpHttpState>` during a process call or sleep. Locked helpers must omit `std.sys.Process` from their effect requirements.
    - `AI_ROOM_AGENT_TOKENS` binds each HTTP bearer to one agent. Keep `AI_ROOM_TOKEN` and unauthenticated loopback modes cooperative. Keep the token map out of child environments. Ollama may advise only.
+   - Store migrations are additive; preserve v1–v8 (v6 command-bound receipts; v7 usage coverage and attempt fences; v8 card target branch and debate decision). A configured test gate requires both matching tested commit and test-command hash. Do not treat missing usage as a reported zero.
+   - Durable auto-attempt guards and lease revalidation fence interrupted/stale results. Do not bypass them; see [operations](docs/operations.md).
    - Each Web response must use a fresh random script nonce. Match the script tag to `script-src 'nonce-…'` and render user text via DOM text nodes.
 2. **Untrusted Input Sanitization:** Every string coming from an inspected Git repository (`repo_name`, `branch`, `path`, file contents) must be sanitized before reaching terminal labels, OSC titles, or raw UI surfaces (`v.text_untrusted` / `terminal.push_sanitized`).
 3. **Budget Accounting Integrity:** Call counters must be charged on dispatch (before transport/parse errors can early-return) and arithmetic must be overflow-safe.
@@ -58,4 +60,4 @@ blood test --show-output
 blood build ai_room.main -o ./ai_room
 ```
 
-The v1.0.0 baseline has 30 MCP tools and 172 passing tests. All four commands must exit `0` with `0 lint findings` and `0` failed/skipped/refused tests before committing or opening a PR. See `ROADMAP.md` and `CONTRIBUTING.md` for milestone scope and invariants.
+The historical v1.0.0 baseline had 30 MCP tools and 172 passing tests. Run the current entire suite, including new regression cases. All four commands must exit `0` with `0 lint findings` and `0` failed/skipped/refused tests before committing or opening a PR. See `ROADMAP.md` and `CONTRIBUTING.md` for milestone scope and invariants.

@@ -148,3 +148,62 @@ test "oversized regular working file does not hide other changes" {
         assert oversized && small
     }
 }
+
+test "working diff honors repository EOL policy without losing content changes or raw evidence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fixture = create_two_commit_fixture_repo(tmp.path())?
+        working_diff_fixture_index(fixture.repo_dir, fixture.commit2_oid)?
+        let r = fixture.repo_dir
+        let p = std.path.join(r,"src/untouched.txt")
+        let cfg = std.path.join(r,".git/config")
+        let before = std.sys.Fs.read_text(p)?
+        std.sys.write_text(cfg,"[core]\n\tautocrlf = true\n")?
+        std.sys.write_text(p,before.replace("\n","\r\n"))?
+        let clean = diff_working_tree(r,true,true)?
+        assert clean.unstaged_count == 0 && clean.eol_only_count == 1
+        assert clean.eol_only_paths == ["src/untouched.txt"]
+        let shown = format_working_diff(clean)
+        assert shown.contains("[raw EOL] src/untouched.txt")
+        assert shown.contains("External/system attributes not evaluated") && !shown.contains("No tracked changes.")
+        std.sys.write_text(p,before.replace("42","43").replace("\n","\r\n"))?
+        let changed = diff_working_tree(r,false,true)?
+        assert changed.files.len() == 1 && changed.files[0].unified_patch.contains("+const STABLE_SENTINEL = 43")
+        assert !changed.files[0].unified_patch.contains("-module untouched")
+        std.sys.write_text(cfg,"[core]\n\tautocrlf = false\n")?
+        std.sys.write_text(std.path.join(r,".gitattributes"), "*.txt text eol=crlf\n")?
+        std.sys.write_text(p,before.replace("\n","\r\n"))?
+        assert diff_working_tree(r,false,true)?.unstaged_count == 0
+        let attrs = std.path.join(r,"src/.gitattributes")
+        std.sys.write_text(attrs,"untouched.txt -text\n")?
+        assert diff_working_tree(r,false,true)?.unstaged_count == 1
+        std.sys.write_text(cfg,"[core]\n\tautocrlf = true\n\tignorecase = true\n")?
+        std.sys.write_text(attrs,"*.TXT -text\n")?
+        assert diff_working_tree(r,false,true)?.unstaged_count == 1
+        std.sys.write_text(cfg,"[core]\n\tautocrlf = true\n\tignorecase = false\n")?
+        assert diff_working_tree(r,false,true)?.unstaged_count == 0
+        std.sys.write_text(attrs,"untouched.txt text filter=unknown\n")?
+        let raw = diff_working_tree(r,false,true)?
+        assert raw.unstaged_count == 1 && raw.files[0].unified_patch.contains("Raw bytes:")
+    }
+}
+
+test "inspect uses only actual HEAD data and never reports fictional provider usage" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fixture = create_two_commit_fixture_repo(tmp.path())?
+        provide { std.sys.Stdio.Capture } {
+            assert run_inspect(fixture.repo_dir,.Some("src/untouched.txt")) == 0
+            let output = std.sys.Stdio.Capture.stdout_text()?
+            assert output.contains(fixture.commit2_oid) && output.contains("const STABLE_SENTINEL = 42")
+            assert !output.contains("stub-analyst") && !output.contains("ledger:") && !output.contains("Stage 4")
+        }
+        provide { std.sys.Stdio.Capture } {
+            assert run_inspect(fixture.repo_dir,.None) == 0
+            let output = std.sys.Stdio.Capture.stdout_text()?
+            assert output.contains("1-based line numbers") && !output.contains("in_tok=")
+        }
+    }
+}

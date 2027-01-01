@@ -15,11 +15,15 @@ priv struct WorkingTreeDiff {
     staged_count: u64
     unstaged_count: u64
     truncated: bool
+    eol_only_count: u64 = 0
+    eol_only_paths: Vec<str> = []
     files: Vec<WorkingDiffEntry>
 }
 
 priv const WORKING_DIFF_FILE_LIMIT: u64 = 1_048_576
 priv const WORKING_DIFF_PATCH_LIMIT: u64 = 262_144
+priv const WORKING_DIFF_EOL_PATH_LIMIT: u64 = 32
+priv const WORKING_DIFF_EOL_NOTICE: str = "EOL-only under repository-local rules.\nExternal/system attributes not evaluated; confirm with git diff/status."
 
 priv fn working_diff_file(repo: git.Repo, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { EvidenceError } {
     let abs = std.path.join(repo.root, path)
@@ -63,35 +67,67 @@ priv fn working_diff_display_path(path: str) -> str {
 
 priv fn working_diff_entries(
     repo: git.Repo, mut store: git.object.Store, raw: Vec<git.diff.FileDiff>,
-    section: str, mut result: WorkingTreeDiff, mut patch_bytes: u64,
+    section: str, ix: git.index.Index, mut cache: Map<str,WdConfigFile>,
+    mut result: WorkingTreeDiff, mut patch_bytes: u64,
 ) needs { std.sys.Fs } fails { EvidenceError } {
     for fd in raw {
-        if section == "staged" { result.staged_count += 1 } else { result.unstaged_count += 1 }
-        if result.truncated { continue }
-        let safe_path = working_diff_display_path(fd.path)
-        let unstaged_bytes: Option<Vec<u8>> = if section == "unstaged" && is_regular_file_mode(fd.new_mode) {
-            working_diff_file(repo, fd.path)?
-        } else {
-            .Some(read_optional_blob(mut store, fd.new_oid, fd.new_mode)?)
+        let staged = section == "staged"
+        let regular_working = !staged && is_regular_file_mode(fd.new_mode)
+        if result.truncated && !regular_working {
+            if staged { result.staged_count += 1 } else { result.unstaged_count += 1 }
+            continue
         }
+        let unstaged_bytes: Option<Vec<u8>> = if regular_working { working_diff_file(repo, fd.path)? }
+            else { .Some(read_optional_blob(mut store, fd.new_oid, fd.new_mode)?) }
+        let safe_path = working_diff_display_path(fd.path)
         let (is_binary, patch) = match unstaged_bytes {
             .None => (true, "diff --git a/${safe_path} b/${safe_path}\nFile exceeds 1 MiB working-tree diff limit\n")
             .Some(new_bytes) => {
+                let has_crlf = regular_working && wd_crlf(new_bytes.view_of())
+                if result.truncated && !has_crlf { result.unstaged_count += 1; continue }
                 let old_bytes = read_optional_blob(mut store, fd.old_oid, fd.old_mode)?
+                let new_oid = fd.new_oid
+                let notice = ""
+                if has_crlf {
+                    let policy = wd_repo_policy(repo, ix, fd.path, mut cache)
+                    let use_auto = policy == .Auto && wd_auto_text(new_bytes.view_of()) && !wd_crlf(old_bytes.view_of())
+                    if policy == .Normalize || use_auto {
+                        new_bytes = wd_clean_crlf(new_bytes.view_of())
+                        new_oid = .Some(git.Oid.hash_object(ix.object, .Blob, new_bytes.view_of()))
+                        if fd.old_mode == fd.new_mode && fd.old_oid == new_oid {
+                            result.eol_only_count += 1
+                            if result.eol_only_paths.len() < WORKING_DIFF_EOL_PATH_LIMIT && fd.path.len() <= 4096 {
+                                result.eol_only_paths.push(fd.path.clone())
+                            }
+                            continue
+                        }
+                        notice = "Patch applies repository-local EOL rules; external/system attributes not evaluated.\n"
+                    } else if policy == .Ambiguous || policy == .Auto && !wd_auto_text(new_bytes.view_of()) {
+                        notice = "Raw bytes: external or unsupported Git text policy is not evaluated.\n"
+                    }
+                }
+                if result.truncated {
+                    if staged { result.staged_count += 1 } else { result.unstaged_count += 1 }
+                    continue
+                }
                 let binary = is_blob_binary_or_bad_utf8(old_bytes.view_of())
                     || is_blob_binary_or_bad_utf8(new_bytes.view_of())
                 let formatted = if binary {
                     "diff --git a/${safe_path} b/${safe_path}\nBinary files differ\n"
                 } else {
                     std.bytes.Bytes.into_str_lossy(git.diff.format_file_patch(
-                        safe_path, fd.old_mode, fd.new_mode, fd.old_oid, fd.new_oid,
+                        safe_path, fd.old_mode, fd.new_mode, fd.old_oid, new_oid,
                         old_bytes.view_of(), new_bytes.view_of(), 3,
                     ))
                 }
-                (binary, formatted)
+                if ((fd.old_mode & 0xF000u32) == 0xA000u32 || (fd.new_mode & 0xF000u32) == 0xA000u32) {
+                    notice.push("Symlink metadata only; link targets are not followed.\n")
+                }
+                (binary, "${notice}${formatted}")
             }
         }
-        if patch.len() > WORKING_DIFF_PATCH_LIMIT - patch_bytes {
+        if staged { result.staged_count += 1 } else { result.unstaged_count += 1 }
+        if result.truncated || patch.len() > WORKING_DIFF_PATCH_LIMIT - patch_bytes {
             result.truncated = true
             continue
         }
@@ -109,6 +145,10 @@ priv fn diff_working_tree(
     let (repo, store) = open_git_store(repo_path)?
     let (oid, commit) = resolve_commit(repo, mut store, "HEAD")?
     let index = try { git.index.read_with(repo.git_dir, git.index.Options.all_with_oids())? } catch {
+        git.index.Error.UnsupportedExtension { code } => {
+            let detail = if code == 0x6c696e6bu32 { "split Git index is not supported by the read-only reader; use git diff and git diff --cached, or a conventional clone. No repository changes were made." } else { "unsupported Git index extension ($code); use git diff and git diff --cached" }
+            fail EvidenceError.Repo(RepoError.GitFailure { detail })
+        }
         std.sys.IoError { path, kind } => fail EvidenceError.Repo(RepoError.IoFailure { detail: "$path: $kind" })
         e => fail EvidenceError.Repo(RepoError.GitFailure { detail: "$e" })
     }
@@ -118,6 +158,7 @@ priv fn diff_working_tree(
     let result = WorkingTreeDiff { base_commit_oid: oid.to_hex(), staged_count: 0,
         unstaged_count: 0, truncated: false, files: [] }
     let total: u64 = 0
+    let cache: Map<str,WdConfigFile> = Map.new()
     if include_staged {
         let staged = try {
             git.diff.diff_tree_to_index(mut store, .Some(commit.tree), index, git.diff.TreeDiffOptions.default())?
@@ -125,14 +166,14 @@ priv fn diff_working_tree(
             std.sys.IoError { path, kind } => fail EvidenceError.Repo(RepoError.IoFailure { detail: "$path: $kind" })
             e => fail EvidenceError.Repo(RepoError.GitFailure { detail: "$e" })
         }
-        working_diff_entries(repo, mut store, staged, "staged", mut result, mut total)?
+        working_diff_entries(repo, mut store, staged, "staged", index, mut cache, mut result, mut total)?
     }
     if include_unstaged {
         let unstaged = try { git.diff.diff_index_to_worktree(repo, index, git.diff.TreeDiffOptions.default())? } catch {
             std.sys.IoError { path, kind } => fail EvidenceError.Repo(RepoError.IoFailure { detail: "$path: $kind" })
             e => fail EvidenceError.Repo(RepoError.GitFailure { detail: "$e" })
         }
-        working_diff_entries(repo, mut store, unstaged, "unstaged", mut result, mut total)?
+        working_diff_entries(repo, mut store, unstaged, "unstaged", index, mut cache, mut result, mut total)?
     }
     result
 }
@@ -141,6 +182,13 @@ priv fn format_working_diff(d: WorkingTreeDiff) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("=== Working Tree Diff (Read-Only Git) ===\nbase: ${d.base_commit_oid}\n")
     out.push_str("staged: ${d.staged_count}, unstaged: ${d.unstaged_count}\n")
+    if d.eol_only_count > 0 {
+        out.push_str("EOL-only raw differences: ${d.eol_only_count}.\n")
+        out.push_str(WORKING_DIFF_EOL_NOTICE)
+        out.push_byte('\n')
+        for path in d.eol_only_paths { out.push_str("[raw EOL] ${working_diff_display_path(path)}\n") }
+        if d.eol_only_count > d.eol_only_paths.len() { out.push_str("[additional EOL-only paths omitted]\n") }
+    }
     for f in d.files {
         out.push_str("[${f.section}] ${working_diff_display_path(f.path)}\n")
         out.push_str(f.unified_patch)

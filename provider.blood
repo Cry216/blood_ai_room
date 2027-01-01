@@ -19,6 +19,8 @@ pub struct BudgetLedger {
     pub input_tokens_used: u64 = 0
     pub output_tokens_used: u64 = 0
     pub cost_micro_usd_used: u64 = 0
+    pub tokens_reported_calls: u64 = 0
+    pub cost_reported_calls: u64 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -193,7 +195,7 @@ pub fn BudgetLedger.record_post_call(
 }
 
 /// Parses and structurally validates a raw JSON model response.
-pub fn parse_model_reply(raw_json: str) -> ModelReply fails { ProviderError } {
+priv fn parse_model_reply(raw_json: str) -> ModelReply fails { ProviderError } {
     let reply = try {
         std.json.decode<ModelReply>(raw_json)?
     } catch {
@@ -306,8 +308,8 @@ pub fn verify_citations(reply: ModelReply, files: Vec<LoadedFile>) fails { Provi
     }
 }
 
-/// End-to-end guarded invocation: pre-call budget check -> charge dispatch call -> ModelProvider -> JSON parse -> post-call accounting.
-pub fn execute_guarded_request(
+/// Internal guarded provider contract used by the offline tests. Live provider orchestration is in agent_runner/auto_orchestrator.
+priv fn execute_guarded_request(
     req: ModelRequest,
     policy: BudgetPolicy,
     mut ledger: BudgetLedger,

@@ -17,6 +17,15 @@ test "repo_name_from_root handles windows and posix separators" {
     assert repo_name_from_root("///") == "repo"
 }
 
+test "room Windows path display removes only known DOS and UNC envelope kinds" {
+    assert windows_dos_spelling("\\\\?\\C:\\Jobs\\Mixed") == "C:\\Jobs\\Mixed"
+    assert windows_dos_spelling("\\\\?\\C:\\") == "C:\\"
+    assert windows_dos_spelling("\\\\?\\UNC\\Host\\Share\\Mixed") == "\\\\Host\\Share\\Mixed"
+    assert windows_dos_spelling("\\\\?\\Volume{abc}\\Mixed") == "\\\\?\\Volume{abc}\\Mixed"
+    assert windows_dos_spelling("\\\\.\\pipe\\not-a-directory") == "\\\\.\\pipe\\not-a-directory"
+    assert windows_dos_spelling("C:\\Jobs\\Mixed") == "C:\\Jobs\\Mixed"
+}
+
 test "number_lines produces 1-based lines and strips CRLF" {
     let lines = number_lines("alpha\r\nbeta\ngamma\n")
     assert lines.len() == 3

@@ -34,17 +34,38 @@ pub struct CardWorktreeUi {
     pub missing: bool = false
 }
 
+@derive(Copy, Eq)
+priv enum UiReceiptCurrency {
+    Historical
+    Current
+    Retest
+}
+
+priv struct UiTestProfile {
+    room_id: str = ""
+    cmd_hash: str = ""
+    // Current hub context distinguishes running work from unresolved persisted fences.
+    active_auto_cards: Vec<str> = []
+    interrupted_auto_cards: Vec<str> = []
+}
+
 pub struct CardTestRunUi {
+    priv currency: UiReceiptCurrency = .Historical
     pub id: i64
     pub commit_oid: str
     pub passed: bool
     pub exit_code: i32
     pub duration_ms: u64
     pub output_hash: str
+    pub test_cmd_hash: str = ""
+    pub test_cmd_display: str = ""
 }
 
 pub struct CardUi {
+    // Derived from existing durable and in-memory attempt ownership; never a card transition.
+    priv auto_recovery: bool = false
     pub card: SolveCardRecord
+    pub debate_decision: Option<DebateDecisionRecord> = .None
     pub revision: Option<RevisionRecord>
     pub citations: Vec<CitationRecord>
     pub worktree: Option<CardWorktreeUi> = .None
@@ -70,11 +91,13 @@ pub struct RoomUiSnapshot {
 }
 
 pub struct OrchestratorState {
+    priv test_profile: UiTestProfile = UiTestProfile {}
     pub screen: ScreenState
     pub snapshot: RoomUiSnapshot
     pub repo_path: str
     pub mode_label: str
     pub auto_label: str = ""
+    priv auto_compact_label: str = ""
     pub tab: u64 = 0
     pub selected: u64 = 0
     pub history_selected: u64 = 0
@@ -113,7 +136,29 @@ priv enum CancelCardOutcome {
     Failed(str)
 }
 
-pub fn load_room_ui(mut store: RoomStore) -> RoomUiSnapshot needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+/// Unknown profiles in a local DB or a different room never establish readiness.
+/// Read only Git refs (not the entire tree) and also respect the submitted revision.
+priv fn receipt_currency(
+    profile: UiTestProfile, room: RoomRecord, wt: Option<CardWorktreeUi>, rev: Option<RevisionRecord>, tr: CardTestRunRecord,
+) -> UiReceiptCurrency needs { std.sys.Fs } {
+    // A merged or cleaned worktree has no live verification target. Its receipt
+    // describes the recorded tested SHA, regardless of today's argv or main HEAD.
+    if wt is .Some(w) && (w.status == "merged" || w.status == "cleaned") { return .Historical }
+    if profile.room_id != room.id || profile.cmd_hash.is_empty() { return .Historical }
+    if tr.test_cmd_hash.is_empty() || tr.test_cmd_hash != profile.cmd_hash { return .Retest }
+    if rev is .Some(r) && !r.commit_oid.is_empty() && r.commit_oid != tr.commit_oid { return .Retest }
+    let path = if wt is .Some(w) {
+        // Do not confuse an expected active but missing/unavailable worktree with closure,
+        // nor silently verify the main repository in its place.
+        if w.status != "active" || w.missing { return .Retest }
+        w.worktree_path.clone()
+    } else { room.repo_root.clone() }
+    let repo = (try git.open(path)).ok() ?? return .Retest
+    let head = (try git.refs.resolve_head(repo)).ok() ?? return .Retest
+    if head is .Some(oid) && oid.to_hex() == tr.commit_oid { .Current } else { .Retest }
+}
+
+pub fn load_room_ui(mut store: RoomStore, profile: UiTestProfile = UiTestProfile {}) -> RoomUiSnapshot needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let cards: Vec<CardUi> = []
     let leases: Vec<FileLeaseRecord> = []
     let messages: Vec<RoomMessageRecord> = []
@@ -121,7 +166,16 @@ pub fn load_room_ui(mut store: RoomStore) -> RoomUiSnapshot needs { std.sys.Fs, 
     let rooms = store.list_rooms()?
     for room in rooms {
         let room_cards = store.list_cards_for_room(room.id)?
+        let fenced_rows = query_rows(mut store.db,
+            "SELECT card_id FROM auto_attempt_fences WHERE room_id=?1 ORDER BY card_id",
+            [bsqlite.OwnedVal.text(room.id)], "load TUI attempt fences")?
+        let fenced: Vec<str> = []
+        for row in fenced_rows { fenced.push(cell_str(row.view_of(), 0, "auto attempt")?) }
         for card in room_cards {
+            let live_room = profile.room_id == room.id
+            let active = live_room && profile.active_auto_cards.contains(card.id)
+            let interrupted = live_room && profile.interrupted_auto_cards.contains(card.id)
+            let auto_recovery = interrupted || (fenced.contains(card.id) && !active)
             let revision = store.get_latest_revision(card.id)?
             let citations = match revision {
                 .Some(rev) => store.list_citations(rev.id)?
@@ -174,6 +228,8 @@ pub fn load_room_ui(mut store: RoomStore) -> RoomUiSnapshot needs { std.sys.Fs, 
             }
             let latest_test_run: Option<CardTestRunUi> = match get_latest_card_test_run(mut store, card.id)? {
                 .Some(tr) => .Some(CardTestRunUi {
+                    currency: if auto_recovery { .Historical } else { receipt_currency(profile, room, worktree, revision, tr) },
+                    test_cmd_hash: tr.test_cmd_hash.clone(), test_cmd_display: tr.test_cmd_display.clone(),
                     id: tr.id,
                     commit_oid: tr.commit_oid,
                     passed: tr.passed,
@@ -183,7 +239,12 @@ pub fn load_room_ui(mut store: RoomStore) -> RoomUiSnapshot needs { std.sys.Fs, 
                 })
                 .None => .None
             }
+            let debate_decision: Option<DebateDecisionRecord> = if card.mode == "debate" && (card.status == "accepted" || card.status == "rejected") {
+                get_debate_decision(mut store, card.id)?
+            } else { .None }
             cards.push(CardUi {
+                auto_recovery,
+                debate_decision,
                 card: card.clone(),
                 revision,
                 citations,
@@ -212,17 +273,22 @@ pub fn load_room_ui(mut store: RoomStore) -> RoomUiSnapshot needs { std.sys.Fs, 
         ledger.input_tokens_used = saturating_add_u64(ledger.input_tokens_used, room_ledger.input_tokens_used)
         ledger.output_tokens_used = saturating_add_u64(ledger.output_tokens_used, room_ledger.output_tokens_used)
         ledger.cost_micro_usd_used = saturating_add_u64(ledger.cost_micro_usd_used, room_ledger.cost_micro_usd_used)
+        ledger.tokens_reported_calls = saturating_add_u64(ledger.tokens_reported_calls, room_ledger.tokens_reported_calls)
+        ledger.cost_reported_calls = saturating_add_u64(ledger.cost_reported_calls, room_ledger.cost_reported_calls)
     }
     RoomUiSnapshot { cards, leases, ledger, history: [], messages }
 }
 
-pub fn new_orchestrator(repo_path: str, mode_label: str, mut store: RoomStore) -> OrchestratorState needs { std.sys.Fs, std.sys.Clock } fails { RepoError, StoreError } {
-    let screen = load_screen_state(repo_path)?
-    let snapshot = load_room_ui(mut store)?
+pub fn new_orchestrator(repo_path: str, mode_label: str, mut store: RoomStore, move profile: UiTestProfile = UiTestProfile {}) -> OrchestratorState needs { std.sys.Fs, std.sys.Clock } fails { RepoError, StoreError } {
+    let (snap, git_store, tree) = open_repo_bundle(repo_path)?
+    let stable_root = snap.root.clone()
+    let screen = screen_from_snapshot(move snap, move git_store, tree, "")
+    let snapshot = load_room_ui(mut store, profile)?
     OrchestratorState {
+        test_profile: move profile,
         screen,
         snapshot,
-        repo_path: repo_path.clone(),
+        repo_path: move stable_root,
         mode_label: mode_label.clone(),
         search: tui.TextInputState.single_line(),
         chat_input: tui.TextInputState.single_line(),
@@ -454,26 +520,27 @@ priv fn draw_header(
     }
     v.box(header_box) { mut v =>
         v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 1, background: th.raised }) { mut v =>
-            let brand = if width >= 100u16 { "AI Room v1.0.0" } else { "AI Room" }
+            let brand = if width >= 100u16 { "AI Room v1.1.0" } else { "AI Room" }
             v.badge(brand, tui.Style { foreground: th.sunken, background: th.accent.foreground, bold: true })
             v.text_untrusted(
                 "${s.screen.repo_name} (${s.screen.branch}@${s.screen.short_commit})",
                 .{ width: .Fill, foreground: th.text.foreground, background: th.raised, bold: true },
             )
-            if (s.auto_label.is_empty() || width >= 160u16) && web_url is .Some(url_lbl) {
+            if (s.auto_label.is_empty() || width >= 200u16) && web_url is .Some(url_lbl) {
                 v.text_untrusted(
                     url_lbl,
                     .{ foreground: th.link.foreground, background: th.raised, attributes: th.link.attributes, bold: true },
                 )
             }
-            if s.auto_label.is_empty() || width >= 160u16 {
+            if s.auto_label.is_empty() || width >= 200u16 {
                 v.text_untrusted(
                     s.mode_label,
                     .{ foreground: status_pen.foreground, background: th.raised, attributes: status_pen.attributes, bold: true },
                 )
             }
             if !s.auto_label.is_empty() {
-                v.text_untrusted(s.auto_label, .{ foreground: th.accent.foreground, background: th.raised, bold: true })
+                let auto = if width < 160u16 && !s.auto_compact_label.is_empty() { s.auto_compact_label.clone() } else { s.auto_label.clone() }
+                v.text_untrusted(auto, .{ foreground: th.accent.foreground, background: th.raised, bold: true })
             }
             if width >= 100u16 {
                 if is_hub {
@@ -590,10 +657,11 @@ pub fn draw_orchestrator(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>)
                 v.col(tui.Box { width: .Fill, height: .Fill }) { mut v => draw_chat(s, mut v, th, content_h, compact) }
             }
         }
+        let card_keys = if s.tab == 0 && s.snapshot.cards.get_view(s.selected) is .Some(item) && item.auto_recovery { "n/g" } else { "n/x/g" }
         let hints = if width >= 115u16 {
-            "1-5/←→ tabs  ↑↓/jk nav  PgUp/Dn pg  n/x/g card  m chat  v/w diff  / find  r sync  q quit"
+            "1-5/←→ tabs  ↑↓/jk nav  PgUp/Dn pg  $card_keys card  m chat  v/w diff  / find  r sync  q quit"
         } else if width >= 90u16 {
-            "1-5/←→ tabs  ↑↓ nav  n/x/g card  m chat  v/w diff  / find  q quit"
+            "1-5/←→ tabs  ↑↓ nav  $card_keys card  m chat  v/w diff  / find  q quit"
         } else {
             "1-5 tabs  ↑↓ nav  / find  r sync  q quit"
         }
@@ -703,8 +771,10 @@ priv fn draw_card_list(
         let card = s.snapshot.cards[i].card
         let is_sel = i == s.selected
         let marker = if is_sel { ">" } else { " " }
-        let label = format_card_list_row(marker, card.id, card.status, inner_w)
-        let pen = status_ink(th, card.status)
+        let recovery = s.snapshot.cards[i].auto_recovery
+        let status = if recovery { "recovery" } else { card.status.clone() }
+        let label = format_card_list_row(marker, card.id, status, inner_w)
+        let pen = if recovery { th.warn } else { status_ink(th, card.status) }
         if s.creating_card {
             v.text_untrusted(label, .{ width: .Fill, foreground: pen.foreground, attributes: pen.attributes, bold: is_sel })
         } else {
@@ -744,6 +814,19 @@ priv fn preview_plan_line(body: str, max_cols: u64) -> str {
     } else {
         ui.tokens.fit(safe, max_cols, ui.tokens.Cut.Right)
     }
+}
+
+// Wrap sanitized metadata without silently clipping the recovery guide or splitting UTF-8.
+priv fn recovery_lines(mut v: tui.View<OrchestratorMsg>, text: str, cols: u64, rows: u64, pen: tui.InkPen) -> u64 {
+    let safe = sanitize_terminal_label(text)
+    let at: u64 = 0
+    let count: u64 = 0
+    while at <= safe.len() && count < rows {
+        let line = ui.tokens.next_wrapped_line_with(safe, cols, mut at, v.width_method)
+        v.text(safe[line.start..line.end], .{ width: .Fill, foreground: pen.foreground, attributes: pen.attributes })
+        count += 1
+    }
+    count
 }
 
 priv fn draw_card_detail(
@@ -837,15 +920,40 @@ priv fn draw_card_detail(
         .Some(st) => solve_terminal(st)
         .None => false
     }
-    let has_approve = item.card.status == "plan_ready"
+    let has_approve = !item.auto_recovery && item.card.status == "plan_ready"
+    let can_mutate = !item.auto_recovery && !is_terminal
     let has_approve_pair = has_approve && item.card.mode == "blind"
         && !item.plan_a_hash.is_empty() && !item.plan_b_hash.is_empty()
     let has_cites = !item.citations.is_empty()
-    let show_buttons = !s.creating_card && (has_approve || !is_terminal || has_cites)
+    let show_buttons = !s.creating_card && (has_approve || can_mutate || has_cites)
     let split_approve_rows = has_approve_pair && (width < 100u16 || (has_cites && width < 120u16))
     let btn_rows: u64 = if !show_buttons { 0 } else if split_approve_rows { 2 } else { 1 }
     let btn_reserve: u64 = if avail_rows > used + btn_rows { btn_rows } else if avail_rows > used { 1 } else { 0 }
     let body_limit = avail_rows.saturating_sub(btn_reserve)
+
+    if item.auto_recovery {
+        // Preserve the critical state and procedure even in a compact terminal.
+        let left = if width >= 100u16 { 34u64 } else { 28u64 }
+        let cols = if width < 70u16 { width.to_u64() } else {
+            width.to_u64().saturating_sub(left + 1 + (if compact { 2u64 } else { 4u64 }))
+        }
+        let cols = if cols == 0 { 1u64 } else { cols }
+        let recovery = if s.test_profile.room_id == item.card.room_id && s.test_profile.interrupted_auto_cards.contains(item.card.id) {
+            "Interrupted attempt: outcome unknown"
+        } else { "Unresolved attempt: outcome unknown" }
+        used += recovery_lines(mut v, recovery, cols, body_limit.saturating_sub(used), th.danger)
+        used += recovery_lines(mut v, "Do not retry. Stop room and inspect child processes.", cols, body_limit.saturating_sub(used), th.warn)
+        used += recovery_lines(mut v, "docs/operations.md#interruptions-cancellation-and-operator-recovery", cols, body_limit.saturating_sub(used), th.link)
+        if item.worktree is .Some(wt) {
+            let branch = if wt.branch.is_empty() { "(not recorded)" } else { wt.branch.clone() }
+            let path = if wt.worktree_path.is_empty() { "(not recorded)" } else { wt.worktree_path.clone() }
+            let badge = if wt.missing { "quarantined; missing" } else { "quarantined" }
+            used += recovery_lines(mut v, "Worktree: $branch [$badge]", cols, body_limit.saturating_sub(used), th.warn)
+            used += recovery_lines(mut v, "Path: $path", cols, body_limit.saturating_sub(used), th.text)
+        } else {
+            used += recovery_lines(mut v, "Worktree: branch/path not recorded", cols, body_limit.saturating_sub(used), th.warn)
+        }
+    }
 
     if used < body_limit {
         v.rich(.{ width: .Fill }) { mut v =>
@@ -855,9 +963,9 @@ priv fn draw_card_detail(
         used += 1
     }
     if used < body_limit {
-        let st_pen = status_ink(th, item.card.status)
+        let st_pen = if item.auto_recovery { th.quiet } else { status_ink(th, item.card.status) }
         v.rich(.{ width: .Fill }) { mut v =>
-            v.span("Status: ", tui.Style { foreground: th.quiet.foreground })
+            v.span(if item.auto_recovery { "Recorded status: " } else { "Status: " }, tui.Style { foreground: th.quiet.foreground })
             v.span(sanitize_terminal_label(item.card.status), tui.Style { foreground: st_pen.foreground, attributes: st_pen.attributes, bold: true })
             v.span("  Mode: ", tui.Style { foreground: th.quiet.foreground })
             v.span(sanitize_terminal_label(item.card.mode), tui.Style { foreground: th.text.foreground })
@@ -873,7 +981,22 @@ priv fn draw_card_detail(
         }
         used += 1
     }
-    if item.worktree is .Some(wt) && used < body_limit {
+    if item.card.mode == "debate" && (item.card.status == "accepted" || item.card.status == "rejected") && used < body_limit {
+        if item.debate_decision is .Some(decision) {
+            let verdict = if decision.accepted { "Accepted" } else { "Rejected" }
+            v.text_untrusted("Decision: $verdict | Moderator: ${decision.moderator}", .{ width: .Fill, foreground: th.title.foreground })
+            used += 1
+            if used < body_limit {
+                v.text_untrusted("Historical snapshot: ${decision.commit_oid}", .{ width: .Fill, foreground: th.quiet.foreground })
+                used += 1
+            }
+            if used < body_limit { used += render_summary_bounded(mut v, decision.summary, body_limit.saturating_sub(used)) }
+        } else {
+            v.text("Historical debate: decision details and snapshot not recorded.", .{ width: .Fill, foreground: th.quiet.foreground })
+            used += 1
+        }
+    }
+    if !item.auto_recovery && item.worktree is .Some(wt) && used < body_limit {
         let is_missing = wt.status == "active" && wt.missing
         let wt_pen = if is_missing { th.danger } else if wt.status == "active" { th.ok } else if wt.status == "merged" { th.link } else { th.quiet }
         let wt_badge = if is_missing { "missing" } else { wt.status.clone() }
@@ -887,8 +1010,16 @@ priv fn draw_card_detail(
         used += 1
     }
     if item.latest_test_run is .Some(tr) && used < body_limit {
-        let tr_pen = if tr.passed { th.ok } else { th.danger }
-        let tr_label = if tr.passed { "PASS" } else { "FAIL" }
+        let tr_pen = match tr.currency {
+            .Current => if tr.passed { th.ok } else { th.danger }
+            .Retest => th.warn
+            .Historical => if tr.passed { th.quiet } else { th.danger }
+        }
+        let tr_label = match tr.currency {
+            .Current => if tr.passed { "PASS" } else { "FAIL" }
+            .Retest => "Retest required"
+            .Historical => if tr.passed { "historical PASS" } else { "historical FAIL" }
+        }
         let cap_len = if tr.commit_oid.len() > 12 { 12 } else { tr.commit_oid.len() }
         let short_cut = tr.commit_oid.floor_char_boundary(cap_len)
         let short_sha: view str = tr.commit_oid[0..short_cut]
@@ -902,7 +1033,7 @@ priv fn draw_card_detail(
         }
         used += 1
     }
-    if item.card.status == "stale" && item.card.mode != "debate" && used < body_limit {
+    if !item.auto_recovery && item.card.status == "stale" && item.card.mode != "debate" && used < body_limit {
         v.rich(.{ width: .Fill }) { mut v =>
             v.span("Recovery: ", tui.Style { foreground: th.warn.foreground, bold: true })
             v.span("Resubmit an updated revision via solve_submit to recover without canceling.", tui.Style { foreground: th.text.foreground })
@@ -994,7 +1125,7 @@ priv fn draw_card_detail(
                 )
             }
             v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 1 }) { mut v =>
-                if !is_terminal {
+                if can_mutate {
                     v.button(
                         "check_stale",
                         "Check Stale",
@@ -1030,7 +1161,7 @@ priv fn draw_card_detail(
                 } else if has_approve {
                     v.button("approve", "Approve Plan", .ApproveRequest, .{ emphasis: .Primary, padding: btn_pad })
                 }
-                if !is_terminal {
+                if can_mutate {
                     v.button(
                         "check_stale",
                         "Check Stale",
@@ -1117,8 +1248,8 @@ priv fn load_working_diff_into(mut s: OrchestratorState) needs { std.sys.Fs } {
     let result = try diff_working_tree(target_path, true, true)
     s.working_diff_text = match result {
         .Ok(diff) => {
-            if diff.files.is_empty() && !diff.truncated {
-                "${wt_header}Working tree is clean."
+            if diff.files.is_empty() && !diff.truncated && diff.eol_only_count == 0 {
+                "${wt_header}No tracked changes."
             } else {
                 "${wt_header}${format_working_diff(diff)}"
             }
@@ -1216,9 +1347,9 @@ priv fn draw_evidence(
         v.col(panel_box(th, compact, .Fill, .Fill, false)) { mut v =>
             emit_panel_header(mut v, "Working Tree diff (staged + unstaged); w returns to files", th, compact, false)
             if inner_h == 0 { return }
-            let text = if s.working_diff_text.is_empty() { "Working tree is clean." } else { s.working_diff_text }
-            if text == "Working tree is clean." {
-                v.text_untrusted("Working tree is clean.", .{ width: .Fill, foreground: th.ok.foreground, bold: true })
+            let text = if s.working_diff_text.is_empty() { "No tracked changes." } else { s.working_diff_text }
+            if text == "No tracked changes." {
+                v.text_untrusted("No tracked changes.", .{ width: .Fill, foreground: th.ok.foreground, bold: true })
                 return
             }
             let lines = std.text.lines(text)
@@ -1351,10 +1482,17 @@ priv fn draw_budget_meter_row(
         v.text(label, .{ width: .Fill, foreground: th.text.foreground })
         return
     }
+    // Give unknown-coverage subtotals the available width before spending it on the bar.
+    let row_width = label_w + bar_w
+    let label_cells: u16 = if label.contains("coverage unknown") && label.len() > label_w.to_u64() && row_width > 4u16 {
+        let desired = label.len().to_u16()
+        if desired < row_width - 3u16 { desired } else { row_width - 3u16 }
+    } else { label_w }
+    let meter_cells = row_width - label_cells
     let fg = progress_color(th, permille)
     v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 2 }) { mut v =>
-        v.text(label, .{ width: .Fixed { cells: label_w }, foreground: th.text.foreground })
-        v.progress(.{ width: .Fixed { cells: bar_w }, permille, foreground: fg, track_color: th.faint.foreground })
+        v.text(label, .{ width: .Fixed { cells: label_cells }, foreground: th.text.foreground })
+        v.progress(.{ width: .Fixed { cells: meter_cells }, permille, foreground: fg, track_color: th.faint.foreground })
     }
 }
 
@@ -1376,8 +1514,14 @@ priv fn draw_leases(
     let cost_pct = cost_pm / 10u16
 
     let calls_lbl = "Calls: ${format_u64_commas(s.snapshot.ledger.calls_used)} / ${format_u64_commas(policy.max_calls)} ($calls_pct%)"
-    let tok_lbl = "Tokens: ${format_u64_commas(total_tokens)} / ${format_u64_commas(policy.max_total_tokens)} ($tok_pct%)"
-    let cost_lbl = "Cost: ${format_u64_commas(s.snapshot.ledger.cost_micro_usd_used)} / ${format_u64_commas(policy.max_cost_micro_usd)} micro-USD ($cost_pct%)"
+    let tok_lbl = if s.snapshot.ledger.tokens_reported_calls == 0 && total_tokens > 0 { "Tokens: ${format_u64_commas(total_tokens)} (historical subtotal; coverage unknown)" }
+        else if s.snapshot.ledger.tokens_reported_calls == 0 { "Tokens: not reported" }
+        else if s.snapshot.ledger.tokens_reported_calls < s.snapshot.ledger.calls_used { "Tokens (partial): ${format_u64_commas(total_tokens)}" }
+        else { "Tokens: ${format_u64_commas(total_tokens)} / ${format_u64_commas(policy.max_total_tokens)} ($tok_pct%)" }
+    let cost_lbl = if s.snapshot.ledger.cost_reported_calls == 0 && s.snapshot.ledger.cost_micro_usd_used > 0 { "Cost: ${format_u64_commas(s.snapshot.ledger.cost_micro_usd_used)} micro-USD (historical subtotal; coverage unknown)" }
+        else if s.snapshot.ledger.cost_reported_calls == 0 { "Cost: not reported" }
+        else if s.snapshot.ledger.cost_reported_calls < s.snapshot.ledger.calls_used { "Reported cost (partial): ${format_u64_commas(s.snapshot.ledger.cost_micro_usd_used)} micro-USD" }
+        else { "Cost: ${format_u64_commas(s.snapshot.ledger.cost_micro_usd_used)} / ${format_u64_commas(policy.max_cost_micro_usd)} micro-USD ($cost_pct%)" }
 
     let use_compact = compact || content_h < 14
     if use_compact {
@@ -1944,7 +2088,8 @@ priv fn classify_orchestrator_key(mut s: OrchestratorState, ev: terminal.Event) 
                 let cap = max_scroll_offset(s)
                 if s.scroll < cap { s.scroll += 1 }
             } else if s.screen.selected_index + 1 < s.screen.files.len() {
-                s.screen.selected_index += 1
+                let next = s.screen.selected_index + 1
+                select_screen_file(mut s.screen, next)
                 s.scroll = 0
                 clear_citation_highlight(mut s)
             }
@@ -1966,7 +2111,8 @@ priv fn classify_orchestrator_key(mut s: OrchestratorState, ev: terminal.Event) 
             if s.show_diff || s.show_working_diff {
                 if s.scroll > 0 { s.scroll -= 1 }
             } else if s.screen.selected_index > 0 {
-                s.screen.selected_index -= 1
+                let prev = s.screen.selected_index - 1
+                select_screen_file(mut s.screen, prev)
                 s.scroll = 0
                 clear_citation_highlight(mut s)
             }
@@ -2058,27 +2204,17 @@ pub fn run_orchestrator(repo_path: str, db_path: str) -> u8 needs {
 }
 
 priv fn refresh_orchestrator_snapshot(mut s: OrchestratorState, mut store: RoomStore) needs { std.sys.Fs, std.sys.Clock } {
-    if (try open_repo_bundle(s.repo_path)) is .Ok((repo_snap, _, _)) {
+    if (try open_repo_bundle(s.repo_path)) is .Ok((repo_snap, git_store, tree_oid)) {
         if repo_snap.commit_oid != s.screen.commit_oid {
-            let prev_path = if s.screen.files.get_view(s.screen.selected_index) is .Some(f) {
-                f.path.clone()
-            } else {
-                ""
-            }
-            if (try load_screen_state(s.repo_path)) is .Ok(next_screen) {
-                if !prev_path.is_empty() {
-                    for i in 0..next_screen.files.len() {
-                        if next_screen.files[i].path == prev_path {
-                            next_screen.selected_index = i
-                            break
-                        }
-                    }
-                }
-                s.screen = move next_screen
-            }
+            let prev_path = s.screen.active_path()
+            s.screen = screen_from_snapshot(move repo_snap, move git_store, tree_oid, prev_path)
+            s.scroll = if s.tab == 1 && !s.show_diff && !s.show_working_diff && s.scroll > max_scroll_offset(s) { max_scroll_offset(s) } else { s.scroll }
+            clear_citation_highlight(mut s)
+        } else if repo_snap.branch != s.screen.branch {
+            s.screen.branch = repo_snap.branch.clone()
         }
     }
-    let next = match try load_room_ui(mut store) {
+    let next = match try load_room_ui(mut store, s.test_profile) {
         .Ok(snap) => snap
         .Err(_) => return
     }
@@ -2096,6 +2232,10 @@ priv fn refresh_orchestrator_snapshot(mut s: OrchestratorState, mut store: RoomS
         s.selected = 0
     } else if s.selected >= s.snapshot.cards.len() {
         s.selected = s.snapshot.cards.len() - 1
+    }
+    if (s.confirming || s.confirming_cancel) && s.snapshot.cards.get_view(s.selected) is .Some(item) && item.auto_recovery {
+        tui_clear_confirmation(mut s)
+        s.toast = "Recovery required: outcome unknown; see docs/operations.md"
     }
     if s.snapshot.history.is_empty() {
         s.history_selected = 0
@@ -2119,14 +2259,8 @@ priv fn resolve_or_create_active_room_id(
     s: OrchestratorState,
 ) -> str needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let canonical = "room:${s.screen.repo_name}"
-    if store.get_room(canonical)? is .Some(_) {
-        return canonical
-    }
-    let rooms = store.list_rooms()?
-    for rm in rooms {
-        if rm.repo_root == s.repo_path {
-            return rm.id.clone()
-        }
+    if resolve_existing_room_id(mut store, canonical, s.repo_path)? is .Some(existing) {
+        return existing
     }
     let repo_root = if s.repo_path.trim().is_empty() { "." } else { s.repo_path.clone() }
     let name = if s.screen.repo_name.trim().is_empty() { "repo" } else { s.screen.repo_name.clone() }
@@ -2166,9 +2300,12 @@ priv fn create_card_from_tui(
         s.toast = "No HEAD tracked files available for scope"
         return
     }
-    let base_commit_oid = match try open_repo_bundle(s.repo_path) {
-        .Ok((snap, _, _)) => snap.commit_oid
-        .Err(_) => s.screen.commit_oid.clone()
+    let (base_commit_oid, target_branch) = match try open_repo_bundle(s.repo_path) {
+        .Ok((snap, _, _)) => (snap.commit_oid, snap.target_branch)
+        .Err(_) => {
+            s.toast = "Cannot resolve current HEAD for card"
+            return
+        }
     }
     if base_commit_oid.trim().is_empty() {
         s.toast = "Cannot resolve HEAD commit for card"
@@ -2201,7 +2338,7 @@ priv fn create_card_from_tui(
             id: card_id.clone(),
             room_id,
             goal,
-            base_commit_oid,
+            base_commit_oid, target_branch,
         },
         card,
     )
@@ -2262,13 +2399,20 @@ priv fn send_chat_from_tui(
     s.toast = "Message sent"
 }
 
-priv fn jump_to_selected_citation(mut s: OrchestratorState) {
+priv fn jump_to_selected_citation(mut s: OrchestratorState) needs { std.sys.Fs } {
     let .Some(item) = s.snapshot.cards.get_view(s.selected) else {
         s.toast = "No card selected"
         return
     }
     let .Some(cite) = item.citations.get_view(0) else {
         s.toast = "Selected card has no citations"
+        return
+    }
+    let source_commit = if item.revision is .Some(rev) { rev.commit_oid.clone() } else { "" }
+    let historical = !source_commit.is_empty() && source_commit != s.screen.commit_oid
+    if historical && (!cite.verified || cite.blob_oid.is_empty()) {
+        clear_citation_highlight(mut s)
+        s.toast = "Historical citation has no verified source blob"
         return
     }
     let found_idx: Option<u64> = for i in 0..s.screen.files.len() {
@@ -2279,23 +2423,95 @@ priv fn jump_to_selected_citation(mut s: OrchestratorState) {
         .None
     }
     let .Some(idx) = found_idx else {
+        clear_citation_highlight(mut s)
         s.toast = "Cited file not tracked at HEAD"
+        return
+    }
+    let previous = s.screen.selected_index
+    let previous_offset = s.screen.scroll_offset
+    select_screen_file(mut s.screen, idx)
+    let mismatched = !cite.blob_oid.is_empty() && cite.blob_oid != s.screen.files[idx].blob_oid
+    let invalid_range = cite.start_line == 0 || cite.end_line < cite.start_line || cite.end_line > s.screen.files[idx].lines.len()
+    if !s.screen.files[idx].error.is_empty() || mismatched || invalid_range {
+        select_screen_file(mut s.screen, previous)
+        s.screen.scroll_offset = previous_offset
+        clear_citation_highlight(mut s)
+        s.toast = "Citation source changed, unavailable, or range is invalid"
         return
     }
     s.tab = 1
     s.show_diff = false
     s.show_working_diff = false
-    s.screen.selected_index = idx
-    let target_line = if cite.start_line > 0 { cite.start_line - 1 } else { 0 }
-    let max_off = if s.screen.files[idx].lines.len() > 1 { s.screen.files[idx].lines.len() - 1 } else { 0 }
-    s.scroll = if target_line > max_off { max_off } else { target_line }
+    s.scroll = cite.start_line - 1
     s.highlight_path = cite.path.clone()
     s.highlight_start = cite.start_line
     s.highlight_end = cite.end_line
-    s.toast = "Jumped to ${cite.path}:${cite.start_line}-${cite.end_line}"
+    s.toast = if historical {
+        "Citation from ${short_oid_prefix(source_commit)} (identical blob): ${cite.path}:${cite.start_line}-${cite.end_line}"
+    } else {
+        "Jumped to ${cite.path}:${cite.start_line}-${cite.end_line}"
+    }
+}
+
+// Guard both keyboard/button requests and confirmations, including stale rendered frames.
+priv fn tui_card_mutation(msg: OrchestratorMsg) -> bool {
+    msg is .ApproveRequest || msg is .ApprovePlanA || msg is .ApprovePlanB || msg is .ApproveConfirm
+        || msg is .CancelRequest || msg is .CancelConfirm || msg is .CheckStale
+}
+
+priv fn tui_clear_confirmation(mut s: OrchestratorState) {
+    s.confirming = false
+    s.pending_approve_hash = ""
+    s.confirming_cancel = false
+}
+
+priv fn tui_recovery_blocked(s: OrchestratorState, mut store: RoomStore) -> bool needs { std.sys.Fs } {
+    let .Some(item) = s.snapshot.cards.get_view(s.selected) else { return false }
+    let id = item.card.id.clone()
+    let room = item.card.room_id.clone()
+    if item.auto_recovery || (s.test_profile.room_id == room && s.test_profile.interrupted_auto_cards.contains(id)) { return true }
+    // Check the durable fence at dispatch, not just an older snapshot. The live path
+    // holds the existing hub lock; offline mode follows the documented single-owner rule.
+    match try query_rows(mut store.db,
+        "SELECT card_id FROM auto_attempt_fences WHERE room_id=?1 AND card_id=?2",
+        [bsqlite.OwnedVal.text(room), bsqlite.OwnedVal.text(id)], "check TUI attempt fence") {
+        .Ok(rows) => !rows.is_empty()
+        .Err(_) => true
+    }
+}
+
+priv fn tui_block_recovery_action(mut s: OrchestratorState, mut store: RoomStore) -> tui.Action needs { std.sys.Fs, std.sys.Clock } {
+    tui_clear_confirmation(mut s)
+    s.last_mutated_card = .None
+    refresh_orchestrator_snapshot(mut s, mut store)
+    s.toast = "Recovery required: outcome unknown; see docs/operations.md"
+    .Redraw
 }
 
 pub fn update_orchestrator(mut s: OrchestratorState, msg: OrchestratorMsg, mut store: RoomStore) -> tui.Action needs { std.sys.Fs, std.sys.Clock } {
+    if tui_card_mutation(msg) && tui_recovery_blocked(s, mut store) {
+        return tui_block_recovery_action(mut s, mut store)
+    }
+    update_orchestrator_guarded(mut s, msg, mut store)
+}
+
+// Both entry points check attempt ownership before applying any card mutation.
+priv fn update_orchestrator_guarded(mut s: OrchestratorState, msg: OrchestratorMsg, mut store: RoomStore) -> tui.Action needs { std.sys.Fs, std.sys.Clock } {
+    // A shared historical database can be browsed, but a displayed foreign
+    // card is not authority to approve, cancel, or recheck it in this checkout.
+    if tui_card_mutation(msg) && selected_card(s) is .Some(id) {
+        let allowed = try {
+            let .Some(card) = store.get_card(id)? else { fail StoreError.InvalidInput { detail: "card not found" } }
+            let .Some(room) = store.get_room(card.room_id)? else { fail StoreError.InvalidInput { detail: "room not found" } }
+            same_room_directory(room.repo_root, s.repo_path)
+        }
+        if !(allowed is .Ok(true)) {
+            tui_clear_confirmation(mut s)
+            s.last_mutated_card = .None
+            s.toast = "Read-only: this card belongs to another repository root"
+            return .Redraw
+        }
+    }
     match msg {
         .Tab(tab) => { if tab < 5 { s.tab = tab; s.scroll = 0 }; .Redraw }
         .Select(index) => {
@@ -2303,7 +2519,7 @@ pub fn update_orchestrator(mut s: OrchestratorState, msg: OrchestratorMsg, mut s
                 if index < s.snapshot.history.len() { s.history_selected = index }
             } else if s.tab == 1 {
                 if index < s.screen.files.len() {
-                    s.screen.selected_index = index
+                    select_screen_file(mut s.screen, index)
                     s.scroll = 0
                     clear_citation_highlight(mut s)
                 }
@@ -2314,7 +2530,7 @@ pub fn update_orchestrator(mut s: OrchestratorState, msg: OrchestratorMsg, mut s
         }
         .SelectFile(index) => {
             if index < s.screen.files.len() {
-                s.screen.selected_index = index
+                select_screen_file(mut s.screen, index)
                 s.scroll = 0
                 clear_citation_highlight(mut s)
             }
@@ -2653,14 +2869,26 @@ priv fn update_live_orchestrator(
     mut hub: McpHub,
 ) -> tui.Action needs { std.sys.Fs, std.sys.Clock } {
     s.last_mutated_card = .None
+    s.test_profile.active_auto_cards = hub.auto_cards.clone()
+    s.test_profile.interrupted_auto_cards = hub.interrupted_auto_cards.clone()
     let target_card = selected_card(s)
-    if target_card is .Some(id) && hub.auto_cards.contains(id)
-        && (msg is .ApproveConfirm || msg is .CheckStale || msg is .CancelConfirm) {
-        s.confirming_cancel = false
-        s.toast = "Auto-solve is running on this card"
-        return .Redraw
+    if target_card is .Some(id) && tui_card_mutation(msg) {
+        if hub.interrupted_auto_cards.contains(id) {
+            tui_clear_confirmation(mut s)
+            refresh_orchestrator_snapshot(mut s, mut hub.store)
+            s.toast = "Interrupted attempt: outcome unknown; see docs/operations.md"
+            return .Redraw
+        }
+        if hub.auto_cards.contains(id) {
+            tui_clear_confirmation(mut s)
+            s.toast = "Auto-solve is running on this card"
+            return .Redraw
+        }
     }
-    let action = update_orchestrator(mut s, msg, mut hub.store)
+    if tui_card_mutation(msg) && tui_recovery_blocked(s, mut hub.store) {
+        return tui_block_recovery_action(mut s, mut hub.store)
+    }
+    let action = update_orchestrator_guarded(mut s, msg, mut hub.store)
     let sync_id: Option<str> = if msg is .CreateCardSubmit {
         s.last_mutated_card.clone()
     } else if msg is .ApproveConfirm || msg is .CheckStale || msg is .CancelConfirm {
@@ -2742,6 +2970,24 @@ pub fn serve_live_mcp_on(
     }
 }
 
+/// Startup probes establish CLI availability, never provider login or quota.
+priv fn tui_role_status(preset: AgentPreset, missing: bool, probe: str, compact: bool) -> str {
+    let status = if missing { "CLI missing" }
+        else if preset.explicit_binary { "not probed" }
+        else if probe.starts_with("CLI available") { "login unverified" }
+        else { "unverified" }
+    if compact { status } else { "${ui.tokens.fit(sanitize_terminal_label(format_agent_preset_display(preset)), 16, ui.tokens.Cut.Right)} [$status]" }
+}
+
+priv fn tui_auto_status(runtime: McpHubRuntimeConfig, compact: bool) -> str {
+    let .Some(w) = runtime.auto_worker else { return "" }
+    let worker = tui_role_status(w, runtime.auto_worker_missing, runtime.auto_worker_probe, compact)
+    if runtime.auto_reviewer is .Some(r) {
+        let reviewer = tui_role_status(r, runtime.auto_reviewer_missing, runtime.auto_reviewer_probe, compact)
+        "Auto: worker $worker | reviewer $reviewer"
+    } else { "Auto: worker $worker (exact_solo)" }
+}
+
 pub fn run_hub_tui(
     db_path: str,
     repo_path: str,
@@ -2779,7 +3025,11 @@ pub fn run_hub_tui(
     let label = hub_mode_label(bound_port, has_auth)
 
     let ui_state = std.sync.Shared.with_mutex<McpHttpState, Option<OrchestratorState>>(state) { mut server =>
-        (try new_orchestrator(repo_path, label, mut server.hub.store)).ok()
+        let profile = UiTestProfile {
+            room_id: server.hub.room_id.clone(), cmd_hash: compute_test_cmd_hash(server.hub.runtime.test_cmd.view_of()),
+            active_auto_cards: server.hub.auto_cards.clone(), interrupted_auto_cards: server.hub.interrupted_auto_cards.clone(),
+        }
+        (try new_orchestrator(repo_path, label, mut server.hub.store, move profile)).ok()
     }
     let .Some(ui_state) = ui_state else {
         std.sys.Net.close_quiet(move listener)
@@ -2787,9 +3037,8 @@ pub fn run_hub_tui(
         return 1
     }
     ui_state.budget_policy = policy
-    if hub_auto_enabled(runtime) {
-        ui_state.auto_label = "Auto: ${hub_auto_display(runtime.auto_worker)} -> ${hub_auto_display(runtime.auto_reviewer)}"
-    }
+    ui_state.auto_label = tui_auto_status(runtime, false)
+    ui_state.auto_compact_label = tui_auto_status(runtime, true)
     let cfg = McpHttpConfig { bearer_token: token, agent_tokens, max_body_bytes: MAX_MCP_MESSAGE_BYTES, max_sessions: MAX_HTTP_SESSIONS }
     let config = tui.RunConfig { title: "AI Room - ${sanitize_terminal_label(ui_state.screen.repo_name)}" }
     let rt = tui.Runtime.new<OrchestratorMsg>(100, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)

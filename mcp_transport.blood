@@ -70,6 +70,8 @@ pub shareable service McpHttpWorker {
     fn handle_worker(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome
     fn cap_max_waiters(limit: u64)
     fn notify_shutdown()
+    fn enable_auto_jobs()
+    fn run_auto_jobs()
 }
 
 priv layer McpWorkerHandlerAdapter: http.WorkerHandler needs { McpHttpWorker } {
@@ -435,6 +437,24 @@ priv fn reply_session_tool_locked(
     }
 }
 
+// Resolve dispute participants exclusively from the named card hydrated in
+// this room. Shared-token / loopback and other identity policies are unchanged.
+priv fn authorize_room_call(hub: McpHub, authenticated: Option<str>, call: mcp.Tool.Call) -> bool {
+    if call.name != "solve_dispute" || authenticated is .None { return authorize_agent_tool(authenticated, call.name, call.arguments_raw) }
+    let .Ok(raw) = try std.json.decode<std.json.Value>(call.arguments_raw) else { return false }
+    let .Object { keys, values } = raw else { return false }
+    let card_id = ""
+    let count: u64 = 0
+    for i in 0..keys.len() {
+        if keys[i] == "card_id" {
+            count += 1
+            if values[i] is .Str { value } { card_id = value.clone() }
+        }
+    }
+    if count != 1 || card_id.is_empty() { return false }
+    let .Some(card) = hub.cards.get_view(card_id) else { return false }
+    authorize_agent_tool(authenticated, call.name, call.arguments_raw, [card.author.clone(), card.reviewer.clone()])
+}
 priv fn handle_mcp_post_phase1_locked(
     mut st: McpHttpState,
     body: [u8],
@@ -453,7 +473,7 @@ priv fn handle_mcp_post_phase1_locked(
             if session.feed(body) is .Some(ev) {
                 match move ev {
                     .CallTool(call) => {
-                        if !authorize_agent_tool(authenticated, call.name, call.arguments_raw) {
+                        if !authorize_room_call(st.hub, authenticated, call) {
                             let _ = session.reply_tool(call.id, tool_domain_error("IdentityMismatch", "authenticated agent cannot perform this operation"))
                         } else if call.name == "solve_auto_run" {
                             let call_id = call.id
@@ -516,7 +536,7 @@ priv fn handle_mcp_post_phase1_locked(
             if session.feed(body) is .Some(ev) {
                 match move ev {
                     .CallTool(call) => {
-                        if !authorize_agent_tool(authenticated, call.name, call.arguments_raw) {
+                        if !authorize_room_call(st.hub, authenticated, call) {
                             let _ = session.reply_tool(call.id, tool_domain_error("IdentityMismatch", "authenticated agent cannot perform this operation"))
                         } else if call.name == "solve_auto_run" {
                             let call_id = call.id
@@ -1135,7 +1155,36 @@ pub layer McpHttpApp(
         std.sync.Atomic.store(max_waiters_cap, clamped, .Release)
     }
 
+    fn enable_auto_jobs() {
+        std.sync.Mutex.with<McpHttpState, ()>(state) { mut st => st.hub.auto_jobs_enabled = true }
+    }
+
+    fn run_auto_jobs() {
+        loop {
+            let pending = std.sync.Mutex.with<McpHttpState, Option<AutoPlan>>(state) { mut st =>
+                let next = st.hub.auto_queue.clone()
+                st.hub.auto_queue = .None
+                next
+            }
+            if pending is .Some(run) {
+                let command = auto_first_command(run)
+                loop {
+                    let event = execute_auto_command(command, shutdown_flag)
+                    let next = std.sync.Mutex.with<McpHttpState, AutoNext>(state) { mut st =>
+                        advance_auto_locked(mut st.hub, mut run, move event, shutdown_flag.is_set())
+                    }
+                    match move next {
+                        .Continue(cmd) => { command = cmd }
+                        .Done(_) => break
+                    }
+                }
+            } else if shutdown_flag.is_set() { break }
+            else { let _ = std.sync.WaitFlag.wait_cancel(shutdown_flag, .Some(40_000_000)) }
+        }
+    }
+
     fn notify_shutdown() {
+        std.sync.Mutex.with<McpHttpState, ()>(state) { mut st => st.hub.auto_jobs_enabled = false }
         std.sync.WaitFlag.notify_all(shutdown_flag)
     }
 }
@@ -1274,7 +1323,36 @@ pub layer McpHttpLiveApp(
         std.sync.Atomic.store(max_waiters_cap, clamped, .Release)
     }
 
+    fn enable_auto_jobs() {
+        std.sync.Shared.with_mutex<McpHttpState, ()>(state) { mut st => st.hub.auto_jobs_enabled = true }
+    }
+
+    fn run_auto_jobs() {
+        loop {
+            let pending = std.sync.Shared.with_mutex<McpHttpState, Option<AutoPlan>>(state) { mut st =>
+                let next = st.hub.auto_queue.clone()
+                st.hub.auto_queue = .None
+                next
+            }
+            if pending is .Some(run) {
+                let command = auto_first_command(run)
+                loop {
+                    let event = execute_auto_command(command, shutdown_flag)
+                    let next = std.sync.Shared.with_mutex<McpHttpState, AutoNext>(state) { mut st =>
+                        advance_auto_locked(mut st.hub, mut run, move event, shutdown_flag.is_set())
+                    }
+                    match move next {
+                        .Continue(cmd) => { command = cmd }
+                        .Done(_) => break
+                    }
+                }
+            } else if shutdown_flag.is_set() { break }
+            else { let _ = std.sync.WaitFlag.wait_cancel(shutdown_flag, .Some(40_000_000)) }
+        }
+    }
+
     fn notify_shutdown() {
+        std.sync.Shared.with_mutex<McpHttpState, ()>(state) { mut st => st.hub.auto_jobs_enabled = false }
         std.sync.WaitFlag.notify_all(shutdown_flag)
     }
 }
@@ -1424,6 +1502,8 @@ pub fn serve_mcp_http_concurrent_on_atomic(
         McpWorkerHandlerAdapter,
     } {
         scope {
+            McpHttpWorker.enable_auto_jobs()
+            let auto_task = fork { McpHttpWorker.run_auto_jobs() }
             let worker_task = fork {
                 let wp = pool.share()
                 defer wp.release()
@@ -1446,6 +1526,7 @@ pub fn serve_mcp_http_concurrent_on_atomic(
             McpHttpWorker.notify_shutdown()
             pool.close()
             std.tasks.Task.join_ok(move worker_task)
+            std.tasks.Task.join_ok(move auto_task)
             run_res
         }
     }
@@ -1487,6 +1568,8 @@ priv fn serve_mcp_http_concurrent_on_shared(
         McpWorkerHandlerAdapter,
     } {
         scope {
+            McpHttpWorker.enable_auto_jobs()
+            let auto_task = fork { McpHttpWorker.run_auto_jobs() }
             let worker_task = fork {
                 let wp = pool.share()
                 defer wp.release()
@@ -1509,6 +1592,7 @@ priv fn serve_mcp_http_concurrent_on_shared(
             McpHttpWorker.notify_shutdown()
             pool.close()
             std.tasks.Task.join_ok(move worker_task)
+            std.tasks.Task.join_ok(move auto_task)
             run_res
         }
     }
@@ -1596,6 +1680,8 @@ pub fn serve_mcp_http_loopback(
         McpWorkerHandlerAdapter,
     } {
         scope {
+            McpHttpWorker.enable_auto_jobs()
+            let auto_task = fork { McpHttpWorker.run_auto_jobs() }
             let worker_task = fork {
                 let wp = pool.share()
                 defer wp.release()
@@ -1618,6 +1704,7 @@ pub fn serve_mcp_http_loopback(
             McpHttpWorker.notify_shutdown()
             pool.close()
             std.tasks.Task.join_ok(move worker_task)
+            std.tasks.Task.join_ok(move auto_task)
             res
         }
     }
@@ -1863,24 +1950,19 @@ priv fn pinned_loopback_proxy_url(parsed: http.Url) -> str {
     "http://127.0.0.1:${parsed.port}${parsed.target}"
 }
 
-/// Builds a copy-paste JSON configuration document for Streamable HTTP MCP, Stdio Proxy MCP,
-/// and Shell/CLI `--call` agents. Intentionally takes zero `std.sys.Env` capability so
-/// `AI_ROOM_TOKEN` can never be read or emitted.
-pub fn build_mcp_config_json(raw_url: str) -> Result<str, ProxyUrlError> {
-    let parsed = try {
-        validate_loopback_proxy_url(raw_url)?
-    } catch {
-        e => return .Err(e)
-    }
-    let endpoint = pinned_loopback_proxy_url(parsed)
-
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("endpoint", endpoint)
-    w.field_str("token_env", "AI_ROOM_TOKEN")
-    w.field_str("token_placeholder", MCP_TOKEN_PLACEHOLDER)
-    w.field_str("claude_code", "claude mcp add --transport http blood-ai-room $endpoint --header \"Authorization: Bearer $MCP_TOKEN_PLACEHOLDER\"")
-
+// Every shell/TOML snippet treats the supplied URL as data, not source text.
+// Command paths below are relative to the extracted release directory.
+priv fn write_mcp_client_templates(mut w: std.json.Writer, endpoint: str, auth: bool) {
+    let sh_arg = endpoint.replace("'", "'\\''")
+    let ps_arg = endpoint.replace("'", "''")
+    let toml_url = endpoint.replace("\"", "\\\"")
+    let sh_header = r#" --header "Authorization: Bearer ${AI_ROOM_TOKEN:?set AI_ROOM_TOKEN in this shell}""#
+    let ps_guard = r#"if (-not $env:AI_ROOM_TOKEN) { throw 'Set AI_ROOM_TOKEN in this shell first.' }; "#
+    let ps_header = r#" --header "Authorization: Bearer $env:AI_ROOM_TOKEN""#
+    let sh_claude = "claude mcp add --transport http blood-ai-room '$sh_arg'"
+    let ps_claude = "claude mcp add --transport http blood-ai-room '$ps_arg'"
+    w.field_str("claude_code", if auth { "$sh_claude$sh_header" } else { sh_claude })
+    w.field_str("claude_code_powershell", if auth { "$ps_guard$ps_claude$ps_header" } else { ps_claude })
     w.key("streamable_http")
     w.begin_object()
     w.key("mcpServers")
@@ -1888,49 +1970,88 @@ pub fn build_mcp_config_json(raw_url: str) -> Result<str, ProxyUrlError> {
     w.key("blood-ai-room")
     w.begin_object()
     w.field_str("url", endpoint)
-    w.key("headers")
-    w.begin_object()
-    w.field_str("Authorization", "Bearer $MCP_TOKEN_PLACEHOLDER")
-    w.end_object()
+    if auth {
+        w.key("headers")
+        w.begin_object()
+        w.field_str("Authorization", "Bearer $MCP_TOKEN_PLACEHOLDER")
+        w.end_object()
+    }
     w.end_object()
     w.end_object()
     w.end_object()
 
-    w.field_str("codex_toml", "[mcp_servers.blood_ai_room]\nurl = \"$endpoint\"\nbearer_token_env_var = \"AI_ROOM_TOKEN\"")
-
+    let toml = "[mcp_servers.blood_ai_room]\nurl = \"$toml_url\""
+    w.field_str("codex_toml", if auth { "$toml\nbearer_token_env_var = \"AI_ROOM_TOKEN\"" } else { toml })
     w.key("stdio_proxy")
     w.begin_object()
     w.key("mcpServers")
     w.begin_object()
     w.key("blood-ai-room")
     w.begin_object()
-    w.field_str("command", "/path/to/ai_room")
+    w.field_str("command", "<ABSOLUTE_BINARY_PATH>")
     w.key("args")
     w.begin_array()
     w.str("--mcp-proxy")
     w.str(endpoint)
     w.end_array()
-    w.key("env")
-    w.begin_object()
-    w.field_str("AI_ROOM_TOKEN", MCP_TOKEN_PLACEHOLDER)
+    if auth {
+        w.key("env")
+        w.begin_object()
+        w.field_str("AI_ROOM_TOKEN", MCP_TOKEN_PLACEHOLDER)
+        w.end_object()
+    }
     w.end_object()
     w.end_object()
     w.end_object()
-    w.end_object()
-
-    w.key("cli_bridge")
-    w.begin_object()
-    w.field_str("status", "ai_room --call $endpoint room_status")
-    w.field_str("post_stdin", "echo '{\"author\":\"cli-agent\",\"body\":\"@orchestrator ready\"}' | ai_room --call $endpoint room_post -")
-    w.end_object()
-
-    w.end_object()
-    let compact = std.json.Writer.finish(move w)
-    let pretty = (try std.json.format_pretty(compact)).ok() ?? compact
-    .Ok(pretty)
 }
 
-/// Validates `raw_url` as loopback and writes ready-to-paste MCP client JSON configs to stdout.
+// The CLI is offline and cannot infer whether a running room requires auth.
+// The Web already knows this and receives only the correct, smaller variant.
+priv fn render_mcp_config_json(raw_url: str, auth: bool, offline: bool) -> Result<str, ProxyUrlError> {
+    let parsed = try { validate_loopback_proxy_url(raw_url)? } catch { e => return .Err(e) }
+    let endpoint = pinned_loopback_proxy_url(parsed)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("endpoint", endpoint)
+    w.field_str("token_env", "AI_ROOM_TOKEN")
+    w.field_str("token_placeholder", MCP_TOKEN_PLACEHOLDER)
+    if offline {
+        w.field_str("usage", "Offline templates: for the default room, use no_auth; top-level client templates are for authenticated rooms. CLI commands run from the unpacked release folder; for auth, set AI_ROOM_TOKEN in the client environment first. Replace <ABSOLUTE_BINARY_PATH> with the full path (Windows example: C:/Tools/Blood AI Room/ai_room.exe). Replace credential placeholders privately in client settings; never post them in a room. The status command only reads; post_stdin writes a message. For per-agent tokens, change the example author to the identity assigned to the client token.")
+        w.key("no_auth")
+        w.begin_object()
+        write_mcp_client_templates(mut w, endpoint, false)
+        w.end_object()
+    }
+    write_mcp_client_templates(mut w, endpoint, auth)
+    let sh_arg = endpoint.replace("'", "'\\''")
+    let ps_arg = endpoint.replace("'", "''")
+    let payload = r#"{"author":"cli-agent","body":"@orchestrator ready"}"#
+    let ps_open = r#"& { $oldEncoding = [Console]::OutputEncoding; try { $OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = $OutputEncoding; "#
+    let ps_close = r#" } finally { [Console]::OutputEncoding = $oldEncoding } }"#
+    w.key("cli_bridge")
+    w.begin_object()
+    w.field_str("status", "./ai_room --call '$sh_arg' room_status")
+    w.field_str("post_stdin", "printf '%s\\n' '$payload' | ./ai_room --call '$sh_arg' room_post -")
+    w.field_str("powershell_status", "${ps_open}.\\ai_room.exe --call '$ps_arg' room_status$ps_close")
+    w.field_str("powershell_post_stdin", "$ps_open'$payload' | .\\ai_room.exe --call '$ps_arg' room_post -$ps_close")
+    w.end_object()
+    w.end_object()
+    let compact = std.json.Writer.finish(move w)
+    if !offline { return .Ok(compact) }
+    .Ok((try std.json.format_pretty(compact)).ok() ?? compact)
+}
+
+/// Offline; intentionally requires no Env or Net capability and never retrieves a token.
+pub fn build_mcp_config_json(raw_url: str) -> Result<str, ProxyUrlError> {
+    render_mcp_config_json(raw_url, true, true)
+}
+
+/// Returns exactly the room's auth variant without reading or serializing a credential.
+pub fn build_web_mcp_config_json(raw_url: str, auth: bool) -> Result<str, ProxyUrlError> {
+    render_mcp_config_json(raw_url, auth, false)
+}
+
+/// Prints local MCP templates, not credentials or a probed room configuration.
 pub fn run_mcp_config(raw_url: str) -> u8 needs { std.sys.Stdio } {
     let rendered = match build_mcp_config_json(raw_url) {
         .Ok(doc) => doc

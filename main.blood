@@ -1,9 +1,9 @@
 namespace ai_room
 
-priv const CLI_VERSION_TEXT: str = "blood-ai-room 1.0.0 (blood 0.0.25)\n"
+priv const CLI_VERSION_TEXT: str = "blood-ai-room 1.1.0 (blood 0.0.25)\n"
 
 priv fn usage_text() -> str {
-    "Usage:\n  ai_room [start [repo_path]] [--port <PORT>] [--tui] [--worktrees-dir <DIR>] [--auto-worker <vendor[:model]> --auto-reviewer <vendor[:model]>] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]\n  Auto options: --auto-worker-bin <PROG>, --auto-reviewer-bin <PROG>, --auto-allow-same-vendor. Test timeout 10..1800s (default 300). Put --test-cmd last.\n  ai_room --version | -V\n  ai_room --web <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--auto-worker <vendor[:model]> --auto-reviewer <vendor[:model]>] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --hub-tui <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--auto-worker <vendor[:model]> --auto-reviewer <vendor[:model]>] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --mcp-http <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--auto-worker <vendor[:model]> --auto-reviewer <vendor[:model]>] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --mcp-stdio <db_path> <repo_path>\n  ai_room --mcp-proxy <loopback_url>\n  ai_room --mcp-config [--port <PORT> | --url <loopback_url>]\n  ai_room --call <loopback_url> <tool_name> [json_args | - | --stdin | --file <json_path>]\n  ai_room --tui <repo_path> [--db <db_path>]\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --working-diff <repo_path> [--staged | --unstaged]\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --sim-seed <SEED> [--steps <N>]\n  ai_room --symbol-check <repo_path> <base_rev> <head_rev> <rel_path> <start_line> <end_line> [quote]\n  ai_room --help\n"
+    "Usage:\n  ai_room [start [repo_path]] [--port <PORT>] [--tui] [--worktrees-dir <DIR>] [--auto-worker <vendor[:model]> [--auto-reviewer <vendor[:model]>]] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]\n  Auto options: --auto-worker-bin <PROG>, --auto-reviewer-bin <PROG>, --auto-allow-same-vendor. Test timeout 10..1800s (default 300). Put --test-cmd last.\n  ai_room --version | -V\n  ai_room --web <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--auto-worker <vendor[:model]> [--auto-reviewer <vendor[:model]>]] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --hub-tui <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--auto-worker <vendor[:model]> [--auto-reviewer <vendor[:model]>]] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --mcp-http <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--auto-worker <vendor[:model]> [--auto-reviewer <vendor[:model]>]] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]\n  ai_room --mcp-stdio <db_path> <repo_path>\n  ai_room --mcp-proxy <loopback_url>\n  ai_room --mcp-config [--port <PORT> | --url <loopback_url>]\n  ai_room --call <loopback_url> <tool_name> [json_args | - | --stdin | --file <json_path>]\n  ai_room --tui <repo_path> [--db <db_path>]\n  ai_room --inspect <repo_path> [file_path]\n  ai_room --diff <repo_path> <base_rev> <head_rev>\n  ai_room --working-diff <repo_path> [--staged | --unstaged]\n  ai_room --history <db_path> <query>\n  ai_room --record <db_path> <repo_path> <card_id> <goal>\n  ai_room --check-stale <db_path> <repo_path> <card_id>\n  ai_room --status <db_path>\n  ai_room --solve-check <mode> <relative-path>\n  ai_room --sim-seed <SEED> [--steps <N>]\n  ai_room --symbol-check <repo_path> <base_rev> <head_rev> <rel_path> <start_line> <end_line> [quote]\n  ai_room --help\n"
 }
 
 priv fn print_version() -> u8 needs { std.sys.Stdio } {
@@ -47,7 +47,7 @@ priv fn run_inspect(repo_path: str, file_arg: Option<str>) -> u8 needs { std.sys
     }
 
     let out = std.bytes.Bytes.new()
-    out.push_str("=== Stage 2: Read-Only Git Inspection ===\n")
+    out.push_str("=== Read-Only Git Inspection ===\n")
     out.push_str("repo: ")
     out.push_str(snap.name)
     out.push_str("\nbranch: ")
@@ -65,18 +65,8 @@ priv fn run_inspect(repo_path: str, file_arg: Option<str>) -> u8 needs { std.sys
         out.push_byte('\n')
     }
 
-    // Load tracked files from the exact same HEAD commit tree for inspection and citation verification
-    let loaded_files: Vec<LoadedFile> = []
-    for rel_path in snap.tracked_files {
-        let lf = try {
-            let rf = read_file_from_tree(mut store, snap.commit_oid, tree_oid, rel_path)?
-            LoadedFile { path: rf.path, blob_oid: rf.blob_oid, lines: rf.lines, error: "" }
-        } catch {
-            e => LoadedFile { path: rel_path.clone(), blob_oid: "", lines: [], error: "unavailable: $e" }
-        }
-        loaded_files.push(move lf)
-    }
-
+    // Use the immutable tree above, not the working copy. Read only the selected blob.
+    // Inspection is evidence, not a fabricated model or billing demonstration.
     match file_arg {
         .Some(p) => {
             let rf = try {
@@ -91,85 +81,22 @@ priv fn run_inspect(repo_path: str, file_arg: Option<str>) -> u8 needs { std.sys
             out.push_str(format_numbered_file(rf))
         }
         .None => {
-            let first_text: Option<str> = for lf in loaded_files {
-                if lf.error.is_empty() {
-                    break .Some(lf.path.clone())
+            let selected = for p in snap.tracked_files {
+                match try read_file_from_tree(mut store, snap.commit_oid, tree_oid, p) {
+                    .Ok(rf) => {
+                        out.push_str("\n--- File Content (1-based line numbers) ---\n")
+                        out.push_str(format_numbered_file(rf))
+                        break true
+                    }
+                    .Err(RepoError.BinaryOrInvalidUtf8 { .. }) => continue
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln(safe_cli_output("read file failed: $e"))
+                        return 1
+                    }
                 }
-            } else {
-                .None
-            }
-            if first_text is .Some(p) {
-                if (try read_file_from_tree(mut store, snap.commit_oid, tree_oid, p)) is .Ok(rf) {
-                    out.push_str("\n--- File Content (1-based line numbers) ---\n")
-                    out.push_str(format_numbered_file(rf))
-                }
-            } else {
-                out.push_str("\n--- File Content ---\n(no UTF-8 text files at HEAD)\n")
-            }
+            } else { false }
+            if !selected { out.push_str("\n--- File Content ---\n(no UTF-8 text files at HEAD)\n") }
         }
-    }
-
-    let policy = BudgetPolicy {
-        max_calls: 4,
-        max_input_tokens: 16_000,
-        max_output_tokens: 4_000,
-        max_total_tokens: 20_000,
-        max_cost_micro_usd: 100_000,
-    }
-    let ledger = BudgetLedger {}
-    let req = ModelRequest {
-        model: "stub-analyst-v1",
-        repo_name: snap.name.clone(),
-        commit_oid: snap.commit_oid.clone(),
-        prompt: "Inspect budget guardrails in this repository.",
-        est_input_tokens: 512,
-        max_output_tokens: 256,
-        est_cost_micro_usd: 500,
-    }
-
-    provide { ModelProvider.Stub } {
-        let reply = try {
-            execute_guarded_request(req, policy, mut ledger)?
-        } catch {
-            e => {
-                std.sys.Stdio.eprintln(safe_cli_output("stub provider failed: $e"))
-                return 1
-            }
-        }
-        let citation_status = try {
-            verify_citations(reply, loaded_files)?
-            "verified"
-        } catch {
-            e => "unverified ($e)"
-        }
-        out.push_str("\n=== Stage 4: Model Provider Stub ===\n")
-        out.push_str("model: ")
-        out.push_str(reply.model)
-        out.push_str("\nsummary: ")
-        out.push_str(reply.summary)
-        out.push_str("\ncitations (")
-        out.push_str(citation_status)
-        out.push_str("):\n")
-        for c in reply.citations {
-            out.push_str("  - ")
-            out.push_str(format_citation_ref(snap.commit_oid, c.path, c.start_line, c.end_line))
-            out.push_str(" :: \"")
-            out.push_str(c.quote)
-            out.push_str("\"\n")
-        }
-        out.push_str("ledger: calls=")
-        out.push_u64(ledger.calls_used)
-        out.push_str("/")
-        out.push_u64(policy.max_calls)
-        out.push_str(" in_tok=")
-        out.push_u64(ledger.input_tokens_used)
-        out.push_str(" out_tok=")
-        out.push_u64(ledger.output_tokens_used)
-        out.push_str(" cost_micro_usd=")
-        out.push_u64(ledger.cost_micro_usd_used)
-        out.push_str("/")
-        out.push_u64(policy.max_cost_micro_usd)
-        out.push_byte('\n')
     }
 
     let rendered = out.to_str() ?? ""
@@ -383,13 +310,29 @@ priv fn run_record(req: RecordArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std
 
     let room_id = "room:${snap.name}"
     let existing_room = try {
-        store.get_room(room_id)?
+        resolve_existing_room_id(mut store, room_id, snap.root)?
     } catch {
         e => {
             std.sys.Stdio.eprintln(safe_cli_output("record failed: $e"))
             return 1
         }
     }
+    if existing_room is .Some(existing) { room_id = existing.clone() }
+    let existing_card = try {
+        store.get_card(card_id)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln(safe_cli_output("record failed: $e"))
+            return 1
+        }
+    }
+    if existing_card is .Some(card) {
+        if card.room_id != room_id {
+            std.sys.Stdio.eprintln(safe_cli_output("record failed: card '$card_id' belongs to room '${card.room_id}', not '$room_id'"))
+            return 1
+        }
+    }
+
     if existing_room is .None {
         let _ = try {
             store.create_room(room_id, snap.name, snap.root)?
@@ -418,20 +361,7 @@ priv fn run_record(req: RecordArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std
         }
     }
 
-    let existing_card = try {
-        store.get_card(card_id)?
-    } catch {
-        e => {
-            std.sys.Stdio.eprintln(safe_cli_output("record failed: $e"))
-            return 1
-        }
-    }
-    if existing_card is .Some(card) {
-        if card.room_id != room_id {
-            std.sys.Stdio.eprintln(safe_cli_output("record failed: card '$card_id' belongs to room '${card.room_id}', not '$room_id'"))
-            return 1
-        }
-    } else {
+    if existing_card is .None {
         let scope_paths: Vec<str> = if cited_path.is_empty() { [] } else { [cited_path.clone()] }
         let scope = std.json.encode(scope_paths)
         let _ = try {
@@ -441,7 +371,7 @@ priv fn run_record(req: RecordArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std
                 goal: goal.clone(),
                 mode: "normal",
                 status: "open",
-                base_commit_oid: snap.commit_oid.clone(),
+                base_commit_oid: snap.commit_oid.clone(), target_branch: snap.target_branch.clone(),
                 scope_json: scope,
                 plan_hash: "",
             })?
@@ -584,7 +514,28 @@ priv fn run_check_stale(
     }
     defer RoomStore.close(move store)
 
-    let eff_repo = match card_effective_repo_path(mut store, repo_path, card_id) {
+    // Bind the user's repository to THIS card's owning room before evaluating
+    // or persisting staleness. A registered active worktree remains the target.
+    let opened: Option<git.Repo> = try git.open(repo_path)
+    let supplied = match opened {
+        .Some(r) => r.root
+        .None => { std.sys.Stdio.eprintln("check-stale failed: cannot identify repository"); return 1 }
+    }
+    let owner = try {
+        let .Some(card) = store.get_card(card_id)? else { fail StoreError.InvalidInput { detail: "card not found" } }
+        let .Some(room) = store.get_room(card.room_id)? else { fail StoreError.InvalidInput { detail: "card room not found" } }
+        let allowed = same_room_directory(room.repo_root, supplied)
+        if !allowed && get_card_worktree(mut store, card_id)? is .Some(wt) && wt.status == "active" {
+            allowed = same_room_directory(wt.worktree_path, supplied)
+        }
+        if !allowed { fail StoreError.InvalidInput { detail: "card belongs to another repository root; use the owning checkout" } }
+        room.repo_root.clone()
+    }
+    let .Ok(owner_root) = owner else {
+        std.sys.Stdio.eprintln(safe_cli_output("check-stale failed: $owner"))
+        return 1
+    }
+    let eff_repo = match card_effective_repo_path(mut store, owner_root, card_id) {
         .Ok(p) => p
         .Err(err) => {
             std.sys.Stdio.eprintln(safe_cli_output("check-stale failed: $err"))
@@ -696,6 +647,10 @@ priv fn run_status(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
             out.push_u64(r_led.calls_used)
             out.push_str(" cost_micro_usd=")
             out.push_u64(r_led.cost_micro_usd_used)
+            out.push_str(" tokens_reported_calls=")
+            out.push_u64(r_led.tokens_reported_calls)
+            out.push_str(" cost_reported_calls=")
+            out.push_u64(r_led.cost_reported_calls)
             out.push_byte('\n')
             for card in cards {
                 let revs = store.list_revisions(card.id)?
@@ -908,21 +863,39 @@ priv fn apply_auto_options(move initial: McpHubRuntimeConfig, opts: AutoCliOptio
             return .Err("same-vendor auto pipeline requires --auto-allow-same-vendor")
         }
     }
-    if (opts.worker is .Some(_)) != (opts.reviewer is .Some(_)) {
-        return .Err("--auto-worker and --auto-reviewer must be configured together")
+    if runtime.auto_worker is .None && runtime.auto_reviewer is .Some(_) {
+        return .Err("--auto-reviewer requires --auto-worker")
     }
     runtime.auto_allow_same_vendor = opts.allow_same_vendor
     runtime.test_timeout_secs = opts.timeout
     .Ok(runtime)
 }
 
-priv fn runtime_with_auth(move initial: McpHubRuntimeConfig, has_shared: bool) -> Result<(McpHubRuntimeConfig, Vec<AgentToken>), str> needs { std.sys.Env } {
+// Probe only built-in configured CLI names. Explicit adapters may have no safe
+// version command; do not run them outside the card worktree.
+priv fn runtime_probe(preset: Option<AgentPreset>, env: Option<Vec<str>>) -> (str, bool)
+    needs { std.sys.Env, std.sys.Process } {
+    let .Some(p) = preset else { return ("not configured", false) }
+    if p.explicit_binary { return ("custom adapter: not probed", false) }
+    match probe_agent_preset_cli(p, env) {
+        .Ok(_) => ("CLI available (provider readiness unverified)", false)
+        .Err(.ExecutableMissing) => ("CLI not found at startup; install it or configure an adapter and restart the room", true)
+        .Err(_) => ("CLI version check inconclusive (provider readiness unverified)", false)
+    }
+}
+priv fn runtime_with_auth(move initial: McpHubRuntimeConfig, has_shared: bool) -> Result<(McpHubRuntimeConfig, Vec<AgentToken>), str> needs { std.sys.Env, std.sys.Process } {
     let runtime = move initial
     let tokens = read_env_agent_tokens()?
     runtime.auth_mode = if !tokens.is_empty() { "per_agent_tokens" } else if has_shared { "shared_token" } else { "local_loopback" }
     if has_shared || !tokens.is_empty() {
         runtime.child_env = .Some(room_child_environment())
     }
+    let (worker_probe, worker_missing) = runtime_probe(runtime.auto_worker, runtime.child_env)
+    let (reviewer_probe, reviewer_missing) = runtime_probe(runtime.auto_reviewer, runtime.child_env)
+    runtime.auto_worker_probe = worker_probe
+    runtime.auto_worker_missing = worker_missing
+    runtime.auto_reviewer_probe = reviewer_probe
+    runtime.auto_reviewer_missing = reviewer_missing
     .Ok((runtime, tokens))
 }
 
@@ -957,10 +930,12 @@ priv fn log_runtime_config(runtime: McpHubRuntimeConfig) needs { std.sys.Stdio }
         std.sys.Stdio.eprintln(safe_cli_output("Worktrees dir: ${runtime.worktrees_dir}"))
     }
     if runtime.auto_worker is .Some(worker) {
-        std.sys.Stdio.eprintln(safe_cli_output("Auto worker: ${format_agent_preset_display(worker)}"))
+        std.sys.Stdio.eprintln(safe_cli_output("Auto worker: ${format_agent_preset_display(worker)} (${runtime.auto_worker_probe})"))
+    } else {
+        std.sys.Stdio.eprintln("Auto-solve off: no worker configured. Room tools are available; see --help for --auto-worker and --test-cmd.")
     }
     if runtime.auto_reviewer is .Some(reviewer) {
-        std.sys.Stdio.eprintln(safe_cli_output("Auto reviewer: ${format_agent_preset_display(reviewer)}"))
+        std.sys.Stdio.eprintln(safe_cli_output("Auto reviewer: ${format_agent_preset_display(reviewer)} (${runtime.auto_reviewer_probe})"))
     }
     std.sys.Stdio.eprintln("Test timeout: ${runtime.test_timeout_secs}s")
     if !runtime.test_cmd.is_empty() {
@@ -973,7 +948,7 @@ priv fn parse_mcp_http_cli_args(
     cmd: str,
     args: Vec<str>,
 ) -> Result<McpHttpCliArgs, str> {
-    let usage = "usage: ai_room $cmd <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--auto-worker <vendor[:model]> --auto-reviewer <vendor[:model]>] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]"
+    let usage = "usage: ai_room $cmd <db_path> <repo_path> [--port <PORT>] [--worktrees-dir <DIR>] [--auto-worker <vendor[:model]> [--auto-reviewer <vendor[:model]>]] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]"
     let .Some(db_path) = args.get_view(1) else {
         return .Err("missing <db_path> <repo_path> for $cmd\n$usage")
     }
@@ -1219,7 +1194,7 @@ priv fn parse_start_cli_args(args: Vec<str>, start_idx: u64) -> Result<StartCliA
             return .Err("unknown option: $arg (try ai_room --help)")
         } else {
             if seen_repo {
-                return .Err("usage: ai_room [start [repo_path]] [--port <PORT>] [--tui] [--worktrees-dir <DIR>] [--auto-worker <vendor[:model]> --auto-reviewer <vendor[:model]>] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]")
+                return .Err("usage: ai_room [start [repo_path]] [--port <PORT>] [--tui] [--worktrees-dir <DIR>] [--auto-worker <vendor[:model]> [--auto-reviewer <vendor[:model]>]] [--test-timeout <SECS>] [--test-cmd [--] <PROG> [ARGS...]]")
             }
             repo_path = arg.clone()
             seen_repo = true
@@ -1689,7 +1664,7 @@ pub fn main() -> u8 {
             return run_mcp_call(url_owned, tool_owned, args_owned, token)
         }
         if cmd == "--tui" {
-            if args.len() == 1 || args[1] == "--port" || args[1] == "--worktrees-dir" || args[1] == "--test-cmd" {
+            if args.len() == 1 || args[1] == "--port" || args[1] == "--worktrees-dir" || args[1] == "--test-cmd" || is_auto_option(args[1]) {
                 let parsed = match parse_start_cli_args(args, 0) {
                     .Ok(v) => v
                     .Err(msg) => {
