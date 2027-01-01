@@ -116,6 +116,10 @@ pub struct OrchestratorState {
     pub chat_input: tui.TextInputState
     pub creating_card: bool = false
     pub card_goal_input: tui.TextInputState
+    priv choosing_card_scope: bool = false
+    priv card_scope_input: tui.TextInputState = tui.TextInputState.single_line()
+    priv card_scope_paths: Vec<str> = []
+    priv card_scope_cursor: u64 = 0
     pub highlight_path: str = ""
     pub highlight_start: u64 = 0
     pub highlight_end: u64 = 0
@@ -658,7 +662,10 @@ pub fn draw_orchestrator(s: OrchestratorState, mut v: tui.View<OrchestratorMsg>)
             }
         }
         let card_keys = if s.tab == 0 && s.snapshot.cards.get_view(s.selected) is .Some(item) && item.auto_recovery { "n/g" } else { "n/x/g" }
-        let hints = if width >= 115u16 {
+        let hints = if s.creating_card {
+            if s.choosing_card_scope { "Enter add / empty create | Esc cancel" }
+            else { "Enter next | Esc cancel" }
+        } else if width >= 115u16 {
             "1-5/←→ tabs  ↑↓/jk nav  PgUp/Dn pg  $card_keys card  m chat  v/w diff  / find  r sync  q quit"
         } else if width >= 90u16 {
             "1-5/←→ tabs  ↑↓ nav  $card_keys card  m chat  v/w diff  / find  q quit"
@@ -850,50 +857,49 @@ priv fn draw_card_detail(
     }
     let used: u64 = 0
     if s.creating_card {
-        let draft = sanitize_terminal_label(s.card_goal_input.text())
-        let display = if draft.is_empty() { "Enter goal for new /solve card..." } else { draft }
-        let cursor_col = input_cursor_col(s.card_goal_input, draft, v.width_method)
-        let inline_composer = compact || avail_rows < 4
-        let composer_h: u64 = if inline_composer { 2 } else { 4 }
-        if inline_composer {
-            v.text("[EDITING — Enter: create, Esc: cancel]", .{ width: .Fill, foreground: th.accent.foreground, bold: true })
+        // No selection from the Evidence tab is authority to edit a file.
+        let input = if s.choosing_card_scope { s.card_scope_input } else { s.card_goal_input }
+        let draft = sanitize_terminal_label(input.text())
+        let title = if s.choosing_card_scope {
+            "[EDITING] Scope ${s.card_scope_paths.len()}/$MAX_SOLVE_SCOPE_FILES"
+        } else { "[EDITING] Goal — Enter: choose scope" }
+        let display = if !draft.is_empty() { draft }
+            else if s.choosing_card_scope { "Repository-relative file path" }
+            else { "Enter goal for new /solve card..." }
+        v.text(title, .{ width: .Fill, foreground: th.accent.foreground, bold: true })
+        if avail_rows > 1 {
             v.input_box(
-                "new_card_goal",
-                display,
+                "new_card_entry", display,
                 .{
                     is_placeholder: draft.is_empty(),
                     foreground: th.text.foreground,
                     placeholder_color: th.faint.foreground,
                     background: th.sunken,
-                    cursor_col,
+                    cursor_col: input_cursor_col(input, draft, v.width_method),
                     width: .Fill,
                 },
             )
-        } else {
-            v.col(tui.Box {
-                width: .Fill,
-                height: .Fixed { cells: 4 },
-                background: th.sunken,
-                border: .Single,
-                border_color: th.border_focus,
-                padding: tui.Insets { left: 1, right: 1 },
-            }) { mut v =>
-                v.text("[EDITING — Enter: create, Esc: cancel]", .{ width: .Fill, foreground: th.accent.foreground, background: th.sunken, bold: true })
-                v.input_box(
-                    "new_card_goal",
-                    display,
-                    .{
-                        is_placeholder: draft.is_empty(),
-                        foreground: th.text.foreground,
-                        placeholder_color: th.faint.foreground,
-                        background: th.sunken,
-                        cursor_col,
-                        width: .Fill,
-                    },
-                )
+        }
+        if avail_rows > 2 {
+            v.text(if s.choosing_card_scope { "Enter adds; empty Enter creates." }
+                else { "Normal card; set an explicit file scope next." },
+                .{ width: .Fill, foreground: th.quiet.foreground })
+        }
+        if avail_rows > 3 && s.choosing_card_scope {
+            if s.card_scope_paths.get_view(s.card_scope_cursor) is .Some(path) {
+                v.text_untrusted("Path ${s.card_scope_cursor + 1}: $path", .{ width: .Fill, foreground: th.link.foreground })
+            } else {
+                v.text("No files selected. Enter 1–32 paths.", .{ width: .Fill, foreground: th.warn.foreground })
             }
         }
-        used = saturating_add_u64(used, composer_h)
+        if avail_rows > 4 && s.choosing_card_scope {
+            v.text("Up/Down: review paths; Backspace (empty): undo last",
+                .{ width: .Fill, foreground: th.quiet.foreground })
+        }
+        if avail_rows > 5 {
+            v.text("Esc: cancel draft. No work runs yet.", .{ width: .Fill, foreground: th.faint.foreground })
+        }
+        return
     }
     let .Some(item) = s.snapshot.cards.get_view(s.selected) else {
         if !s.creating_card {
@@ -902,15 +908,17 @@ priv fn draw_card_detail(
                 used += 1
             }
             if used < avail_rows {
-                v.text("Press n to create a /solve card, or connect an agent via:", .{ width: .Fill, foreground: th.quiet.foreground })
+                v.text("Press n: goal and explicit file scope.", .{ width: .Fill, foreground: th.quiet.foreground })
                 used += 1
             }
             if used < avail_rows {
-                v.text("  ai_room --mcp-config", .{ width: .Fill, foreground: th.ok.foreground, bold: true })
+                v.text(if s.mode_label.starts_with("HUB LIVE ") { "Use Web UI: Run Auto-Solve after CLI/test setup." }
+                    else { "Local DB only. Use start --tui for a live room." },
+                    .{ width: .Fill, foreground: th.ok.foreground, bold: true })
                 used += 1
             }
             if used < avail_rows {
-                v.text("Tips: Left/Right or 1-5 switch tabs, Up/Down navigate, r refreshes.", .{ width: .Fill, foreground: th.faint.foreground })
+                v.text("MCP clients: ai_room --mcp-config. See README.md.", .{ width: .Fill, foreground: th.faint.foreground })
             }
         }
         return
@@ -2012,17 +2020,64 @@ priv fn classify_orchestrator_key(mut s: OrchestratorState, ev: terminal.Event) 
         }
     }
     if s.creating_card {
-        if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
-            s.creating_card = false
-            return .Dispatch(.CreateCardSubmit)
-        }
         if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
-            s.creating_card = false
-            s.card_goal_input.set_text("")
+            clear_card_draft(mut s)
+            s.toast = "Card draft cancelled"
             return .Done(.Redraw)
         }
+        if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+            if !s.choosing_card_scope {
+                let goal = s.card_goal_input.text().trim()
+                if goal.is_empty() || contains_nul(goal) {
+                    s.toast = "Card goal must be non-empty"
+                } else {
+                    s.choosing_card_scope = true
+                    s.toast = ""
+                }
+                return .Done(.Redraw)
+            }
+            let path = s.card_scope_input.text()
+            if path.is_empty() {
+                if s.card_scope_paths.is_empty() {
+                    s.toast = "Scope must be explicit: enter at least one file"
+                    return .Done(.Redraw)
+                }
+                return .Dispatch(.CreateCardSubmit)
+            }
+            let proposed = s.card_scope_paths.clone()
+            proposed.push(path.clone())
+            if path.trim().is_empty() || (try validate_solve_scope(proposed.view_of())).is_err() {
+                s.toast = "Invalid scope: 1–32 unique relative file paths; no '..', wildcard or backslash"
+                return .Done(.Redraw)
+            }
+            s.card_scope_paths = proposed
+            s.card_scope_cursor = s.card_scope_paths.len() - 1
+            s.card_scope_input.set_text("")
+            s.toast = ""
+            return .Done(.Redraw)
+        }
+        if s.choosing_card_scope {
+            if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) {
+                if s.card_scope_cursor > 0 { s.card_scope_cursor -= 1 }
+                return .Done(.Redraw)
+            }
+            if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) {
+                if s.card_scope_cursor + 1 < s.card_scope_paths.len() { s.card_scope_cursor += 1 }
+                return .Done(.Redraw)
+            }
+            if tui.matches_chord(tui.chord(terminal.KEY_BACKSPACE, 0), ev) && s.card_scope_input.text().is_empty() {
+                let _ = s.card_scope_paths.try_pop()
+                s.card_scope_cursor = s.card_scope_paths.len().saturating_sub(1)
+                s.toast = ""
+                return .Done(.Redraw)
+            }
+        }
         if ev is .Key { code, mods, kind, .. } {
-            let _ = s.card_goal_input.handle_key(tui.KeyEvent { code, mods, kind })
+            if s.choosing_card_scope {
+                let _ = s.card_scope_input.handle_key(tui.KeyEvent { code, mods, kind })
+            } else {
+                let _ = s.card_goal_input.handle_key(tui.KeyEvent { code, mods, kind })
+            }
             return .Done(.Redraw)
         }
     }
@@ -2068,8 +2123,9 @@ priv fn classify_orchestrator_key(mut s: OrchestratorState, ev: terminal.Event) 
         return .Done(.Redraw)
     }
     if tui.matches_chord(tui.chord('n', 0), ev) && s.tab == 0 {
+        clear_card_draft(mut s)
         s.creating_card = true
-        s.card_goal_input.set_text("")
+        s.toast = ""
         return .Done(.Redraw)
     }
     if tui.matches_chord(tui.chord('x', 0), ev) && s.tab == 0 {
@@ -2272,7 +2328,9 @@ priv fn allocate_tui_card_id(mut store: RoomStore) -> str needs { std.sys.Fs } f
     let idx: u64 = 1
     loop {
         let candidate = "card-tui-$idx"
-        if store.get_card(candidate)? is .None {
+        // Most allocated numbers already have an exact indexed match. Only the
+        // next otherwise-free candidate needs the portable case-insensitive scan.
+        if store.get_card(candidate)? is .None && !portable_card_id_taken(mut store.db, candidate)? {
             return candidate
         }
         idx += 1
@@ -2282,23 +2340,35 @@ priv fn allocate_tui_card_id(mut store: RoomStore) -> str needs { std.sys.Fs } f
     }
 }
 
+priv fn clear_card_draft(mut s: OrchestratorState) {
+    s.creating_card = false
+    s.choosing_card_scope = false
+    s.card_goal_input.set_text("")
+    s.card_scope_input.set_text("")
+    s.card_scope_paths.clear()
+    s.card_scope_cursor = 0
+}
+
 priv fn create_card_from_tui(
     mut s: OrchestratorState,
     mut store: RoomStore,
 ) needs { std.sys.Fs, std.sys.Clock } {
+    s.last_mutated_card = .None
     let goal = s.card_goal_input.text().trim()
-    s.card_goal_input.set_text("")
     if goal.is_empty() || contains_nul(goal) {
         s.toast = "Card goal must be non-empty"
         return
     }
-    let scope_path = if s.screen.files.get_view(s.screen.selected_index) is .Some(f) && !f.path.is_empty() {
-        f.path.clone()
-    } else if s.screen.files.get_view(0) is .Some(f0) && !f0.path.is_empty() {
-        f0.path.clone()
-    } else {
-        s.toast = "No HEAD tracked files available for scope"
+    if !s.creating_card || !s.choosing_card_scope || !s.card_scope_input.text().is_empty() {
+        s.toast = "Finish the explicit file scope before creating"
         return
+    }
+    let card = match try new_solve_card(.Normal, s.card_scope_paths, false) {
+        .Ok(c) => c
+        .Err(e) => {
+            s.toast = "Invalid scope: $e"
+            return
+        }
     }
     let (base_commit_oid, target_branch) = match try open_repo_bundle(s.repo_path) {
         .Ok((snap, _, _)) => (snap.commit_oid, snap.target_branch)
@@ -2310,13 +2380,6 @@ priv fn create_card_from_tui(
     if base_commit_oid.trim().is_empty() {
         s.toast = "Cannot resolve HEAD commit for card"
         return
-    }
-    let card = match try new_solve_card(.Normal, [scope_path], false) {
-        .Ok(c) => c
-        .Err(e) => {
-            s.toast = "Invalid scope: $e"
-            return
-        }
     }
     let room_id = match try resolve_or_create_active_room_id(mut store, s) {
         .Ok(rid) => rid
@@ -2358,7 +2421,8 @@ priv fn create_card_from_tui(
             break
         }
     }
-    s.toast = "Created $card_id"
+    clear_card_draft(mut s)
+    s.toast = if s.mode_label.starts_with("HUB LIVE ") { "Created $card_id; run automation in Web UI" } else { "Created $card_id; local DB only" }
 }
 
 priv fn send_chat_from_tui(
@@ -2509,6 +2573,12 @@ priv fn update_orchestrator_guarded(mut s: OrchestratorState, msg: OrchestratorM
             tui_clear_confirmation(mut s)
             s.last_mutated_card = .None
             s.toast = "Read-only: this card belongs to another repository root"
+            return .Redraw
+        }
+        if (try ensure_card_id_writable(mut store, id)) is .Err(_) {
+            tui_clear_confirmation(mut s)
+            s.last_mutated_card = .None
+            s.toast = LEGACY_CARD_HELP
             return .Redraw
         }
     }

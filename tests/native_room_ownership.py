@@ -41,22 +41,22 @@ def main():
         git(b, "commit", "-qam", "other revision")
         git(temp, "clone", "-q", b, c)
         db = temp / "room.db"
-        run(exe, "--record", db, a, "card:A", "first checkout")
+        run(exe, "--record", db, a, "card-a", "first checkout")
         def reject(option, path, *args):
             before = dump(db)
             p = run(exe, option, db, path, *args, check=False)
             assert p.returncode and dump(db) == before, (option, p.returncode, p.stderr)
             assert b"room" in p.stderr.lower() or b"repository" in p.stderr.lower(), p.stderr
             print("PASS rejected without changing database:", option, *args)
-        reject("--check-stale", b, "card:A")
-        reject("--record", b, "card:B", "wrong checkout")
-        reject("--record", c, "card:A", "existing card under a different room")
-        approved = run(exe, "--check-stale", db, os.path.relpath(a, temp), "card:A")
+        reject("--check-stale", b, "card-a")
+        reject("--record", b, "card-b", "wrong checkout")
+        reject("--record", c, "card-a", "existing card under a different room")
+        approved = run(exe, "--check-stale", db, os.path.relpath(a, temp), "card-a")
         assert b"is_stale: false" in approved.stdout
         # Different named rooms still intentionally coexist inside one explicit database.
-        run(exe, "--record", db, c, "card:C", "separate named room")
-        reject("--check-stale", a, "card:C")
-        assert b"is_stale: false" in run(exe, "--check-stale", db, c, "card:C").stdout
+        run(exe, "--record", db, c, "card-c", "separate named room")
+        reject("--check-stale", a, "card-c")
+        assert b"is_stale: false" in run(exe, "--check-stale", db, c, "card-c").stdout
         print("PASS separate named rooms and owner alias")
 
 

@@ -256,6 +256,7 @@ priv fn prepare_auto_tool(mut hub: McpHub, call: mcp.Tool.Call) -> AutoPrepare n
         .Ok(value) => value
         .Err(bad) => return .ImmediateRpc(decode_params_error(call.name, bad))
     }
+    if card_write_error(mut hub, args.card_id) is .Some(blocked) { return .ImmediateTool(move blocked) }
     if args.async_run ?? false {
         if !hub.auto_jobs_enabled { return .ImmediateTool(tool_domain_error("NotConfigured", "background jobs require the HTTP server")) }
         for prev in hub.auto_runs {
@@ -744,7 +745,19 @@ priv fn auto_review_result_locked(mut hub: McpHub, mut run: AutoPlan, reply: str
         return .Err(tool_domain_error("NotFound", "missing review target"))
     }
     let verdict = parse_auto_review_verdict(reply)
-    let accept = verdict.accept && (!run.cfg.blind_mode || verdict.edge_cases_checked)
+    if verdict.outcome == .InvalidFormat {
+        // The invocation was already charged and its clean HEAD checked by
+        // auto_commit_locked. A protocol failure is not a semantic rejection:
+        // never call solve_review or schedule another worker. Existing
+        // same-card resume validates and retests the original submission.
+        run.failure = "review_format_invalid"
+        run.output.steps.push("Review stopped: invalid or incomplete verdict; submitted revision unchanged.")
+        return .Err(mcp.Tool.Result.error(std.json.encode(AutoFailure {
+            error: "ReviewFormatInvalid", failure_kind: "review_format_invalid", exit_code: 0,
+            role: "reviewer", stage: "${run.state.stage}", next_action: auto_failure_action(run.failure),
+        })))
+    }
+    let accept = verdict.outcome == .Accept && (!run.cfg.blind_mode || verdict.edge_cases_checked)
     if card.mode == .ExactSolo {
         if accept { auto_submit_locked(mut hub, run, card)? }
     } else {
@@ -834,6 +847,7 @@ priv fn auto_runner_failure(e: AgentRunnerError) -> str {
 }
 priv fn auto_failure_action(kind: str) -> str {
     match kind {
+        "review_format_invalid" => "Reviewer returned no unambiguous complete verdict. No rework was requested. Check room_status and configure the reviewer to return one JSON object (accept, edge_cases_checked, feedback). Retry solve_auto_run on the same submitted card to recheck its clean HEAD and resume at review, without another worker call."
         "worker_cli_missing" => "Install the worker CLI or configure --auto-worker-bin and restart the room before resuming rework."
         "executable_missing" => "Check the selected role CLI or adapter path and restart the room."
         "invalid_worktree" => "Inspect the registered worktree before retrying."

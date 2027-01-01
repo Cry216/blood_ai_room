@@ -539,6 +539,7 @@ priv struct WorktreeMergeOut {
     pub card_id: str
     pub branch: str
     pub merged_commit_oid: str
+    pub integration: MergePreview
     pub status: str
     pub target_branch: str = ""
 }
@@ -1436,10 +1437,10 @@ priv fn tool_domain_error(code: str, detail: str) -> mcp.Tool.Result {
 
 priv fn map_solve_error(err: SolveError) -> mcp.Tool.Result {
     match err {
-        .InvalidScope => tool_domain_error("InvalidScope", "scope must contain 1..=32 unique safe relative paths")
+        .InvalidScope => tool_domain_error("InvalidScope", "Choose 1–32 different repository-relative file paths, e.g. src/report.py. Use / between folders, without empty segments, . or .., drive letters or wildcards.")
         .InvalidTransition => tool_domain_error("InvalidTransition", "invalid /solve state transition")
         .TerminalState => tool_domain_error("TerminalState", "card is already in a terminal state")
-        .SelfReview => tool_domain_error("SelfReview", "reviewer cannot review own submission or review out of turn")
+        .SelfReview => tool_domain_error("SelfReview", "Use a reviewer different from the author. If review already started, continue as the assigned reviewer.")
         .InvalidArbiter => tool_domain_error("InvalidArbiter", "arbitration requires dispute=true, non-empty discriminating_test, and independent arbiter")
         .RevisionStale => tool_domain_error("RevisionStale", "cited lines drifted at HEAD; revision and card marked stale")
         .PlanNotApproved => tool_domain_error("PlanNotApproved", "blind plan must be approved with matching plan_hash and checked edge cases")
@@ -1506,14 +1507,16 @@ priv fn map_provider_error(err: ProviderError) -> mcp.Tool.Result {
 
 priv fn map_worktree_error(err: WorktreeError) -> mcp.Tool.Result {
     match err {
-        .InvalidCardId => tool_domain_error("InvalidCardId", "card_id contains invalid characters for a worktree branch or path")
+        .InvalidCardId => tool_domain_error("InvalidCardId", CARD_ID_HELP)
         .InvalidRevision => tool_domain_error("InvalidRevision", "invalid or stale git revision")
         .InvalidBranch => tool_domain_error("InvalidBranch", "invalid worktree branch or detached checkout")
         .TargetBranchUnavailable => tool_domain_error("TargetBranchUnavailable", "No recorded target branch for this card. Preserve its worktree and create a new card from the intended checked-out branch.")
         .TargetBranchMismatch { expected, actual } => tool_domain_error("TargetBranchMismatch", "Current branch '${sanitize_terminal_label(actual)}' differs from recorded merge target '${sanitize_terminal_label(expected)}'. No automatic checkout. Return to the intended branch before merging.")
+        .MergeBlocked { code, detail } => tool_domain_error(code, detail)
         .InvalidTestArgv => tool_domain_error("InvalidTestArgv", "invalid test command argv")
         .AlreadyExists => tool_domain_error("AlreadyExists", "worktree already exists for this card")
-        .DirtyWorktree => tool_domain_error("DirtyWorktree", "test command changed the worktree or HEAD")
+        .DirtyWorktree => tool_domain_error("DirtyWorktree", "working tree is dirty or unverifiable; inspect git status and preserve local changes before retrying")
+        .TestTreeChanged { detail } => tool_domain_error("DirtyWorktree", detail)
         .DirtyMainRepo => tool_domain_error("DirtyMainRepo", "main repository has uncommitted changes or an active merge; clean it before merging")
         .InvalidTransition => tool_domain_error("InvalidTransition", "invalid worktree state transition")
         .Io { detail } => tool_domain_error("IoFailure", detail)
@@ -1653,15 +1656,17 @@ priv fn latest_test_receipt(mut store: RoomStore, card_id: str) -> Result<TestRu
         .Ok(v) => v
         .Err(e) => return .Err(e)
     }
+    .Ok(test_receipt_from_record(latest_run))
+}
+
+priv fn test_receipt_from_record(latest_run: Option<CardTestRunRecord>) -> TestRunReceipt {
     match latest_run {
         .Some(run) => {
             if run.passed {
-                .Ok(.BoundPassed { commit_oid: run.commit_oid, test_cmd_hash: run.test_cmd_hash })
-            } else {
-                .Ok(.Failed { commit_oid: run.commit_oid })
-            }
+                .BoundPassed { commit_oid: run.commit_oid.clone(), test_cmd_hash: run.test_cmd_hash.clone() }
+            } else { .Failed { commit_oid: run.commit_oid.clone() } }
         }
-        .None => .Ok(.Unverified)
+        .None => .Unverified
     }
 }
 
@@ -2044,8 +2049,9 @@ priv fn tool_solve_create(
         return .Err(jsonrpc.RpcError.invalid_params("mode must be one of normal, exact_solo, blind, debate"))
     }
     if args.card_id.trim().is_empty() || args.card_id.len() > MAX_IDENTIFIER_BYTES || contains_nul(args.card_id) {
-        return .Ok(tool_domain_error("InvalidInput", "card_id must be non-empty (<= $MAX_IDENTIFIER_BYTES bytes) without NUL bytes"))
+        return .Ok(tool_domain_error("InvalidInput", CARD_ID_HELP))
     }
+    if !portable_card_id(args.card_id) { return .Ok(map_worktree_error(.InvalidCardId)) }
     if args.goal.trim().is_empty() || contains_nul(args.goal) {
         return .Ok(tool_domain_error("InvalidInput", "goal must be non-empty without NUL bytes"))
     }
@@ -2117,6 +2123,24 @@ priv fn tool_solve_plan(mut hub: McpHub, args: SolvePlanArgs) -> mcp.Tool.Result
         hub.store.get_room_budget_ledger(hub.room_id)?
     } catch {
         e => return map_store_error(e)
+    }
+    if !solve_terminal(card.status) && (card.mode != .Blind || card.status != .BlindPlanning) {
+        let next = match card.status {
+            .Open | .InReview if card.mode == .Debate && card.debate_rounds < 2 => "Use solve_debate to record the next debate round.",
+            .InReview if card.mode == .Debate => "The two debate rounds are complete. Use solve_synthesize.",
+            .StaleBlocked if card.mode == .Debate => "Inspect the stale citations and history; start a fresh debate card if needed.",
+            .Open | .Approved | .ReworkRequested | .StaleBlocked => "Complete the scoped work and use solve_submit.",
+            .Submitted | .InReview => "Continue the review with solve_review.",
+            .PlanReady => "Choose one of the submitted plans with solve_approve.",
+            .Disputed | .InArbitration => "Continue the active dispute with an independent arbiter.",
+            _ => "Inspect room_status for the next available action."
+        }
+        let mode = card.mode.as_str()
+        let status = card.status.as_str()
+        return tool_domain_error("InvalidTransition", "solve_plan is for blind planning; this card is $mode/$status. $next")
+    }
+    if card.mode == .Blind && card.status == .BlindPlanning && args.agent == card.plan_a_agent {
+        return tool_domain_error("InvalidTransition", "The first plan is recorded. Ask a different planner to submit the second plan.")
     }
     let apply_res = try card.apply(
         .Plan {
@@ -4157,8 +4181,11 @@ priv enum WorktreeSubprocessPlan {
         worktree_path: str
         expected_submitted_oid: str
         test_cmd_enabled: bool
+        test_cmd: Vec<str>
+        timeout_ns: u64
         expected_cmd_hash: str
         receipt: TestRunReceipt
+        accepted_output_hash: str
         cleanup: bool
     }
     Cleanup {
@@ -4180,11 +4207,12 @@ priv enum WorktreeSubprocessOutcome {
         run: Option<Result<TestRunResult, WorktreeError>>
         post_status: Option<Result<WorktreeStatus, WorktreeError>>
     }
+    Previewed { status: WorktreeStatus, preview: MergePreview }
     Merged {
         pre_status: Result<WorktreeStatus, WorktreeError>
         branch_mismatch: Option<str>
         policy_err: Option<WorktreePolicyRejection>
-        merge_res: Option<Result<str, WorktreeError>>
+        merge_res: Option<Result<MergePreview, WorktreeError>>
         cleanup_res: Option<Result<(), WorktreeError>>
     }
     Cleaned(Result<(), WorktreeError>)
@@ -4463,10 +4491,12 @@ priv fn prepare_worktree_merge(mut hub: McpHub, args: WorktreeMergeArgs) -> Work
     let .Some(latest_rev) = latest_rev_opt else {
         return .ImmediateTool(tool_domain_error("NotFound", "revision for '${args.card_id}' not found"))
     }
-    let receipt = match latest_test_receipt(mut hub.store, args.card_id) {
-        .Ok(r) => r
+    let latest_run = match try get_latest_card_test_run(mut hub.store, args.card_id) {
+        .Ok(v) => v
         .Err(e) => return .ImmediateTool(map_store_error(e))
     }
+    let receipt = test_receipt_from_record(latest_run)
+    let accepted_output_hash = match latest_run { .Some(r) => r.output_hash.clone(), .None => "" }
     let expected_cmd_hash = compute_test_cmd_hash(hub.runtime.test_cmd.view_of())
     if !hub.runtime.test_cmd.is_empty() && expected_cmd_hash.is_empty() { return .ImmediateTool(tool_domain_error("TestGateFailed", "test command fingerprint unavailable")) }
     if hub.merge_in_flight {
@@ -4485,7 +4515,8 @@ priv fn prepare_worktree_merge(mut hub: McpHub, args: WorktreeMergeArgs) -> Work
         worktree_path: wt.worktree_path,
         expected_submitted_oid: latest_rev.commit_oid,
         test_cmd_enabled: !hub.runtime.test_cmd.is_empty(),
-        expected_cmd_hash, receipt,
+        test_cmd: hub.runtime.test_cmd.clone(), timeout_ns: hub.runtime.test_timeout_secs * 1_000_000_000,
+        expected_cmd_hash, receipt, accepted_output_hash,
         cleanup: args.cleanup ?? true,
     })
 }
@@ -4542,6 +4573,7 @@ priv fn prepare_worktree_tool(
     mut hub: McpHub,
     call: mcp.Tool.Call,
 ) -> WorktreePrepareResult needs { std.sys.Fs } {
+    if call.name != "worktree_status" && call_card_write_error(mut hub, call) is .Some(blocked) { return .ImmediateTool(move blocked) }
     if call.name != "worktree_status" && auto_interrupted_call(hub, call) {
         return .ImmediateTool(auto_interruption_error())
     }
@@ -4603,7 +4635,7 @@ priv fn execute_worktree_plan(plan: WorktreeSubprocessPlan) -> WorktreeSubproces
                 }
             }
         }
-        .Merge { child_env, repo_path, branch, target_branch, worktree_path, expected_submitted_oid, test_cmd_enabled, expected_cmd_hash, receipt, cleanup, .. } => {
+        .Merge { child_env, repo_path, branch, target_branch, worktree_path, expected_submitted_oid, test_cmd_enabled, expected_cmd_hash, receipt, accepted_output_hash, test_cmd, timeout_ns, .. } => {
             let pre = try inspect_worktree_status(worktree_path, child_env)
             match pre {
                 .Err(we) => .Merged {
@@ -4637,30 +4669,75 @@ priv fn execute_worktree_plan(plan: WorktreeSubprocessPlan) -> WorktreeSubproces
                             cleanup_res: .None,
                         }
                     }
-                    let m_res = try merge_card_worktree(repo_path, branch, target_branch, child_env)
-                    match m_res {
+                    let sites = MergeCheckouts { target_path: repo_path.clone(), card_path: worktree_path.clone(), card_branch: branch.clone(), target_branch: target_branch.clone() }
+                    match try preview_merge(sites, expected_submitted_oid,
+                        test_cmd.view_of(), timeout_ns, child_env, accepted_output_hash) {
                         .Err(we) => .Merged {
                             pre_status: .Ok(wt_st), branch_mismatch: .None, policy_err: .None, merge_res: .Some(.Err(we)), cleanup_res: .None,
                         }
-                        .Ok(oid) => {
-                            let c_res: Option<Result<(), WorktreeError>> = if cleanup {
-                                .Some(try {
-                                    verify_merge_target(repo_path, target_branch, child_env)?
-                                    remove_card_worktree(repo_path, worktree_path, branch, true, child_env)?
-                                })
-                            } else {
-                                .None
-                            }
-                            .Merged {
-                                pre_status: .Ok(wt_st), branch_mismatch: .None, policy_err: .None, merge_res: .Some(.Ok(oid)), cleanup_res: c_res,
-                            }
-                        }
+                        .Ok(p) => .Previewed { status: wt_st, preview: p }
                     }
                 }
             }
         }
         .Cleanup { child_env, repo_path, branch, worktree_path, delete_branch, .. } => {
             .Cleaned(try remove_card_worktree(repo_path, worktree_path, branch, delete_branch, child_env))
+        }
+    }
+}
+
+// Re-enter the room lock after the potentially long preview, before touching
+// the working checkout. Record the precise evidence before any publication;
+// a persisted preview is never replayed as authorization after a restart.
+priv fn approve_integration_preview(mut hub: McpHub, plan: WorktreeSubprocessPlan, p: MergePreview, stopping: bool)
+    -> Option<WorktreeError> needs { std.sys.Fs, std.sys.Clock } {
+    let .Merge { card_id, branch, target_branch, worktree_path, expected_submitted_oid, expected_cmd_hash, .. } = plan else { return .Some(.InvalidTransition) }
+    if stopping || !hub.merge_in_flight || !hub.in_flight_worktree_cards.contains(card_id) {
+        return .Some(.MergeBlocked { code: "MergeInterrupted", detail: "Room is stopping or the operation expired. No preview was applied; reopen and retry." })
+    }
+    let err = WorktreeError.MergeBlocked { code: "MergeStateChanged", detail: "Card, test profile or worktree changed during preview; no result applied. Inspect the current state and retry." }
+    let card = match try hub.store.get_card(card_id) { .Ok(.Some(v)) => v, _ => return .Some(err) }
+    if card.room_id != hub.room_id || card.status != "accepted" || card.target_branch != target_branch ||
+        resolve_card_terminal_state(hub, card) != .Accepted { return .Some(err) }
+    if hub.cards.get_view(card_id) is .Some(c) && c.status != .Accepted { return .Some(err) }
+    let revision = match try hub.store.get_latest_revision(card_id) { .Ok(.Some(v)) => v, _ => return .Some(err) }
+    if revision.is_stale || revision.commit_oid != p.card_oid || p.card_oid != expected_submitted_oid { return .Some(err) }
+    let tree = match try get_card_worktree(mut hub.store, card_id) { .Ok(.Some(v)) => v, _ => return .Some(err) }
+    if tree.status != "active" || tree.branch != branch || tree.worktree_path != worktree_path { return .Some(err) }
+    let profile = compute_test_cmd_hash(hub.runtime.test_cmd.view_of())
+    if profile != expected_cmd_hash || p.test_cmd_hash != profile { return .Some(err) }
+    if !profile.is_empty() {
+        let latest = match try get_latest_card_test_run(mut hub.store, card_id) { .Ok(r) => r, .Err(_) => return .Some(err) }
+        let receipt = test_receipt_from_record(latest)
+        if !wt_receipt_matches(receipt, p.card_oid, profile) || !valid_test_cmd_hash(p.output_hash) { return .Some(err) }
+        if p.evidence_source == "accepted_card_test" {
+            let .Some(r) = latest else { return .Some(err) }
+            if r.output_hash != p.output_hash { return .Some(err) }
+        }
+    }
+    let recorded = try hub.store.post_message(NewRoomMessage { room_id: hub.room_id.clone(), card_id: .Some(card_id.clone()),
+        author_agent: "system", kind: "system", body: "Integration preview (not yet applied): ${std.json.encode(p)}" })
+    if recorded is .Err(_) { return .Some(.MergeBlocked { code: "PreviewReceiptNotSaved", detail: "Could not save the integration evidence; main was not changed." }) }
+    .None
+}
+
+priv fn apply_integration_preview(plan: WorktreeSubprocessPlan, status: WorktreeStatus, p: MergePreview, refusal: Option<WorktreeError>)
+    -> WorktreeSubprocessOutcome needs { std.sys.Process } {
+    let .Merge { child_env, repo_path, worktree_path, branch, target_branch, cleanup, .. } = plan else {
+        return .Merged { pre_status: .Ok(status.clone()), branch_mismatch: .None, policy_err: .None, merge_res: .Some(.Err(.InvalidTransition)), cleanup_res: .None }
+    }
+    if refusal is .Some(e) {
+        return .Merged { pre_status: .Ok(status.clone()), branch_mismatch: .None, policy_err: .None, merge_res: .Some(.Err(e.clone())), cleanup_res: .None }
+    }
+    let sites = MergeCheckouts { target_path: repo_path.clone(), card_path: worktree_path.clone(), card_branch: branch.clone(), target_branch: target_branch.clone() }
+    let applied = try publish_merge(sites, p, child_env)
+    match applied {
+        .Err(e) => .Merged { pre_status: .Ok(status.clone()), branch_mismatch: .None, policy_err: .None, merge_res: .Some(.Err(e.clone())), cleanup_res: .None }
+        .Ok(_) => {
+            let clean: Option<Result<(), WorktreeError>> = if cleanup {
+                .Some(try cleanup_after_merge(sites, p, child_env))
+            } else { .None }
+            .Merged { pre_status: .Ok(status.clone()), branch_mismatch: .None, policy_err: .None, merge_res: .Some(.Ok(p.clone())), cleanup_res: clean }
         }
     }
 }
@@ -4807,7 +4884,7 @@ priv fn commit_worktree_plan(
             }
             if policy_err is .Some(rej) {
                 return match rej {
-                    .DirtyWorktree => .Done(tool_domain_error("DirtyWorktree", "working tree has ${pre_st.dirty_count} uncommitted change(s); commit or stash before running worktree_test"))
+                    .DirtyWorktree => .Done(tool_domain_error("DirtyWorktree", worktree_dirty_detail(pre_st, "Before the test")))
                     .CommitMismatch => .Done(tool_domain_error("InvalidRevision", "HEAD changed before running worktree_test"))
                     .TerminalCard => .Done(tool_domain_error("TerminalState", "cannot run tests for terminal card '$card_id'"))
                     _ => .Done(tool_domain_error("InvalidTransition", "invalid worktree test precondition"))
@@ -4828,7 +4905,9 @@ priv fn commit_worktree_plan(
                 .Err(we) => return .Done(map_worktree_error(we))
             }
             if post_st.dirty_count != 0 || post_st.branch != pre_st.branch {
-                return .Done(tool_domain_error("DirtyWorktree", "test command changed the working tree"))
+                let detail = if post_st.dirty_count != 0 { worktree_dirty_detail(post_st, "During or immediately after the test") }
+                    else { "The branch changed during or immediately after the test. Preserve the worktree and inspect HEAD and branch before retrying. No new test receipt was recorded." }
+                return .Done(tool_domain_error("DirtyWorktree", detail))
             }
             if post_st.head_commit_oid != expected_head_oid {
                 return .Done(tool_domain_error("InvalidRevision", "HEAD changed while running worktree_test"))
@@ -4919,10 +4998,11 @@ priv fn commit_worktree_plan(
             let .Some(m_res) = merge_res else {
                 return .Done(tool_domain_error("InternalError", "missing worktree merge result"))
             }
-            let merged_commit_oid = match m_res {
-                .Ok(oid) => oid.clone()
+            let integration = match m_res {
+                .Ok(p) => p.clone()
                 .Err(we) => return .Done(map_worktree_error(we))
             }
+            let merged_commit_oid = integration.result_oid.clone()
             let final_status = if cleanup {
                 if cleanup_res is .Some(.Err(we)) {
                     let status_note = match try update_card_worktree_status(mut hub.store, card_id, "merged") {
@@ -4949,7 +5029,7 @@ priv fn commit_worktree_plan(
                 card_id: card_id.clone(),
                 branch: branch.clone(),
                 target_branch: target_branch.clone(),
-                merged_commit_oid,
+                merged_commit_oid, integration,
                 status: final_status,
             }))
         }
@@ -4986,6 +5066,10 @@ priv fn run_worktree_tool_sync(
         .ImmediateRpc(rpc) => { let _ = session.reply_error(id, move rpc) }
         .Ready(plan) => {
             let outcome = execute_worktree_plan(plan)
+            if outcome is .Previewed { status, preview } {
+                let refusal = approve_integration_preview(mut hub, plan, preview, false)
+                outcome = apply_integration_preview(plan, status, preview, refusal)
+            }
             match commit_worktree_plan(mut hub, plan, outcome) {
                 .Done(res) => { let _ = session.reply_tool(id, move res) }
                 .NeedRollback { rollback, error_code, error_msg } => {
@@ -5191,6 +5275,27 @@ priv fn decode_params_error(tool_name: str, bad: std.json.Bad) -> jsonrpc.RpcErr
     jsonrpc.RpcError.invalid_params("invalid arguments for '$tool_name': $bad")
 }
 
+priv fn card_write_error(mut hub: McpHub, id: str) -> Option<mcp.Tool.Result> needs { std.sys.Fs } {
+    // Use durable membership, not the bounded in-memory card list.
+    match try hub.store.get_card(id) {
+        .Ok(.Some(card)) if card.room_id == hub.room_id => ()
+        .Ok(_) => return .None
+        .Err(e) => return .Some(map_store_error(e))
+    }
+    match try ensure_card_id_writable(mut hub.store, id) {
+        .Ok(_) => .None
+        .Err(e) => .Some(map_store_error(e))
+    }
+}
+
+priv fn call_card_write_error(mut hub: McpHub, call: mcp.Tool.Call) -> Option<mcp.Tool.Result> needs { std.sys.Fs } {
+    if (try std.json.Value.parse(call.arguments_raw)) is .Ok(args) {
+        let card_id = agent_json_str(args, "card_id")
+        if !card_id.is_empty() { return card_write_error(mut hub, card_id) }
+    }
+    .None
+}
+
 /// Dispatches any non-worktree `mcp.Tool.Call` without needing `std.sys.Process`.
 priv fn dispatch_non_worktree_tool_call(
     mut hub: McpHub,
@@ -5198,6 +5303,12 @@ priv fn dispatch_non_worktree_tool_call(
     call: mcp.Tool.Call,
 ) needs { std.sys.Fs, std.sys.Clock } {
     let id = call.id
+    if ((call.name.starts_with("solve_") && call.name != "solve_create" && call.name != "solve_handoff_summary")
+        || call.name == "lease_acquire" || call.name == "room_post")
+        && call_card_write_error(mut hub, call) is .Some(blocked) {
+        let _ = session.reply_tool(id, move blocked)
+        return
+    }
     if (call.name.starts_with("solve_") || call.name == "lease_acquire") && call.name != "solve_handoff_summary" && auto_interrupted_call(hub, call) {
         let _ = session.reply_tool(id, auto_interruption_error())
         return

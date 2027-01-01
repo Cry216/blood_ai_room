@@ -145,12 +145,49 @@ test "role permissions presets usage and review parsing reject ambiguous input" 
     assert agent_collapse_text("abcdef", 4) == "cdef"
     let usage = parse_agent_output(.Codex, "{\"usage\":{\"output_tokens\":3}}\n{\"usage\":{\"input_tokens\":2,\"output_tokens\":4}}")
     assert usage.input_tokens == 2 && usage.output_tokens == 7
-    assert parse_auto_review_verdict("{\"accept\":true,\"edge_cases_checked\":true,\"feedback\":\"ok\"}").accept
-    assert parse_auto_review_verdict("VERDICT: ACCEPT\nEDGE_CASES_CHECKED: true").accept
+    assert parse_auto_review_verdict("{\"accept\":true,\"edge_cases_checked\":true,\"feedback\":\"ok\"}").outcome == .Accept
+    assert parse_auto_review_verdict("VERDICT: ACCEPT\nEDGE_CASES_CHECKED: true").outcome == .Accept
     for reply in ["", "VERDICT: ACCEPT", "VERDICT: ACCEPT\nEDGE_CASES_CHECKED: true\nActually reject", "VERDICT: ACCEPT\nVERDICT: REWORK\nEDGE_CASES_CHECKED: true",
         "{\"accept\":true,\"edge_cases_checked\":false,\"feedback\":\"x\"}"] {
-        assert !parse_auto_review_verdict(reply).accept
+        assert parse_auto_review_verdict(reply).outcome == .InvalidFormat
     }
+}
+
+
+test "review verdict accepts exactly one strict outer JSON block and separates rework from format failures" {
+    let good = r#"{"accept":true,"edge_cases_checked":true,"feedback":"ok"}"#
+    let rework = r#"{"accept":false,"edge_cases_checked":false,"feedback":"fix"}"#
+    for opening in ["```json\n", "```\n", "```json\r\n", "```\r\n"] {
+        let opening = opening.clone()
+        let fenced = "$opening$good\n```"
+        assert parse_auto_review_verdict(fenced).outcome == .Accept
+        assert parse_auto_review_verdict("$opening$rework\n```").outcome == .Rework
+        // A plain chat adapter can emit this directly; JSONL detection must
+        // not interpret the only interior object as a provider event.
+        let raw = parse_agent_output(.Ollama, fenced)
+        assert !raw.incomplete_reply && parse_auto_review_verdict(raw.reply_text).outcome == .Accept
+        let wrapped = std.json.encode(fenced)
+        let enveloped = parse_agent_output(.Claude, "{\"result\":$wrapped}")
+        assert parse_auto_review_verdict(enveloped.reply_text).outcome == .Accept
+    }
+    assert parse_auto_review_verdict(rework).outcome == .Rework
+    assert parse_auto_review_verdict("VERDICT: REWORK\nEDGE_CASES_CHECKED: false").outcome == .Rework
+    assert parse_auto_review_verdict("VERDICT: ACCEPT\nEDGE_CASES_CHECKED: false").outcome == .InvalidFormat
+    for bad in [
+        "```json\n$good", "$good\n```", "```json\n$good```", "```python\n$good\n```",
+        "prose\n```json\n$good\n```", "```json\n$good\n```\nprose",
+        "```json\n$good\n```\n```json\n$good\n```",
+        "```json\n```json\n$good\n```\n```", "```json\n$good\n$rework\n```",
+        "```\nVERDICT: ACCEPT\nEDGE_CASES_CHECKED: true\n```",
+        r#"{"accept":true,"accept":false,"edge_cases_checked":true,"feedback":"x"}"#,
+        r#"{"accept":true,"accept":true,"edge_cases_checked":true,"feedback":"x"}"#,
+        r#"{"accept":true,"edge_cases_checked":true,"feedback":"x","extra":0}"#,
+        r#"{"accept":"true","edge_cases_checked":true,"feedback":"x"}"#,
+        r#"{"accept":true,"edge_cases_checked":true}"#,
+        r#"{"accept":true,"edge_cases_checked":false,"feedback":"x"}"#,
+    ] { assert parse_auto_review_verdict(bad).outcome == .InvalidFormat }
+    let oversized = " ".repeat(32768)
+    assert parse_auto_review_verdict("$oversized$good").outcome == .InvalidFormat
 }
 
 test "review verdict cannot hide conflicting text beyond capture bounds or in another JSONL turn" {
@@ -159,21 +196,33 @@ test "review verdict cannot hide conflicting text beyond capture bounds or in an
     while text.len() < 33_000 { text.push("                          ") }
     text.push("\nVERDICT: REWORK")
     let reply = parse_agent_output(.Ollama, text)
-    assert reply.incomplete_reply && !parse_auto_review_verdict(reply.reply_text).accept
+    assert reply.incomplete_reply && parse_auto_review_verdict(reply.reply_text).outcome == .InvalidFormat
     let encoded = std.json.encode(text)
     let parsed = parse_agent_output(.Claude, "{\"result\":$encoded,\"usage\":{\"input_tokens\":9}}")
-    assert parsed.input_tokens == 9 && !parse_auto_review_verdict(parsed.reply_text).accept
+    assert parsed.input_tokens == 9 && parse_auto_review_verdict(parsed.reply_text).outcome == .InvalidFormat
     let conflict = parse_agent_output(.Codex, "{\"item\":{\"text\":\"VERDICT: REWORK\"}}\n{\"item\":{\"text\":\"VERDICT: ACCEPT\\nEDGE_CASES_CHECKED: true\"}}")
-    assert !parse_auto_review_verdict(conflict.reply_text).accept
+    assert parse_auto_review_verdict(conflict.reply_text).outcome == .InvalidFormat
 }
 
 test "agent timeout keeps partial usage but never an approval" {
     let raw = "{\"result\":\"VERDICT: ACCEPT\\nEDGE_CASES_CHECKED: true\",\"usage\":{\"output_tokens\":13},\"total_cost_usd\":0.0000027}"
-    let failed = agent_finish_capture(agent_test_preset(.Claude), raw, "timeout", -1, 250, true, false)
+    let failed = agent_finish_capture(agent_test_preset(.Claude), raw, "timeout", -1, 250, true, false, true)
     assert failed.usage_reported && failed.output_tokens == 13 && failed.cost_micro_usd == 3
     assert failed.raw_tail == "timeout" && !failed.passed && failed.reply_text.is_empty()
     let mixed = parse_agent_output(.Claude, "VERDICT: REWORK\n$raw")
-    assert !parse_auto_review_verdict(mixed.reply_text).accept && mixed.output_tokens == 13
+    assert parse_auto_review_verdict(mixed.reply_text).outcome == .InvalidFormat && mixed.output_tokens == 13
+    // Do not let terminal sanitization transform a malformed reviewer JSON
+    // string into a valid approval. Preserve accounting even on refusal.
+    let malformed = "{\"accept\":true,\"edge_cases_checked\":true,\"feedback\":\"bad"
+    std.text.push_char(mut malformed, std.text.Char(1))
+    malformed.push("\"}")
+    let wrapped = std.json.encode(malformed)
+    let capture = "{\"result\":$wrapped,\"usage\":{\"output_tokens\":13}}"
+    let refused = agent_finish_capture(agent_test_preset(.Claude), capture, "", 0, 1, false, false, true)
+    assert refused.passed && refused.reply_text.is_empty() && refused.output_tokens == 13
+    let escaped = std.json.encode(r#"{"accept":true,"edge_cases_checked":true,"feedback":"valid escaped \u0001"}"#)
+    let valid = agent_finish_capture(agent_test_preset(.Claude), "{\"result\":$escaped}", "", 0, 1, false, false, true)
+    assert parse_auto_review_verdict(valid.reply_text).outcome == .Accept
 }
 
 test "reported usage dimensions distinguish absent token counts, cache tokens and explicit zero cost" {

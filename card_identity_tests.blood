@@ -1,0 +1,46 @@
+namespace ai_room
+
+test "new card IDs are portable path and ref components" {
+    for name in ["a", "_task", "Audit-3.5", "console1", "com10.log", "lptx", "a_b-c"] {
+        assert portable_card_id(name)
+        assert validate_worktree_card_id(name)? == name
+    }
+    for name in ["", "Invoice April!", "a..b", ".hidden", "-leading", "trailing.", "item.LoCK",
+                 "CON.txt", "nUL", "PrN.notes", "AUX", "Com1.zip", "lPt9.a.b", "café", "a/b", "a\\b"] {
+        assert !portable_card_id(name)
+        assert (try validate_worktree_card_id(name)) is .Err(.InvalidCardId)
+    }
+    let id = "1234567890123456789012345678901234567890123456789012345678901234"
+    assert portable_card_id(id) && !portable_card_id("${id}5")
+}
+
+test "new card cannot persist bad ID or case duplicates and plan explains next step" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ai_room_card_identity_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fx = create_two_commit_fixture_repo(tmp.path())?
+        let hub = McpHub.open(std.path.join(tmp.path(), "room.db"), fx.repo_dir)?
+        defer McpHub.close(move hub)
+        let session = new_mcp_session()?
+        for name in ["Invoice April!", "CON.txt", "invoice-april", "invoice-april", "INVOICE-APRIL"] {
+            let before = hub.store.list_cards_for_room(hub.room_id)?.len()
+            let args = SolveCreateArgs { card_id: name.clone(), goal: "Check", mode: "normal", scope: ["src/budget.txt"] }
+            let res = mcp_test_result_val(mcp_test_send_one(mut hub, mut session,
+                mcp_test_modern_tool_call("1", "solve_create", std.json.encode(args)))?)?
+            let count = hub.store.list_cards_for_room(hub.room_id)?.len()
+            if !portable_card_id(name) {
+                assert mcp_test_is_tool_error(res) && mcp_test_first_text(res).contains("InvalidCardId") && count == before
+            } else if before == 0 {
+                assert !mcp_test_is_tool_error(res) && count == 1
+            } else {
+                assert mcp_test_is_tool_error(res) && mcp_test_first_text(res).contains("already exists") && count == 1
+                assert !mcp_test_first_text(res).contains("constraint")
+            }
+        }
+        let plan = mcp_test_result_val(mcp_test_send_one(mut hub, mut session, mcp_test_modern_tool_call("2", "solve_plan",
+            r#"{"card_id":"invoice-april","agent":"worker","hash":"h","plan_text":"p","edge_cases":"none"}"#))?)?
+        let message = mcp_test_first_text(plan)
+        assert mcp_test_is_tool_error(plan) && message.contains("InvalidTransition")
+        assert message.contains("normal/open") && message.contains("solve_submit")
+    }
+}

@@ -586,6 +586,7 @@ pub fn refresh_card_staleness(
     repo_path: str,
     card_id: str,
 ) -> StalenessReport needs { std.sys.Fs, std.sys.Clock } fails { EvidenceError } {
+    if (try ensure_card_id_writable(mut store, card_id)) is .Err(e) { fail EvidenceError.Store(e) }
     let card_opt = try {
         store.get_card(card_id)?
     } catch {

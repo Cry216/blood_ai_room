@@ -19,7 +19,7 @@ The demo records simulated usage (1,550 tokens / $0.0042) in this room only; no 
 
 ### Five-minute CSV repair: scripted replay, real evidence
 
-Requires the built room binary, Git 2.28+ and Python 3 (standard library only). On Windows use PowerShell 5.1 or 7+ and the `py -3` launcher or `python` on PATH.
+Requires the built room binary, current Git and Python 3 (standard library only). On Windows use PowerShell 5.1 or 7+ and the `py -3` launcher or `python` on PATH.
 No API keys, model installation, running server, or network beyond loopback.
 From the extracted release archive root or the source checkout containing the built binary:
 

@@ -1,5 +1,29 @@
 namespace ai_room
 
+// Shared by new records, worktree paths and Git refs.
+priv const CARD_ID_HELP: str = "Use 1–64 ASCII letters, digits, dots, underscores or hyphens, e.g. invoice-april. No leading dot/hyphen, trailing dot/.lock, double dots or Windows device names."
+priv const LEGACY_CARD_HELP: str = "This older card ID is read-only. Its history is preserved. Create a new card with a distinct portable ID to continue."
+priv fn portable_card_id(card_id: str) -> bool {
+    if card_id.is_empty() || card_id.len() > 64 || card_id.byte(0) == '-' || card_id.byte(0) == '.'
+        || card_id.ends_with(".") || std.text.ascii_lower_str(card_id).ends_with(".lock") {
+        return false
+    }
+    for i in 0..card_id.len() {
+        let b = card_id.byte(i)
+        if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-') {
+            return false
+        }
+        if b == '.' && i > 0 && card_id.byte(i - 1) == '.' { return false }
+    }
+    let stem = std.text.ascii_lower_str(card_id).split(".")[0]
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return false }
+    if stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt"))
+        && stem.byte(3) >= '1' && stem.byte(3) <= '9' { return false }
+    true
+}
+
+
 @derive(Copy, Eq, Hash, Show)
 pub enum SolveMode { Normal, ExactSolo, Blind, Debate }
 

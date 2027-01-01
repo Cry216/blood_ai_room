@@ -75,6 +75,14 @@ Edge cases: bounds" }
         let contents = std.sys.Fs.read_text(app) catch { _ => fail AgentRunnerError.InvalidWorktree }
         reply = if prompt.contains("rework-case") && !contents.contains("corrected") {
             r#"{"accept":false,"edge_cases_checked":true,"feedback":"fix-edge"}"#
+        } else if prompt.contains("explicit-reject-budget") {
+            r#"{"accept":false,"edge_cases_checked":true,"feedback":"fix-edge"}"#
+        } else if prompt.contains("format-resume-case") {
+            let marker = std.path.join(std.path.join(path, ".."), "format-review-once")
+            if !std.sys.Fs.exists(marker)? {
+                std.sys.write_text(marker, "attempted")?
+                "Maybe ACCEPT. Maybe REWORK."
+            } else { "```json\n{\"accept\":true,\"edge_cases_checked\":true,\"feedback\":\"ok\"}\n```" }
         } else if prompt.contains("ambiguous-case") { "Maybe ACCEPT. Maybe REWORK." }
         else { "VERDICT: ACCEPT\nEDGE_CASES_CHECKED: true" }
     }
@@ -219,9 +227,12 @@ test "auto-solve blocks review tampering, ambiguous acceptance, unsupported mode
             assert agent_json_u64(scope, "reworks_used") == .Some(1)
             assert agent_json_str(scope, "card_status") == "accepted"
             auto_test_create("ambiguous-case", "normal")?
-            let ambiguous = auto_test_ok("solve_auto_run", r#"{"card_id":"ambiguous-case","max_reworks":0}"#)?
-            assert agent_json_str(ambiguous, "stage") == "escalated"
-            assert agent_json_str(ambiguous, "card_status") == "rework_requested"
+            let ambiguous = auto_test_rpc("solve_auto_run", r#"{"card_id":"ambiguous-case","max_reworks":2}"#)?
+            assert mcp_test_is_tool_error(ambiguous)
+            let detail = std.json.Value.parse(mcp_test_first_text(ambiguous))?
+            assert agent_json_str(detail, "error") == "ReviewFormatInvalid"
+            assert agent_json_str(detail, "role") == "reviewer"
+            assert agent_json_str(detail, "next_action").contains("resume at review")
             auto_test_create("tamper-case", "normal")?
             let bad = auto_test_rpc("solve_auto_run", r#"{"card_id":"tamper-case"}"#)?
             assert mcp_test_is_tool_error(bad) && mcp_test_first_text(bad).contains("DirtyWorktree")
@@ -237,6 +248,11 @@ test "auto-solve blocks review tampering, ambiguous acceptance, unsupported mode
         let store = RoomStore.open(db)?
         defer RoomStore.close(move store)
         assert store.get_card_budget_ledger("scope-case")?.calls_used == 3
+        assert store.get_card_budget_ledger("ambiguous-case")?.calls_used == 2
+        assert store.get_card("ambiguous-case")? is .Some(saved) && saved.status == "submitted"
+        let .Some(receipt) = get_latest_card_test_run(mut store, "ambiguous-case")? else { assert false; return }
+        let .Some(revision) = store.get_latest_revision("ambiguous-case")? else { assert false; return }
+        assert receipt.passed && receipt.commit_oid == revision.commit_oid
         assert store.get_card_budget_ledger("tamper-case")?.input_tokens_used == 24
         assert store.get_card("tamper-case")? is .Some(tampered) && tampered.status != "accepted"
     }
@@ -301,13 +317,13 @@ test "auto-solve respects lifetime reworks after five manual rejections" {
         let state = open_mcp_http_state(db, repo, default_mcp_budget_policy(), std.path.join(tmp.path(), "trees"),
             ["git", "diff", "--check", "HEAD^", "HEAD"], auto_test_runtime())?
         provide { AutoTestExec, McpHttpApp(move state, McpHttpConfig {}), http.Call.Loopback } {
-            auto_test_create("ambiguous-case-budget", "normal")?
+            auto_test_create("explicit-reject-budget", "normal")?
             for i in 0..5 {
-                let _ = auto_test_ok("solve_submit", "{\"card_id\":\"ambiguous-case-budget\",\"author\":\"claude\",\"summary\":\"Revision $i\"}")?
-                let rejected = auto_test_ok("solve_review", r#"{"card_id":"ambiguous-case-budget","reviewer":"codex","accept":false}"#)?
+                let _ = auto_test_ok("solve_submit", "{\"card_id\":\"explicit-reject-budget\",\"author\":\"claude\",\"summary\":\"Revision $i\"}")?
+                let rejected = auto_test_ok("solve_review", r#"{"card_id":"explicit-reject-budget","reviewer":"codex","accept":false}"#)?
                 assert agent_json_str(rejected, "status") == "rework_requested"
             }
-            let result = auto_test_ok("solve_auto_run", r#"{"card_id":"ambiguous-case-budget","max_reworks":5}"#)?
+            let result = auto_test_ok("solve_auto_run", r#"{"card_id":"explicit-reject-budget","max_reworks":5}"#)?
             assert agent_json_str(result, "stage") == "escalated"
             assert agent_json_str(result, "card_status") == "disputed"
             assert agent_json_u64(result, "reworks_used") == .Some(0)
@@ -315,7 +331,7 @@ test "auto-solve respects lifetime reworks after five manual rejections" {
         }
         let store = RoomStore.open(db)?
         defer RoomStore.close(move store)
-        assert store.get_card_budget_ledger("ambiguous-case-budget")?.calls_used == 7
+        assert store.get_card_budget_ledger("explicit-reject-budget")?.calls_used == 7
     }
 }
 
@@ -357,6 +373,53 @@ test "failed reviewer retries the submitted revision without another worker call
         defer RoomStore.close(move store)
         assert store.get_card_budget_ledger("retry-review-command")?.calls_used == 3
         assert store.get_card("retry-review-command")? is .Some(c) && c.status == "accepted"
+        assert inspect_worktree_status(repo, .None)?.head_commit_oid == base
+    }
+}
+
+test "malformed reviewer preserves the submission across restart and retests without another worker" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("auto_format_resume_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, base) = init_real_git_test_repo(tmp.path(), "repo")?
+        let db = std.path.join(tmp.path(), "room.db")
+        let wt = std.path.join(tmp.path(), "trees")
+        let argv: Vec<str> = ["git", "diff", "--check", "HEAD^", "HEAD"]
+        let state = open_mcp_http_state(db, repo, default_mcp_budget_policy(), wt, argv, auto_test_runtime())?
+        provide { AutoTestExec, McpHttpApp(move state, McpHttpConfig {}), http.Call.Loopback } {
+            auto_test_create("format-resume-case", "normal")?
+            let result = auto_test_rpc("solve_auto_run", r#"{"card_id":"format-resume-case"}"#)?
+            assert mcp_test_is_tool_error(result) && mcp_test_first_text(result).contains("ReviewFormatInvalid")
+            let status = auto_test_ok("room_status", "{}")?
+            assert status.get_view("active_leases") is .Some(leases) && leases.len() == 0
+        }
+        let path = std.path.join(wt, "format-resume-case")
+        let saved = inspect_worktree_status(path, .None)?.head_commit_oid
+        assert saved != base
+        {
+            let store = RoomStore.open(db)?
+            defer RoomStore.close(move store)
+            assert store.get_card("format-resume-case")? is .Some(c) && c.status == "submitted"
+            assert store.get_card_budget_ledger("format-resume-case")?.calls_used == 2
+            let .Some(revision) = store.get_latest_revision("format-resume-case")? else { assert false; return }
+            assert revision.commit_oid == saved && revision.author_agent == "claude" && !revision.is_stale
+        }
+        let runtime = auto_test_runtime()
+        runtime.auto_worker_missing = true
+        let state = open_mcp_http_state(db, repo, default_mcp_budget_policy(), wt, argv, runtime)?
+        provide { AutoTestExec, McpHttpApp(move state, McpHttpConfig {}), http.Call.Loopback } {
+            let out = auto_test_ok("solve_auto_run", r#"{"card_id":"format-resume-case"}"#)?
+            assert agent_json_str(out, "card_status") == "accepted"
+            assert agent_json_str(out, "head_commit_oid") == saved
+            assert agent_json_u64(out, "usage_reported_runs") == .Some(1)
+            assert agent_json_u64(out, "reworks_used") == .Some(0)
+        }
+        let store = RoomStore.open(db)?
+        defer RoomStore.close(move store)
+        assert store.get_card_budget_ledger("format-resume-case")?.calls_used == 3
+        let .Some(receipt) = get_latest_card_test_run(mut store, "format-resume-case")? else { assert false; return }
+        assert receipt.passed && receipt.commit_oid == saved && receipt.test_cmd_hash.len() == 64
+        assert inspect_worktree_status(path, .None)?.head_commit_oid == saved
         assert inspect_worktree_status(repo, .None)?.head_commit_oid == base
     }
 }

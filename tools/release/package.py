@@ -272,6 +272,22 @@ def native(root, target, version):
     print('native: packaged start, /health, Web UI, 4/4 CSV worktree/review/receipt; original untouched')
 
 
+def native_regressions(target, report_dir):
+    """Offline regressions to run against the binary just extracted on a native host."""
+    require(target in TARGETS, 'unknown native target: ' + target)
+    gates = [
+        ('native_merge_preview.py', ['--timeout-case']),
+        ('native_card_identity.py', []),
+        ('native_test_dirty_diagnostics.py', []),
+    ]
+    # The PTY script uses fcntl/termios, and the simulated vendor CLI is a
+    # POSIX shebang executable. Neither is a Win32 executable/console test.
+    if not target.startswith('windows-'):
+        gates += [('first_run_tui.py', []),
+                  ('native_reviewer_contract.py', ['--report', str(report_dir/'review-contract.json')])]
+    return gates
+
+
 def verify(args):
     dirname = name(args.label, args.target)
     require(args.archive.name == dirname + suffix(args.target), 'archive filename does not match label/target')
@@ -293,7 +309,14 @@ def verify(args):
             # Refuse writes to another checkout's room on every native target.
             subprocess.run([sys.executable, str(args.source.resolve() / 'tests/native_room_ownership.py'),
                             str(root / exe_name(args.target))], check=True, timeout=120)
+            tests = args.source.resolve() / 'tests'
+            executable = str(root / exe_name(args.target))
+            for script, options in native_regressions(args.target, root.parent):
+                subprocess.run([sys.executable, '-X', 'utf8', '-B', str(tests/script), executable, *options],
+                               env={**os.environ, 'PYTHONUTF8': '1'}, check=True, timeout=240)
             if args.target == 'windows-x86_64':
+                print('Not run on Win32: POSIX PTY and POSIX shebang simulated-reviewer fixtures. '
+                      'Portable integration, ID and dirty-test regressions were run.')
                 # Exercise the installed app through the common PS 5.1 and PS 7 shells;
                 # this test is in the source tree, not an end-user runtime dependency.
                 for ps in ('powershell.exe', 'pwsh.exe'):

@@ -519,14 +519,14 @@ test "1:/solve n (new card), x (cancel with confirm + lease release + hub sync),
             let ui_state = std.sync.Shared.with_mutex<McpHttpState, OrchestratorState>(state) { mut server =>
                 new_orchestrator(fx.repo_dir, "HUB LIVE 127.0.0.1:8300 auth=bearer", mut server.hub.store)?
             }
-            // Select src/budget.txt in screen state so `n` scopes the new card to src/budget.txt
+            // The old Evidence selection must not define the new card scope.
             for i in 0..ui_state.screen.files.len() {
                 if ui_state.screen.files[i].path == "src/budget.txt" {
                     select_screen_file(mut ui_state.screen, i)
                 }
             }
 
-            // 1. Press 'n' on Tab 1:/solve -> draw inline composer (audit clean) -> Enter creates card & syncs hub.cards
+            // 1. Enter the goal, then explicitly add scope before creating and syncing hub.cards.
             let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
                 handle_live_orchestrator_key(mut ui_state, terminal.Event.Key { code: 'n', mods: 0, kind: terminal.KEY_PRESS }, mut server.hub)
             }
@@ -538,6 +538,23 @@ test "1:/solve n (new card), x (cancel with confirm + lease release + hub sync),
             assert tui.audit_frame(comp_app.rt.view.decl, comp_app.rt.laid, comp_app.rt.grid).is_empty()
 
             ui_state.card_goal_input.set_text("Audit call budget via TUI")
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                handle_live_orchestrator_key(mut ui_state, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, mut server.hub)
+            }
+            assert ui_state.creating_card && ui_state.choosing_card_scope
+            assert ui_state.snapshot.cards.is_empty()
+            // Empty scope is a refusal, even with an Evidence selection.
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                handle_live_orchestrator_key(mut ui_state, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, mut server.hub)
+            }
+            assert ui_state.snapshot.cards.is_empty()
+            assert ui_state.toast.contains("explicit")
+            ui_state.card_scope_input.set_text("src/budget.txt")
+            let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
+                handle_live_orchestrator_key(mut ui_state, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, mut server.hub)
+            }
+            assert ui_state.card_scope_paths == ["src/budget.txt"]
+            assert ui_state.snapshot.cards.is_empty()
             let _ = std.sync.Shared.with_mutex<McpHttpState, tui.Action>(state) { mut server =>
                 handle_live_orchestrator_key(mut ui_state, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, mut server.hub)
             }
@@ -779,6 +796,15 @@ test "TUI focus dispatch: n composer creates card with Enter on non-empty room a
         assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
 
         ui_state.card_goal_input.set_text("Second card created via real Enter dispatch")
+        assert orch_live_press(mut app, mut ui_state, terminal.KEY_ENTER, 0, mut hub) == .Redraw
+        assert ui_state.creating_card && ui_state.choosing_card_scope
+        assert ui_state.snapshot.cards.len() == 1
+        ui_state.card_scope_input.set_text("src/budget.txt")
+        assert orch_live_press(mut app, mut ui_state, terminal.KEY_ENTER, 0, mut hub) == .Redraw
+        assert ui_state.snapshot.cards.len() == 1
+        ui_state.card_scope_input.set_text("planned/report.csv")
+        assert orch_live_press(mut app, mut ui_state, terminal.KEY_ENTER, 0, mut hub) == .Redraw
+        assert ui_state.card_scope_paths == ["src/budget.txt","planned/report.csv"]
         assert orch_live_press(mut app, mut ui_state, terminal.KEY_ENTER, 0, mut hub) == .Redraw
         assert !ui_state.creating_card
         assert ui_state.snapshot.cards.len() == 2
@@ -1283,7 +1309,7 @@ test "layout, frame, and focus audit across all 5 tabs (empty, populated, non-te
             assert tui.audit_focus(app.rt).is_empty()
             assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
             if tab == 0 && size.1 >= 24u16 {
-                assert app.contains("Press n to create a /solve card")
+                assert app.contains("Press n: goal and explicit file scope")
                 assert app.contains("ai_room --mcp-config")
                 assert app.contains("LOCAL")
             }
@@ -2573,5 +2599,62 @@ test "offline TUI preserves historical room IDs, does not guess competing histor
         assert state.toast.contains("multiple room histories")
         assert store.list_recent_messages(legacy, 10)?.len() == 2
         assert store.list_recent_messages(canonical, 10)?.len() == 1
+    }
+}
+
+test "TUI card scope accepts only explicit bounded paths, supports review, undo and escape" {
+    provide { std.sys.Host } {
+        let state = empty_orchestrator()
+        let n = terminal.Event.Key { code: 'n', mods: 0, kind: terminal.KEY_PRESS }
+        let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }
+        let _ = classify_orchestrator_key(mut state, n)
+        state.card_goal_input.set_text("Ordinary user task")
+        assert classify_orchestrator_key(mut state, enter) is .Done(_)
+        assert state.choosing_card_scope
+        assert classify_orchestrator_key(mut state, enter) is .Done(_)
+        assert state.toast.contains("explicit")
+        for bad in ["../escape", "/abs", "src/*", "C:/win", "src\\file"] {
+            state.card_scope_input.set_text(bad.clone())
+            assert classify_orchestrator_key(mut state, enter) is .Done(_)
+            assert state.card_scope_paths.is_empty()
+            assert state.toast.contains("Invalid scope")
+        }
+        for i in 0..MAX_SOLVE_SCOPE_FILES {
+            state.card_scope_input.set_text("src/file $i.txt")
+            assert classify_orchestrator_key(mut state, enter) is .Done(_)
+        }
+        assert state.card_scope_paths.len() == 32
+        state.card_scope_input.set_text("extra.txt")
+        assert classify_orchestrator_key(mut state, enter) is .Done(_)
+        assert state.card_scope_paths.len() == 32
+        assert state.toast.contains("Invalid scope")
+        state.card_scope_input.set_text("")
+        let up = terminal.Event.Key { code: terminal.KEY_UP, mods: 0, kind: terminal.KEY_PRESS }
+        let _ = classify_orchestrator_key(mut state, up)
+        assert state.card_scope_cursor == 30
+        let undo = terminal.Event.Key { code: terminal.KEY_BACKSPACE, mods: 0, kind: terminal.KEY_PRESS }
+        let _ = classify_orchestrator_key(mut state, undo)
+        assert state.card_scope_paths.len() == 31
+        assert state.card_scope_cursor == 30
+        state.card_scope_input.set_text("src/file 0.txt")
+        let _ = classify_orchestrator_key(mut state, enter)
+        assert state.card_scope_paths.len() == 31
+        assert state.toast.contains("Invalid scope")
+        state.card_scope_input.set_text("")
+        let action = classify_orchestrator_key(mut state, enter)
+        assert action is .Dispatch(.CreateCardSubmit)
+        for size in [(80u16, 24u16), (100u16, 24u16), (120u16, 30u16)] {
+            let app = tui.TestApp.new<OrchestratorMsg>(size.0, size.1)
+            let _ = app.draw { mut v => draw_orchestrator(state, mut v) }
+            assert app.contains("Scope 31/32")
+            assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+            assert tui.audit_focus(app.rt).is_empty()
+            assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+        }
+        let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS }
+        let _ = classify_orchestrator_key(mut state, esc)
+        assert !state.creating_card && !state.choosing_card_scope
+        assert state.card_scope_paths.is_empty()
+        assert state.card_goal_input.text().is_empty()
     }
 }

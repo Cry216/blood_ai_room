@@ -77,36 +77,64 @@ priv struct AutoReviewJson {
     edge_cases_checked: bool
     feedback: str
 }
+@derive(Copy, Eq, Show)
+priv enum AutoReviewOutcome { Accept, Rework, InvalidFormat }
+
 priv struct AutoReviewVerdict {
-    accept: bool = false
+    outcome: AutoReviewOutcome = .InvalidFormat
     edge_cases_checked: bool = false
     feedback: str = ""
 }
-priv fn parse_auto_review_verdict(reply_text: str) -> AutoReviewVerdict {
-    let text = reply_text.trim()
+
+// A positive verdict without the required edge-case check is incomplete,
+// not a reviewer request to modify otherwise submitted code.
+priv fn classify_auto_review(accept: bool, checked: bool, feedback: str) -> AutoReviewVerdict {
+    let outcome: AutoReviewOutcome = if accept {
+        if checked { .Accept } else { .InvalidFormat }
+    } else { .Rework }
+    AutoReviewVerdict { outcome, edge_cases_checked: checked, feedback: agent_clean_text(feedback, 4096) }
+}
+
+priv fn parse_auto_review_json(text: str) -> AutoReviewVerdict {
     let rejected = AutoReviewVerdict { feedback: "Missing or ambiguous review verdict" }
-    if text.is_empty() || text.len() > 32768 { return rejected }
-    if text.starts_with("{") {
-        let value = (try std.json.Value.parse(text)).ok() ?? return rejected
-        if !(value is .Object { keys, .. } && keys.len() == 3) { return rejected }
-        let obj_keys = match value { .Object { keys, .. } => keys, _ => return rejected }
-        let seen_accept: u64 = 0
-        let seen_edges: u64 = 0
-        let seen_feedback: u64 = 0
-        for i in 0..obj_keys.len() {
-            let key = obj_keys[i]
-            if key == "accept" { seen_accept += 1 }
-            else if key == "edge_cases_checked" { seen_edges += 1 }
-            else if key == "feedback" { seen_feedback += 1 }
-            else { return rejected }
-        }
-        if seen_accept != 1 || seen_edges != 1 || seen_feedback != 1 { return rejected }
-        let parsed = (try std.json.decode<AutoReviewJson>(text)).ok() ?? return rejected
-        return AutoReviewVerdict {
-            accept: parsed.accept && parsed.edge_cases_checked,
-            edge_cases_checked: parsed.edge_cases_checked, feedback: agent_clean_text(parsed.feedback, 4096),
-        }
+    if !text.starts_with("{") { return rejected }
+    let value = (try std.json.Value.parse(text)).ok() ?? return rejected
+    if !(value is .Object { keys, .. } && keys.len() == 3) { return rejected }
+    let obj_keys = match value { .Object { keys, .. } => keys, _ => return rejected }
+    let seen_accept: u64 = 0
+    let seen_edges: u64 = 0
+    let seen_feedback: u64 = 0
+    for i in 0..obj_keys.len() {
+        let key = obj_keys[i]
+        if key == "accept" { seen_accept += 1 }
+        else if key == "edge_cases_checked" { seen_edges += 1 }
+        else if key == "feedback" { seen_feedback += 1 }
+        else { return rejected }
     }
+    if seen_accept != 1 || seen_edges != 1 || seen_feedback != 1 { return rejected }
+    let parsed = (try std.json.decode<AutoReviewJson>(text)).ok() ?? return rejected
+    classify_auto_review(parsed.accept, parsed.edge_cases_checked, parsed.feedback)
+}
+
+priv fn parse_auto_review_verdict(reply_text: str) -> AutoReviewVerdict {
+    let rejected = AutoReviewVerdict { feedback: "Missing or ambiguous review verdict" }
+    if reply_text.len() > 32768 { return rejected }
+    let text = reply_text.trim()
+    if text.is_empty() { return rejected }
+    // Accept one complete outer Markdown block only. The enclosed document
+    // must still be an entire strict JSON object (not arbitrary prose, a
+    // legacy verdict inside a fence, nested fences, or multiple documents).
+    let opening: u64 = if text.starts_with("```json\r\n") { 9 }
+        else if text.starts_with("```json\n") { 8 }
+        else if text.starts_with("```\r\n") { 5 }
+        else if text.starts_with("```\n") { 4 }
+        else { 0 }
+    if opening != 0 {
+        if !text.ends_with("\n```") || text.len() <= opening + 4 { return rejected }
+        let body = text[opening..text.len() - 4].trim()
+        return parse_auto_review_json(body)
+    }
+    if text.starts_with("{") { return parse_auto_review_json(text) }
     let verdict: Option<bool> = .None
     let edges: Option<bool> = .None
     for line in text.lines() {
@@ -123,7 +151,7 @@ priv fn parse_auto_review_verdict(reply_text: str) -> AutoReviewVerdict {
     }
     let accepted = verdict ?? return rejected
     let checked = edges ?? return rejected
-    AutoReviewVerdict { accept: accepted && checked, edge_cases_checked: checked, feedback: agent_clean_text(text, 4096) }
+    classify_auto_review(accepted, checked, text)
 }
 
 priv fn validate_agent_preset(preset: AgentPreset) fails { AgentRunnerError } {
@@ -207,6 +235,9 @@ priv struct ParsedAgentUsage {
     cost_reported: bool = false
     usage_reported: bool = false
     incomplete_reply: bool = false
+    // Raw C0 outside JSON escapes must not become valid review syntax when
+    // the human-readable capture replaces a control byte with '?'.
+    reply_non_json_control: bool = false
 }
 
 priv fn agent_clean_text(raw: str, limit: u64) -> str {
@@ -283,6 +314,12 @@ priv fn agent_collect_reply(mut parsed: ParsedAgentUsage, text: str, append: boo
     }
     let room = 32_768 - parsed.reply_text.len()
     if text.len() > room { parsed.incomplete_reply = true }
+    else {
+        for i in 0..text.len() {
+            let b = text.byte(i)
+            if b < 32 && b != 9 && b != 10 && b != 13 { parsed.reply_non_json_control = true; break }
+        }
+    }
     parsed.reply_text.push(agent_clean_text(text, room))
 }
 
@@ -357,6 +394,14 @@ priv fn agent_apply_json(mut parsed: ParsedAgentUsage, vendor: AgentVendor, valu
 }
 priv fn parse_agent_output(vendor: AgentVendor, stdout_raw: str) -> ParsedAgentUsage {
     let parsed = ParsedAgentUsage {}
+    // Some adapters return the bare review rather than a provider envelope.
+    // Only a complete, unambiguous standalone verdict may bypass JSONL parsing.
+    // In particular a JSON line inside a single Markdown fence is not telemetry.
+    if parse_auto_review_verdict(stdout_raw).outcome != .InvalidFormat {
+        agent_collect_reply(mut parsed, stdout_raw, false)
+        parsed.reply_text = if parsed.incomplete_reply { "" } else { parsed.reply_text.trim().clone() }
+        return parsed
+    }
     if (try std.json.Value.parse(stdout_raw)) is .Ok(value) {
         agent_apply_json(mut parsed, vendor, value)
         if !parsed.reply_text.is_empty() || parsed.usage_reported {
@@ -468,18 +513,23 @@ priv fn run_agent_in_worktree(req: AgentRunRequest) -> AgentRunResult
     let exit_code: i32 = if out.timed_out { -1 } else { match out.status {
         .Code { code } => code.to_i32(), .Signal { .. } | .Unknown => -1,
     } }
-    let raw = std.text.from_utf8_lossy(out.stdout.view_of())
+    let (raw, malformed_utf8) = match try std.text.from_utf8_slice(out.stdout.view_of()) {
+        .Ok(text) => (text, false)
+        .Err(_) => (std.text.from_utf8_lossy(out.stdout.view_of()), true)
+    }
     let stderr = agent_collapse_text(std.text.from_utf8_lossy(out.stderr.view_of()), 4096)
-    agent_finish_capture(req.preset, raw, stderr, exit_code, (std.sys.Clock.now() - start) / 1_000_000, out.timed_out, out.truncated)
+    let review = req.role == .Review
+    agent_finish_capture(req.preset, raw, stderr, exit_code, (std.sys.Clock.now() - start) / 1_000_000,
+        out.timed_out, out.truncated || (review && malformed_utf8), review)
 }
 
 priv fn agent_finish_capture(preset: AgentPreset, raw: str, stderr: str, exit_code: i32, duration_ms: u64,
-    timed_out: bool, truncated: bool) -> AgentRunResult {
+    timed_out: bool, truncated: bool, strict_review: bool) -> AgentRunResult {
     let usage = parse_agent_output(preset.vendor, raw)
     AgentRunResult {
         vendor: preset.vendor, model: if usage.model.is_empty() { preset.model.clone() } else { usage.model },
         exit_code, passed: !timed_out && exit_code == 0, duration_ms,
-        reply_text: if truncated || timed_out { "" } else { usage.reply_text }, input_tokens: usage.input_tokens, output_tokens: usage.output_tokens,
+        reply_text: if truncated || timed_out || (strict_review && usage.reply_non_json_control) { "" } else { usage.reply_text }, input_tokens: usage.input_tokens, output_tokens: usage.output_tokens,
         cost_micro_usd: usage.cost_micro_usd, tokens_reported: usage.tokens_reported, cost_reported: usage.cost_reported,
         usage_reported: usage.usage_reported,
         stderr_tail: stderr.clone(),

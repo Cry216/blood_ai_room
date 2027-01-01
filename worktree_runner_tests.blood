@@ -1,5 +1,13 @@
 namespace ai_room
 
+priv fn fixture_publish_card(repo: str, card: WorktreeHandle, target: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorktreeError } {
+    let oid = inspect_worktree_status(card.path, .None)?.head_commit_oid
+    let sites = MergeCheckouts { target_path: repo.clone(), card_path: card.path.clone(), card_branch: card.branch.clone(), target_branch: target.clone() }
+    let p = preview_merge(sites, oid, ["git", "--version"], 10_000_000_000, .None)?
+    publish_merge(sites, p, .None)?
+}
+
 test "worktree card and test argv reject injection inputs" {
     let bad: [str; 10] = ["", "-flag", "../escape", "a/b", "a;rm", ".hidden", "a..b", "a\u{0}b", "card.", "card.lock"]
     for id in bad { assert try { validate_worktree_card_id(id)? } is .Err(.InvalidCardId) }
@@ -88,27 +96,27 @@ test "real git worktree stays isolated and refuses dirty main merge" {
         assert try { run_card_test_cmd(handle.path, ["git", "--version"], base, 300_000_000_000, .None)? } is .Err(.InvalidRevision)
         let passed = run_card_test_cmd(handle.path, ["git", "--version"], status.head_commit_oid, 300_000_000_000, .None)?
         assert passed.passed && passed.exit_code == 0 && !passed.output_hash.is_empty()
-        assert try { run_card_test_cmd(handle.path, ["git", "update-index", "--assume-unchanged", "tracked.txt"], status.head_commit_oid, 300_000_000_000, .None)? } is .Err(.DirtyWorktree)
+        assert try { run_card_test_cmd(handle.path, ["git", "update-index", "--assume-unchanged", "tracked.txt"], status.head_commit_oid, 300_000_000_000, .None)? } is .Err(.TestTreeChanged { .. })
         let _ = worktree_git(["-C", handle.path.clone(), "update-index", "--no-assume-unchanged", "tracked.txt"], .None)?
         let failed = run_card_test_cmd(handle.path, ["git", "rev-parse", "--verify", "nonexistent-ref-xyz"], status.head_commit_oid, 300_000_000_000, .None)?
         assert !failed.passed && failed.exit_code != 0
-        assert try { run_card_test_cmd(handle.path, ["git", "mv", "tracked.txt", "moved.txt"], status.head_commit_oid, 300_000_000_000, .None)? } is .Err(.DirtyWorktree)
+        assert try { run_card_test_cmd(handle.path, ["git", "mv", "tracked.txt", "moved.txt"], status.head_commit_oid, 300_000_000_000, .None)? } is .Err(.TestTreeChanged { .. })
         assert inspect_worktree_status(handle.path, .None)?.dirty_count > 0
         let _restore = worktree_git(["-C", handle.path.clone(), "mv", "moved.txt", "tracked.txt"], .None)?
         assert inspect_worktree_status(handle.path, .None)?.dirty_count == 0
         assert try { run_card_test_cmd(handle.path, ["git", "--version"], status.head_commit_oid, 1, .None)? } is .Err(.InvalidTestArgv)
         std.sys.write_text(main_file, "dirty main\n")?
-        assert try { merge_card_worktree(repo, handle.branch, "main", .None)? } is .Err(.DirtyMainRepo)
+        assert try { fixture_publish_card(repo, handle, "main")? } is .Err(.DirtyMainRepo)
         std.sys.write_text(main_file, "initial\n")?
         let _ref = worktree_git(["-C", repo.clone(), "branch", "MERGE_HEAD", "HEAD"], .None)?
-        let merged = merge_card_worktree(repo, handle.branch, "main", .None)?
+        let merged = fixture_publish_card(repo, handle, "main")?
         assert merged == status.head_commit_oid || merged.len() == 40
         let _other = worktree_git(["-C", repo.clone(), "checkout", "-b", "other"], .None)?
         let _empty = worktree_git(["-C", repo.clone(), "commit", "--allow-empty", "-m", "other"], .None)?
         let _main = worktree_git(["-C", repo.clone(), "checkout", "main"], .None)?
         let _pending = worktree_git(["-C", repo.clone(), "merge", "--no-ff", "--no-commit", "other"], .None)?
         assert worktree_git(["-C", repo.clone(), "status", "--porcelain"], .None)?.is_empty()
-        assert try { merge_card_worktree(repo, handle.branch, "main", .None)? } is .Err(.DirtyMainRepo)
+        assert try { fixture_publish_card(repo, handle, "main")? } is .Err(.DirtyMainRepo)
         let _still_pending = worktree_git(["-C", repo.clone(), "rev-parse", "--verify", "MERGE_HEAD"], .None)?
         let _abort = worktree_git(["-C", repo.clone(), "merge", "--abort"], .None)?
         assert try { remove_card_worktree(repo, repo, handle.branch, true, .None)? } is .Err(.InvalidBranch)
@@ -156,7 +164,7 @@ test "merge_card_worktree refuses detached HEAD and remove_card_worktree recover
 
         // Detached HEAD on main repo MUST refuse merge with InvalidBranch without mutating main
         let _det = worktree_git(["-C", repo.clone(), "checkout", "--detach", "HEAD"], .None)?
-        assert try { merge_card_worktree(repo, handle.branch, "main", .None)? } is .Err(.InvalidBranch)
+        assert try { fixture_publish_card(repo, handle, "main")? } is .Err(.InvalidBranch)
         let _reatt = worktree_git(["-C", repo.clone(), "checkout", "main"], .None)?
 
         // Delete worktree directory externally on disk -> remove_card_worktree prunes metadata & deletes branch cleanly!
@@ -204,5 +212,48 @@ test "strict accept and merge require the exact commit and a nonempty matching f
     for receipt in bad {
         assert (try wt_policy_check_accept(.Open, true, "sha", .Some("sha"), receipt, full)) is .Err(.MissingPassingTest)
         assert (try wt_policy_check_merge(.Accepted, .Active, 0, true, "sha", .Some("sha"), receipt, full)) is .Err(.MissingPassingTest)
+    }
+}
+
+test "dirty diagnostics preserve porcelain path type and bound escaped bytes" {
+    assert worktree_status_path_sample("? __pycache__/calc.cpython-311.pyc") == "untracked: __pycache__/calc.cpython-311.pyc"
+    assert worktree_status_path_sample("1 .M N... 100644 100644 100644 a b with space.txt") == "tracked: with space.txt"
+    assert worktree_status_path_sample("2 R. N... 100644 100644 100644 a b R100 renamed.txt\toriginal.txt") == "tracked: renamed.txt"
+    assert worktree_status_path_sample("u UU N... 100644 100644 100644 100644 a b c conflict.txt") == "tracked: conflict.txt"
+    assert worktree_status_path_sample("# branch.head main") == ""
+    assert worktree_status_path_sample("1 incomplete") == ""
+    let raw = std.bytes.of_str("line\n\u{1b}[\u{80}")
+    let safe = worktree_safe_dirty_path(raw.view_of(), true)
+    assert safe.contains("\\x0A") && safe.contains("\\x1B") && !safe.contains("\n")
+    let big = std.bytes.Bytes.new()
+    for _ in 0..1000 { big.push_byte(255u8) }
+    let bounded = worktree_safe_dirty_path(big.view_of(), true)
+    assert bounded.len() == 96 * 4 + 3 && bounded.ends_with("...")
+}
+
+test "even a passing detached integration preview cannot apply diverged branches" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("reviewed_merge_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, base) = init_real_git_test_repo(tmp.path(), "repo")?
+        let wt = create_card_worktree(WorktreeCreateRequest { repo_path: repo.clone(),
+            worktree_root: std.path.join(tmp.path(), "cards"), card_id: "receipt", base_rev: base.clone() })?
+        std.sys.write_text(std.path.join(wt.path, "app.txt"), "accepted change\n")?
+        let _card = worktree_git(["-C", wt.path.clone(), "-c", "user.name=Fixture", "-c", "user.email=f@invalid", "commit", "-qam", "card"], .None)?
+        let card = inspect_worktree_status(wt.path, .None)?.head_commit_oid
+        std.sys.write_text(std.path.join(repo, "mode.txt"), "independent edit\n")?
+        let _add = worktree_git(["-C", repo.clone(), "add", "mode.txt"], .None)?
+        let _main = worktree_git(["-C", repo.clone(), "-c", "user.name=Fixture", "-c", "user.email=f@invalid", "commit", "-qm", "target"], .None)?
+        let target = inspect_worktree_status(repo, .None)?.head_commit_oid
+        let sites = MergeCheckouts { target_path: repo.clone(), card_path: wt.path.clone(), card_branch: wt.branch.clone(), target_branch: "main" }
+        let p = preview_merge(sites, card, ["git", "--version"], 10_000_000_000, .None)?
+        assert p.card_oid == card && p.target_oid == target && p.result_oid != card
+        assert p.test_cmd_hash == compute_test_cmd_hash(["git", "--version"]) && p.output_hash.len() == 64
+        assert p.tree_oid == worktree_git(["-C", repo.clone(), "rev-parse", "${p.result_oid}^{tree}"], .None)?
+        let blocked = try publish_merge(sites, p, .None)
+        assert blocked is .Err(.MergeBlocked { code, .. }) && code == "TargetDiverged"
+        let after = inspect_worktree_status(repo, .None)?
+        assert after.head_commit_oid == target && after.dirty_count == 0
+        assert inspect_worktree_status(wt.path, .None)?.head_commit_oid == card
     }
 }

@@ -7,10 +7,12 @@ priv enum WorktreeError {
     InvalidBranch
     TargetBranchUnavailable
     TargetBranchMismatch { expected: str, actual: str }
+    MergeBlocked { code: str, detail: str }
     InvalidTestArgv
     AlreadyExists
     DirtyMainRepo
     DirtyWorktree
+    TestTreeChanged { detail: str }
     InvalidTransition
     Io { detail: str }
     CommandFailed { detail: str }
@@ -29,6 +31,8 @@ priv struct WorktreeStatus {
     branch: str
     head_commit_oid: str
     dirty_count: u64
+    dirty_paths: Vec<str>
+    hidden_index: bool
 }
 
 @derive(Eq, Show)
@@ -45,18 +49,7 @@ priv struct TestRunResult {
 }
 
 priv fn validate_worktree_card_id(card_id: str) -> str fails { WorktreeError } {
-    if card_id.is_empty() || card_id.len() > 64 || card_id.byte(0) == '-' || card_id.byte(0) == '.'
-        || card_id.ends_with(".") || card_id.ends_with(".lock") {
-        fail WorktreeError.InvalidCardId
-    }
-    for i in 0..card_id.len() {
-        let b = card_id.byte(i)
-        if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
-            || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-') {
-            fail WorktreeError.InvalidCardId
-        }
-        if b == '.' && i > 0 && card_id.byte(i - 1) == '.' { fail WorktreeError.InvalidCardId }
-    }
+    if !portable_card_id(card_id) { fail WorktreeError.InvalidCardId }
     card_id.clone()
 }
 
@@ -187,11 +180,89 @@ priv fn create_card_worktree(request: WorktreeCreateRequest)
     WorktreeHandle { card_id: id, branch, path, base_commit_oid: base }
 }
 
+// Samples are diagnostics only: never use them to relax a gate or mutate files.
+// Git's porcelain format supplies repository-relative paths even for renames.
+// Keep Git quoting for porcelain names; escape raw bytes from ls-files.
+// No argv, file contents, absolute checkout path or branch names.
+priv fn worktree_safe_dirty_path(raw: [u8], raw_index: bool = false) -> str {
+    let out = std.bytes.Bytes.new()
+    let limit = if raw.len > 96 { 96 } else { raw.len }
+    let hex = "0123456789ABCDEF"
+    for i in 0..limit {
+        let b = raw[i]
+        if b < 32 || b >= 127 {
+            out.push_str("\\x")
+            out.push_byte(hex.byte((b / 16).to_u64()))
+            out.push_byte(hex.byte((b % 16).to_u64()))
+        } else if raw_index && (b == '\\' || b == '"') {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    if raw.len > limit { out.push_str("...") }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn worktree_status_path_sample(line: str) -> str {
+    // Porcelain v2 fixed metadata followed by path; type 2 has a
+    // tab-delimited original name after destination. Report destination
+    // only. core.quotePath=true keeps non-ASCII and control bytes quoted.
+    let kind = if line.starts_with("? ") { "untracked" }
+        else if line.starts_with("1 ") || line.starts_with("2 ") || line.starts_with("u ") { "tracked" }
+        else { return "" }
+    let fields: u64 = if line.starts_with("? ") { 1 }
+        else if line.starts_with("1 ") { 8 }
+        else if line.starts_with("2 ") { 9 }
+        else { 10 }
+    let spaces: u64 = 0
+    for i in 0..line.len() {
+        if line.byte(i) != ' ' { continue }
+        spaces += 1
+        if spaces != fields { continue }
+        let end = line.len()
+        if line.starts_with("2 ") {
+            for j in (i + 1)..line.len() {
+                if line.byte(j) == '\t' { end = j; break }
+            }
+        }
+        if end <= i + 1 { return "" }
+        let raw: [u8] = line[(i + 1)..end]
+        return "$kind: ${worktree_safe_dirty_path(raw)}"
+    }
+    ""
+}
+
+priv fn worktree_dirty_detail(st: WorktreeStatus, phase: str) -> str {
+    let detail = "$phase, the worktree is dirty or cannot be verified (${st.dirty_count} Git status/index entries)."
+    if !st.dirty_paths.is_empty() {
+        detail = "$detail Relative path sample: "
+        for i in 0..st.dirty_paths.len() {
+            if i > 0 { detail = "$detail; " }
+            detail = "$detail${st.dirty_paths[i]}"
+        }
+        if st.dirty_count > st.dirty_paths.len() { detail = "$detail; more entries not shown" }
+        detail = "$detail."
+    }
+    if st.hidden_index {
+        detail = "$detail The Git index has skip-worktree or assume-unchanged flags; inspect those before retrying."
+    }
+    let python_cache = false
+    for item in st.dirty_paths {
+        if item.contains("__pycache__") || item.contains(".pyc") { python_cache = true }
+    }
+    if python_cache {
+        detail = "$detail Python bytecode files may be the cause; use python -B (e.g. python3 -B -m unittest) or PYTHONDONTWRITEBYTECODE=1."
+    }
+    "$detail Preserve your files, inspect git status, resolve tracked/untracked changes deliberately, and retry on a clean worktree. Configure generated test outputs deliberately. No new test receipt was recorded."
+}
+
 priv fn inspect_worktree_status(worktree_path: str, env: Option<Vec<str>>) -> WorktreeStatus
     needs { std.sys.Process } fails { WorktreeError } {
     // Read branch, commit and status from one Git snapshot. Force untracked
     // checks even if the repository has hidden them in its local config.
-    let st = worktree_run_raw("git", ["-C", worktree_path.clone(), "-c", "core.fsmonitor=false", "status",
+    let st = worktree_run_raw("git", ["-C", worktree_path.clone(), "-c", "core.fsmonitor=false", "-c", "core.quotePath=true", "status",
         "--porcelain=v2", "--branch", "--no-ahead-behind", "--untracked-files=all", "--ignore-submodules=none"], "", env)?
     if !(st.status is .Code { code: 0 }) {
         fail WorktreeError.CommandFailed { detail: std.text.from_utf8_lossy(st.stderr.view_of()) }
@@ -199,10 +270,18 @@ priv fn inspect_worktree_status(worktree_path: str, env: Option<Vec<str>>) -> Wo
     let branch = ""
     let head = ""
     let count: u64 = if st.truncated { 1 } else { 0 }
+    let dirty_paths: Vec<str> = []
+    let hidden_index = false
     for line in std.text.from_utf8_lossy(st.stdout.view_of()).lines() {
         if line.starts_with("# branch.oid ") { head = line[13..].trim().clone() }
         else if line.starts_with("# branch.head ") { branch = line[14..].trim().clone() }
-        else if !line.starts_with("# ") && !line.is_empty() { count += 1 }
+        else if !line.starts_with("# ") && !line.is_empty() {
+            count += 1
+            if dirty_paths.len() < 4 {
+                let sample = worktree_status_path_sample(line)
+                if !sample.is_empty() { dirty_paths.push(sample) }
+            }
+        }
     }
     if branch == "(detached)" { branch = "HEAD" }
     if branch.is_empty() || head.is_empty() || head == "(initial)" { fail WorktreeError.InvalidRevision }
@@ -213,13 +292,26 @@ priv fn inspect_worktree_status(worktree_path: str, env: Option<Vec<str>>) -> Wo
         if !(flags.status is .Code { code: 0 }) || flags.truncated {
             fail WorktreeError.CommandFailed { detail: "cannot verify Git index flags" }
         }
-        let start = true
-        for b in flags.stdout.view_of() {
-            if start && (b == 'S' || (b >= 'a' && b <= 'z')) { count += 1 }
-            start = b == 0
+        let data = flags.stdout.view_of()
+        let pos: u64 = 0
+        let start: u64 = 0
+        let flagged = false
+        for b in data {
+            if pos == start {
+                flagged = b == 'S' || (b >= 'a' && b <= 'z')
+                if flagged { count += 1; hidden_index = true }
+            }
+            if b == 0 {
+                if flagged && dirty_paths.len() < 4 && pos > start + 2 {
+                    let path = worktree_safe_dirty_path(data[(start + 2)..pos], true)
+                    dirty_paths.push("index flag: $path")
+                }
+                start = pos + 1
+            }
+            pos += 1
         }
     }
-    WorktreeStatus { branch, head_commit_oid: head, dirty_count: count }
+    WorktreeStatus { branch, head_commit_oid: head, dirty_count: count, dirty_paths, hidden_index }
 }
 
 // Compare the exact symbolic branch (not a display fallback) immediately
@@ -234,34 +326,189 @@ priv fn verify_merge_target(repo_path: str, target_branch: str, env: Option<Vec<
         fail WorktreeError.TargetBranchMismatch { expected: target_branch.clone(), actual: actual.clone() }
     }
 }
-priv fn merge_card_worktree(repo_path: str, branch: str, target_branch: str, env: Option<Vec<str>>) -> str
+// A preview receipt is evidence for one immutable pair, not permission to
+// merge a branch by name. An empty test hash is deliberately not a PASS.
+@derive(std.Json)
+priv struct MergePreview {
+    pub target_oid: str
+    pub card_oid: str
+    pub result_oid: str
+    pub tree_oid: str
+    pub test_cmd_hash: str
+    pub output_hash: str
+    pub evidence_source: str
+    pub retained_test_outputs: bool = false
+}
+
+priv fn merge_target_snapshot(repo: str, target: str, env: Option<Vec<str>>) -> str
     needs { std.sys.Process } fails { WorktreeError } {
-    worktree_validate_branch(branch)?
-    verify_merge_target(repo_path, target_branch, env)?
-    let state_heads: [str; 4] = ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
-    for state_head in state_heads {
-        let state_path = worktree_git(["-C", repo_path.clone(), "rev-parse", "--path-format=absolute", "--git-path", state_head.clone()], env)?
-        let pending = worktree_run("git", ["hash-object", "--", state_path], "", env)?
-        if pending.status is .Code { code: 0 } { fail WorktreeError.DirtyMainRepo }
+    verify_merge_target(repo, target, env)?
+    for marker in ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START",
+        "rebase-merge/head-name", "rebase-apply/head-name", "sequencer/todo"] {
+        let path = worktree_git(["-C", repo.clone(), "rev-parse", "--path-format=absolute", "--git-path", marker.clone()], env)?
+        let found = worktree_run("git", ["hash-object", "--", path], "", env)?
+        if found.status is .Code { code: 0 } { fail WorktreeError.DirtyMainRepo }
     }
-    let st_out = worktree_run_raw("git", ["-C", repo_path.clone(), "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], "", env)?
-    if !(st_out.status is .Code { code: 0 }) {
-        fail WorktreeError.CommandFailed { detail: std.text.from_utf8_lossy(st_out.stderr.view_of()) }
+    let st = inspect_worktree_status(repo, env)?
+    if st.dirty_count != 0 { fail WorktreeError.DirtyMainRepo }
+    if st.branch != target { fail WorktreeError.InvalidBranch }
+    st.head_commit_oid
+}
+
+priv fn merge_check_card(path: str, branch: str, oid: str, env: Option<Vec<str>>)
+    needs { std.sys.Process } fails { WorktreeError } {
+    let st = inspect_worktree_status(path, env)?
+    if st.branch != branch { fail WorktreeError.InvalidBranch }
+    if st.dirty_count != 0 { fail WorktreeError.MergeBlocked { code: "DirtyWorktree", detail: "Card has uncommitted changes; preserve them and retry with a clean accepted revision." } }
+    if st.head_commit_oid != oid { fail WorktreeError.MergeBlocked { code: "RevisionStale", detail: "Card moved from its accepted commit $oid. Preserve the new work and submit it for a fresh review." } }
+}
+
+priv fn git_ancestor(repo: str, older: str, newer: str, env: Option<Vec<str>>) -> bool
+    needs { std.sys.Process } fails { WorktreeError } {
+    let result = worktree_run("git", ["-C", repo.clone(), "merge-base", "--is-ancestor", older.clone(), newer.clone()], "", env)?
+    match result.status {
+        .Code { code: 0 } => true
+        .Code { code: 1 } => false
+        _ => fail WorktreeError.InvalidRevision
     }
-    if st_out.truncated || !std.text.from_utf8_lossy(st_out.stdout.view_of()).trim().is_empty() {
-        fail WorktreeError.DirtyMainRepo
+}
+
+// These locations form one checkout pair, not four interchangeable strings.
+priv struct MergeCheckouts {
+    target_path: str
+    card_path: str
+    card_branch: str
+    target_branch: str
+}
+
+priv fn preview_merge(sites: MergeCheckouts, card_oid: str,
+    argv: [str], timeout_ns: u64, env: Option<Vec<str>>, accepted_output_hash: str = "") -> MergePreview
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { WorktreeError } {
+    worktree_validate_branch(sites.card_branch)?
+    merge_check_card(sites.card_path, sites.card_branch, card_oid, env)?
+    let old = merge_target_snapshot(sites.target_path, sites.target_branch, env)?
+    let ff = git_ancestor(sites.target_path, old, card_oid, env)?
+    if argv.is_empty() && !ff {
+        fail WorktreeError.MergeBlocked { code: "IntegrationTestRequired", detail: "Target $old diverges from accepted card $card_oid. Restart with --test-cmd, retest the accepted card, then retry. Neither checkout was changed." }
     }
-    verify_merge_target(repo_path, target_branch, env)?
-    let _merged = try {
-        worktree_git(["-C", repo_path.clone(), "merge", "--no-ff", "--no-edit", "-q", "--no-stat", branch.clone()], env)?
-    } catch { e => {
-        let abort_note = match try worktree_git(["-C", repo_path.clone(), "merge", "--abort"], env) {
-            .Ok(_) => ""
-            .Err(ae) => " (merge --abort failed: $ae)"
+    if argv.is_empty() {
+        let tree = worktree_git(["-C", sites.target_path.clone(), "rev-parse", "${card_oid}^{tree}"], env)?
+        return MergePreview { target_oid: old, card_oid: card_oid.clone(), result_oid: card_oid.clone(), tree_oid: tree, test_cmd_hash: "", output_hash: "", evidence_source: "no_test_configured" }
+    }
+    validate_test_argv(argv)?
+    // For an exact fast-forward the final commit/tree ARE the accepted card.
+    // Its receipt was checked against the current argv/head by the caller and
+    // is revalidated under the room lock immediately before publication.
+    if ff && valid_test_cmd_hash(accepted_output_hash) {
+        let tree = worktree_git(["-C", sites.target_path.clone(), "rev-parse", "${card_oid}^{tree}"], env)?
+        return MergePreview { target_oid: old, card_oid: card_oid.clone(), result_oid: card_oid.clone(),
+            tree_oid: tree, test_cmd_hash: compute_test_cmd_hash(argv), output_hash: accepted_output_hash.clone(),
+            evidence_source: "accepted_card_test" }
+    }
+    let .Some(parent) = std.path.parent_view_in(std.path.host_flavor(), sites.card_path) else { fail WorktreeError.InvalidBranch }
+    let tmp = try { std.r#test.TempDir.new_in(parent.to_owned(), ".integration-")? } catch {
+        std.sys.IoError { .. } => fail WorktreeError.CommandFailed { detail: "Could not reserve an isolated merge-preview directory beside the card." }
+    }
+    let path = std.r#test.TempDir.keep(move tmp)
+    let _add = worktree_git(["-C", sites.target_path.clone(), "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", "--", path.clone(), old.clone()], env)?
+    let result = try {
+        // A fast-forward preview uses the exact existing commit. When it
+        // diverges, Git writes a merge commit only in this detached checkout.
+        let merged = worktree_run("git", ["-C", path.clone(), "-c", "core.hooksPath=/dev/null", "-c", "user.name=Blood AI Room",
+            "-c", "user.email=merge@localhost.invalid", "-c", "merge.autoStash=false", "-c", "rerere.enabled=false",
+            "merge", "--ff", "--no-edit", "--no-gpg-sign", "--no-overwrite-ignore", "--", card_oid.clone()], "", env)?
+        if !(merged.status is .Code { code: 0 }) {
+            // Only the fresh application-owned checkout, before any test ran.
+            let _abort = worktree_run("git", ["-C", path.clone(), "-c", "core.hooksPath=/dev/null", "merge", "--abort"], "", env)?
+            fail WorktreeError.MergeBlocked { code: "MergeConflict", detail: "Cannot combine target $old and card $card_oid in the preview. Main was not changed; resolve the conflict on a new card and review it." }
         }
-        fail WorktreeError.CommandFailed { detail: "$e$abort_note" }
-    } }
-    worktree_git(["-C", repo_path.clone(), "rev-parse", "--verify", "refs/heads/$target_branch"], env)?
+        let oid = worktree_git(["-C", path.clone(), "rev-parse", "HEAD"], env)?
+        let tree = worktree_git(["-C", path.clone(), "rev-parse", "HEAD^{tree}"], env)?
+        let tr = run_card_test_cmd(path, argv, oid, timeout_ns, env)?
+        if !tr.passed {
+            fail WorktreeError.MergeBlocked { code: "IntegrationTestFailed", detail: "Integration test failed (exit ${tr.exit_code}) on $oid, target $old / accepted card $card_oid. Main was not changed. Fix the combination on a new card, then test and review it." }
+        }
+        MergePreview { target_oid: old.clone(), card_oid: card_oid.clone(), result_oid: oid, tree_oid: tree,
+            test_cmd_hash: tr.test_cmd_hash, output_hash: tr.output_hash, evidence_source: "integration_test" }
+    }
+    // Never force-delete files left by a test. Even ignored artifacts may
+    // contain the operator's data. An interrupted preview is never reused.
+    let residue = worktree_run_raw("git", ["-C", path.clone(), "ls-files", "--others", "-z"], "", env)?
+    if residue.status is .Code { code: 0 } && !residue.truncated && residue.stdout.is_empty() {
+        let _removed = worktree_run("git", ["-C", sites.target_path.clone(), "-c", "core.hooksPath=/dev/null", "worktree", "remove", "--", path.clone()], "", env)?
+        if !(_removed.status is .Code { code: 0 }) && result is .Ok(_) {
+            fail WorktreeError.MergeBlocked { code: "PreviewCleanupPending", detail: "Preview is no longer clean; main was not changed. Inspect git worktree list and preserve any changes." }
+        }
+    } else {
+        // A valid build may intentionally produce ignored files. Do not
+        // erase them and do not replace the test's real outcome with a
+        // misleading dirty-tree error. Never reuse this temporary checkout.
+        let unexpected = worktree_run_raw("git", ["-C", path.clone(), "ls-files", "--others", "--exclude-standard", "-z"], "", env)?
+        if !(residue.status is .Code { code: 0 }) || residue.truncated ||
+            !(unexpected.status is .Code { code: 0 }) || unexpected.truncated || !unexpected.stdout.is_empty() {
+            fail WorktreeError.MergeBlocked { code: "PreviewCleanupPending", detail: "The test left unexpected or unverifiable files in the isolated preview. Main was not changed; inspect git worktree list. Use an artifact-free test and retry." }
+        }
+        match result {
+            .Ok(r) => {
+                let retained = r.clone()
+                retained.retained_test_outputs = true
+                return retained
+            }
+            .Err(e) => fail e
+        }
+    }
+    match result { .Ok(r) => r, .Err(e) => fail e }
+}
+
+// Use Git's own fast-forward checkout rather than a custom read-tree +
+// update-ref sequence. Two independently mutable resources (the index/files
+// and refs) cannot be made atomic with an application-level ref transaction.
+// In particular, a tested detached merge commit is NOT authority to change
+// a diverged target. The operator can re-apply the scoped change on a new
+// card based on today's target and submit/test/review that exact result.
+priv fn publish_merge(sites: MergeCheckouts, p: MergePreview, env: Option<Vec<str>>)
+    -> str needs { std.sys.Process } fails { WorktreeError } {
+    merge_check_card(sites.card_path, sites.card_branch, p.card_oid, env)?
+    if merge_target_snapshot(sites.target_path, sites.target_branch, env)? != p.target_oid {
+        fail WorktreeError.MergeBlocked { code: "TargetMoved", detail: "Target moved after the preview. No preview was applied; retry to verify the new combination." }
+    }
+    if p.result_oid != p.card_oid || !git_ancestor(sites.target_path, p.target_oid, p.card_oid, env)? {
+        let retained_note = if p.retained_test_outputs { " Ignored test outputs were preserved in the detached preview; inspect git worktree list." } else { "" }
+        fail WorktreeError.MergeBlocked { code: "TargetDiverged", detail: "Target ${p.target_oid} is not covered by accepted card ${p.card_oid}. Integrated preview ${p.result_oid} passed but was NOT applied. The preview receipt is in room history. Keep this card; create a new card on the current target, reapply just the scoped changes, then test, submit, review and merge that exact result.$retained_note" }
+    }
+    // Never merge a mutable source branch. Git must also refuse to overwrite
+    // ignored files, and it must never create an untested merge commit.
+    verify_merge_target(sites.target_path, sites.target_branch, env)?
+    let ff = worktree_run("git", ["-C", sites.target_path.clone(), "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+        "-c", "merge.autoStash=false", "-c", "submodule.recurse=false",
+        "merge", "--ff-only", "--no-autostash", "--no-edit", "--no-overwrite-ignore", "--", p.card_oid.clone()], "", env)?
+    if !(ff.status is .Code { code: 0 }) {
+        fail WorktreeError.MergeBlocked { code: "FastForwardRefused", detail: "Git refused the exact fast-forward. No reset, abort or cleanup was attempted. Inspect git status and both branch tips before retrying." }
+    }
+    let final_check = try {
+        verify_merge_target(sites.target_path, sites.target_branch, env)?
+        let after = inspect_worktree_status(sites.target_path, env)?
+        if after.branch != sites.target_branch || after.head_commit_oid != p.card_oid || after.dirty_count != 0 { fail WorktreeError.InvalidRevision }
+        merge_check_card(sites.card_path, sites.card_branch, p.card_oid, env)?
+    }
+    if final_check is .Err(_) {
+        fail WorktreeError.MergeBlocked { code: "MergeNeedsInspection", detail: "Git completed the fast-forward command for ${p.card_oid}, but the final branch, commit or cleanliness check did not match. Inspect both branch tips and git status before proceeding. The card was preserved; no cleanup or reset was attempted." }
+    }
+    p.card_oid.clone()
+}
+
+// Merge cleanup is stricter than an explicitly requested discard: never
+// force-remove a dirty worktree, and delete only the exact accepted branch tip.
+priv fn cleanup_after_merge(sites: MergeCheckouts, p: MergePreview, env: Option<Vec<str>>)
+    needs { std.sys.Process } fails { WorktreeError } {
+    verify_merge_target(sites.target_path, sites.target_branch, env)?
+    merge_check_card(sites.card_path, sites.card_branch, p.card_oid, env)?
+    let extras = worktree_run_raw("git", ["-C", sites.card_path.clone(), "ls-files", "--others", "-z"], "", env)?
+    if !(extras.status is .Code { code: 0 }) || extras.truncated || !extras.stdout.is_empty() {
+        fail WorktreeError.CommandFailed { detail: "Card contains untracked or ignored files; preserved for inspection." }
+    }
+    let _remove = worktree_git(["-C", sites.target_path.clone(), "-c", "core.hooksPath=/dev/null", "worktree", "remove", "--", sites.card_path.clone()], env)?
+    let _delete = worktree_git(["-C", sites.target_path.clone(), "-c", "core.hooksPath=/dev/null", "update-ref", "-d", "refs/heads/${sites.card_branch}", p.card_oid.clone()], env)?
 }
 
 priv fn remove_card_worktree(repo_path: str, worktree_path: str, branch: str, delete_branch: bool, env: Option<Vec<str>>)
@@ -308,7 +555,7 @@ priv fn run_card_test_cmd(worktree_path: str, argv: [str], head_commit_oid: str,
     validate_test_argv(argv)?
     if timeout_ns < 10_000_000_000 || timeout_ns > 1_800_000_000_000 { fail WorktreeError.InvalidTestArgv }
     let before = inspect_worktree_status(worktree_path, env)?
-    if before.dirty_count > 0 { fail WorktreeError.DirtyWorktree }
+    if before.dirty_count > 0 { fail WorktreeError.TestTreeChanged { detail: worktree_dirty_detail(before, "Before the test") } }
     if before.head_commit_oid != head_commit_oid {
         fail WorktreeError.InvalidRevision
     }
@@ -326,7 +573,16 @@ priv fn run_card_test_cmd(worktree_path: str, argv: [str], head_commit_oid: str,
     let elapsed = (std.sys.Clock.now() - start) / 1_000_000
     let after = inspect_worktree_status(worktree_path, env)?
     if after.dirty_count > 0 || after.head_commit_oid != head_commit_oid || after.branch != before.branch {
-        fail WorktreeError.DirtyWorktree
+        let detail = "During the test, "
+        if after.head_commit_oid != head_commit_oid { detail = "${detail}HEAD changed. " }
+        if after.branch != before.branch { detail = "${detail}branch changed. " }
+        if after.dirty_count > 0 {
+            let dirty = worktree_dirty_detail(after, "During the test")
+            detail = if detail == "During the test, " { dirty } else { "$detail$dirty" }
+        } else {
+            detail = "$detail Preserve the worktree, inspect HEAD and branch, and restore the expected revision deliberately before retrying. No new test receipt was recorded."
+        }
+        fail WorktreeError.TestTreeChanged { detail }
     }
     if out.timed_out || out.spawn is .Some(_) {
         fail WorktreeError.CommandFailed { detail: "test timeout or spawn error" }

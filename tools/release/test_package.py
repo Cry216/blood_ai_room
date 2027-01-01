@@ -12,6 +12,18 @@ import package as pkg
 
 
 class ReleaseAudit(unittest.TestCase):
+    def test_native_regression_matrix_is_not_linux_x64_only(self):
+        common = {'native_card_identity.py', 'native_test_dirty_diagnostics.py', 'native_merge_preview.py'}
+        posix = {'first_run_tui.py', 'native_reviewer_contract.py'}
+        for target in pkg.TARGETS:
+            with self.subTest(target=target):
+                gates = dict(pkg.native_regressions(target, Path('qa')))
+                self.assertEqual(set(gates), common if target.startswith('windows-') else common | posix)
+                self.assertEqual(gates['native_merge_preview.py'], ['--timeout-case'])
+                if 'native_reviewer_contract.py' in gates:
+                    self.assertEqual(gates['native_reviewer_contract.py'], ['--report', str(Path('qa/review-contract.json'))])
+                self.assertTrue(all((Path(pkg.__file__).parents[2]/'tests'/script).is_file() for script in gates))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

@@ -290,6 +290,7 @@ priv fn run_record(req: RecordArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std
     let repo_path = req.repo_path
     let card_id = req.card_id
     let goal = req.goal
+    if !portable_card_id(card_id) { std.sys.Stdio.eprintln("InvalidCardId: $CARD_ID_HELP"); return 1 }
     let (snap, git_store, tree_oid) = try {
         open_repo_bundle(repo_path)?
     } catch {
@@ -333,6 +334,10 @@ priv fn run_record(req: RecordArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std
         }
     }
 
+    if existing_card is .Some(_) && (try ensure_card_id_writable(mut store, card_id)) is .Err(_) {
+        std.sys.Stdio.eprintln(LEGACY_CARD_HELP)
+        return 1
+    }
     if existing_room is .None {
         let _ = try {
             store.create_room(room_id, snap.name, snap.root)?

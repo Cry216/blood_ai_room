@@ -1002,12 +1002,27 @@ priv fn insert_decision_fts_entry(
     )?
 }
 
+priv fn portable_card_id_taken(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_rows(mut db, "SELECT 1 FROM solve_cards WHERE lower(id) = lower(?1) LIMIT 1",
+        [bsqlite.OwnedVal.text(id)], "check card ID")?
+    !rows.is_empty()
+}
+
+// A legacy pair differing only by case cannot safely share a worktree root.
+priv fn ensure_card_id_writable(mut store: RoomStore, id: str) needs { std.sys.Fs } fails { StoreError } {
+    if !portable_card_id(id) { fail StoreError.InvalidInput { detail: LEGACY_CARD_HELP } }
+    let peers = query_rows(mut store.db,
+        "SELECT 1 FROM solve_cards WHERE lower(id) = lower(?1) AND id <> ?1 LIMIT 1",
+        [bsqlite.OwnedVal.text(id)], "check legacy card IDs")?
+    if !peers.is_empty() { fail StoreError.Conflict { detail: LEGACY_CARD_HELP } }
+}
+
 pub fn RoomStore.create_card(
     mut store: RoomStore,
     card: NewSolveCard,
 ) -> SolveCardRecord needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
-    if card.id.trim().is_empty()
-        || card.room_id.trim().is_empty()
+    if !portable_card_id(card.id) { fail StoreError.InvalidInput { detail: CARD_ID_HELP } }
+    if card.room_id.trim().is_empty()
         || card.goal.trim().is_empty()
         || card.mode.trim().is_empty()
         || card.status.trim().is_empty()
@@ -1018,6 +1033,10 @@ pub fn RoomStore.create_card(
     let now_ns = sync_clock(mut store.db)
     run_tx(mut store.db, "create_card") { mut tx =>
         try {
+            // BEGIN IMMEDIATE encloses the test and insert; no destructive migration for existing pairs.
+            if portable_card_id_taken(mut tx, card.id)? {
+                fail StoreError.Conflict { detail: "That card ID already exists (IDs ignore case). Open the existing card or choose another ID." }
+            }
             let _ = exec_stmt(
                 mut tx,
                 "INSERT INTO solve_cards(id, room_id, goal, mode, status, base_commit_oid, scope_json, plan_hash, created_at_ns, updated_at_ns, target_branch) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",

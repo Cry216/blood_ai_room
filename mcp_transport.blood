@@ -824,6 +824,12 @@ priv fn handle_mcp_post_mutex_bounded(
         .RunSubprocess { call_id, plan, stateful_sid, stateless_session } => {
             // Phase 2 executes UNLOCKED outside Mutex<McpHttpState>!
             let outcome = execute_worktree_plan(plan)
+            if outcome is .Previewed { status, preview } {
+                let refusal = std.sync.Mutex.with<McpHttpState, Option<WorktreeError>>(state) { mut st =>
+                    approve_integration_preview(mut st.hub, plan, preview, shutdown_flag.is_set())
+                }
+                outcome = apply_integration_preview(plan, status, preview, refusal)
+            }
             let phase3 = std.sync.Mutex.with<McpHttpState, McpPostPhase3>(state) { mut st =>
                 handle_mcp_post_phase3_locked(mut st, plan, outcome, call_id, stateful_sid, move stateless_session)
             }
@@ -898,6 +904,12 @@ priv fn handle_mcp_post_shared_mutex_bounded(
         .RunSubprocess { call_id, plan, stateful_sid, stateless_session } => {
             // Phase 2 executes UNLOCKED outside Shared<Mutex<McpHttpState>>!
             let outcome = execute_worktree_plan(plan)
+            if outcome is .Previewed { status, preview } {
+                let refusal = std.sync.Shared.with_mutex<McpHttpState, Option<WorktreeError>>(state) { mut st =>
+                    approve_integration_preview(mut st.hub, plan, preview, shutdown_flag.is_set())
+                }
+                outcome = apply_integration_preview(plan, status, preview, refusal)
+            }
             let phase3 = std.sync.Shared.with_mutex<McpHttpState, McpPostPhase3>(state) { mut st =>
                 handle_mcp_post_phase3_locked(mut st, plan, outcome, call_id, stateful_sid, move stateless_session)
             }
